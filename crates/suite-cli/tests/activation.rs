@@ -6,6 +6,9 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 use suite_catalog::{
     activate::{self, pointer},
@@ -72,12 +75,23 @@ impl Fixture {
     }
 
     fn stage(&self, id: &str, version: &str, body: &str, manifest: Option<Value>) {
+        self.stage_with(id, version, body, manifest, || {});
+    }
+
+    fn stage_with(
+        &self,
+        id: &str,
+        version: &str,
+        body: &str,
+        manifest: Option<Value>,
+        before_write: impl FnOnce(),
+    ) {
         let catalog = Catalog::load(self.store.home()).unwrap();
         let tool = catalog.get(id).unwrap();
-        let locked = self.store.lock().unwrap();
         let version = Version::parse(version).unwrap();
-        locked
+        self.store
             .install_staged(tool, &version, |root| {
+                before_write();
                 let path = root.join(id);
                 fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -272,4 +286,70 @@ fn only_adopt_replaces_foreign_local_bin_paths() {
         fs::read_link(&link).unwrap(),
         fixture.store.home().join("bin/fixture")
     );
+}
+
+#[test]
+fn suite_home_defaults_under_the_agenthub_home() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let hub = fixture._temp.path().join("hub");
+    for (hub_home, version) in [(Some(hub.as_path()), "2.0.0"), (None, "3.0.0")] {
+        let suite = hub_home
+            .map_or_else(|| fixture.home.join(".agenthub"), Path::to_path_buf)
+            .join("suite");
+        fs::create_dir_all(&suite).unwrap();
+        fs::write(suite.join("catalog.toml"), tool_catalog(version)).unwrap();
+        let mut command = fixture.command(env!("CARGO_BIN_EXE_asuite"));
+        command.env_remove("AGENT_SUITE_HOME");
+        if hub_home.is_none() {
+            command.env_remove("AGENTHUB_HOME");
+        }
+        let output = command
+            .args(["install", "fixture", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["activate"]["fixture"], version);
+    }
+}
+
+#[test]
+fn launcher_runs_while_an_install_is_staging() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "1.0.0", "printf 'current version\n'", None);
+    fixture.checked(&["install", "fixture", "--json"]);
+    let timeout = Duration::from_secs(10);
+
+    thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fixture = &fixture;
+        let install = scope.spawn(move || {
+            fixture.stage_with("fixture", "2.0.0", "exit 0", None, || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(timeout + timeout).unwrap();
+            });
+        });
+
+        ready_rx.recv_timeout(timeout).unwrap();
+        let (output_tx, output_rx) = mpsc::channel();
+        scope.spawn(move || {
+            let output = fixture.command(fixture.bin("fixture")).output().unwrap();
+            let _ = output_tx.send(output);
+        });
+        let launched = output_rx.recv_timeout(timeout);
+        release_tx.send(()).unwrap();
+        install.join().unwrap();
+        let output = launched.expect("launcher blocked behind staging");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"current version\n");
+    });
 }

@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::Builder;
+use tempfile::{Builder, TempDir};
 
 pub const RECEIPT: &str = ".suite.json";
 
@@ -48,6 +48,13 @@ pub struct Store {
 pub struct LockedStore<'a> {
     store: &'a Store,
     _lock: File,
+}
+
+pub struct PreparedInstall<'a> {
+    store: &'a Store,
+    tool: &'a Tool,
+    version: &'a Version,
+    directory: Option<TempDir>,
 }
 
 impl Store {
@@ -106,45 +113,38 @@ impl Store {
     }
 }
 
-impl LockedStore<'_> {
-    pub fn store(&self) -> &Store {
-        self.store
-    }
-
+impl Store {
     pub fn install_staged(
         &self,
         tool: &Tool,
         version: &Version,
         stage: impl FnOnce(&Path) -> Result<StagedPackage>,
     ) -> Result<InstallReceipt> {
-        let package = self.store.package_dir(&tool.id);
-        fs::create_dir_all(&package)?;
-        let into = self.store.version_dir(&tool.id, version);
-        match fs::symlink_metadata(&into) {
-            Ok(metadata) if metadata.is_dir() => {
-                let receipt = self.store.read_receipt(&tool.id, version)?;
-                if receipt.source != tool.source {
-                    return Err(format!(
-                        "{} {version} is already installed from {}",
-                        tool.id, receipt.source
-                    )
-                    .into());
-                }
-                verify_tree(&into, &receipt)?;
-                verify_binaries(&into, tool, &receipt.binaries)?;
-                return Ok(receipt);
-            }
-            Ok(_) => {
-                return Err(format!(
-                    "existing version path is not a directory: {}",
-                    into.display()
-                )
-                .into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        let prepared = self.prepare_install(tool, version, stage)?;
+        self.lock()?.promote(prepared)
+    }
 
+    pub fn prepare_install<'a>(
+        &'a self,
+        tool: &'a Tool,
+        version: &'a Version,
+        stage: impl FnOnce(&Path) -> Result<StagedPackage>,
+    ) -> Result<PreparedInstall<'a>> {
+        let mut prepared = PreparedInstall {
+            store: self,
+            tool,
+            version,
+            directory: None,
+        };
+        {
+            let _locked = self.lock()?;
+            if let Some(metadata) = version_metadata(self, tool, version)? {
+                require_version_directory(self, tool, version, &metadata)?;
+                return Ok(prepared);
+            }
+        }
+        let package = self.package_dir(&tool.id);
+        fs::create_dir_all(&package)?;
         let directory = Builder::new()
             .prefix(&format!(".staging-{version}-"))
             .tempdir_in(&package)?;
@@ -186,11 +186,80 @@ impl LockedStore<'_> {
             .open(&receipt_path)?;
         serde_json::to_writer_pretty(&file, &receipt)?;
         file.sync_all()?;
-        let recorded = read_receipt(&receipt_path)?;
+        prepared.directory = Some(directory);
+        Ok(prepared)
+    }
+}
+
+impl LockedStore<'_> {
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    pub fn promote(&self, prepared: PreparedInstall<'_>) -> Result<InstallReceipt> {
+        if !std::ptr::eq(self.store, prepared.store) {
+            return Err("prepared install belongs to another store".into());
+        }
+        let PreparedInstall {
+            tool,
+            version,
+            directory,
+            ..
+        } = prepared;
+        let into = self.store.version_dir(&tool.id, version);
+        if let Some(metadata) = version_metadata(self.store, tool, version)? {
+            require_version_directory(self.store, tool, version, &metadata)?;
+            let receipt = self.store.read_receipt(&tool.id, version)?;
+            if receipt.source != tool.source {
+                return Err(format!(
+                    "{} {version} is already installed from {}",
+                    tool.id, receipt.source
+                )
+                .into());
+            }
+            verify_tree(&into, &receipt)?;
+            verify_binaries(&into, tool, &receipt.binaries)?;
+            return Ok(receipt);
+        }
+        let directory = directory.ok_or_else(|| {
+            format!(
+                "{} {version} was removed while preparing the install; retry",
+                tool.id
+            )
+        })?;
+        let recorded = read_receipt(&directory.path().join(RECEIPT))?;
         verify_tree(directory.path(), &recorded)?;
         fs::rename(directory.path(), &into)?;
         Ok(recorded)
     }
+}
+
+fn version_metadata(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(store.version_dir(&tool.id, version)) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn require_version_directory(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+    metadata: &fs::Metadata,
+) -> Result<()> {
+    if !metadata.is_dir() {
+        return Err(format!(
+            "existing version path is not a directory: {}",
+            store.version_dir(&tool.id, version).display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn open_lock(path: &Path) -> io::Result<File> {

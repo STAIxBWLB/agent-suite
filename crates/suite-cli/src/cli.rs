@@ -111,10 +111,14 @@ pub fn run(executable: PathBuf) -> Result<()> {
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let user_bin = absolute(home.join(".local/bin"))?;
-    let home = absolute(
-        env::var_os("AGENT_SUITE_HOME")
-            .map_or_else(|| home.join(".local/share/agent-suite"), PathBuf::from),
-    )?;
+    let home = absolute(env::var_os("AGENT_SUITE_HOME").map_or_else(
+        || {
+            env::var_os("AGENTHUB_HOME")
+                .map_or_else(|| home.join(".agenthub"), PathBuf::from)
+                .join("suite")
+        },
+        PathBuf::from,
+    ))?;
     let catalog = Catalog::load(&home)?;
     let context = Context {
         executable,
@@ -205,16 +209,22 @@ fn install(
     if options.dry_run || selection.is_empty() {
         return show_plan(&selection, options);
     }
+    let prepared = selection
+        .iter()
+        .map(|(id, version)| {
+            let tool = context
+                .catalog
+                .get(id)
+                .expect("selection only contains catalog tools");
+            match tool.kind {
+                Kind::Npm => npm::prepare(&context.store, tool, version, registry(context)),
+                Kind::Release => release::prepare(&context.store, tool, version),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     let locked = context.store.lock()?;
-    for (id, version) in &selection {
-        let tool = context
-            .catalog
-            .get(id)
-            .expect("selection only contains catalog tools");
-        match tool.kind {
-            Kind::Npm => npm::install(&locked, tool, version, registry(context))?,
-            Kind::Release => release::install(&locked, tool, version)?,
-        };
+    for install in prepared {
+        locked.promote(install)?;
     }
     let result = activate::activate(
         &locked,

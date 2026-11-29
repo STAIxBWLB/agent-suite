@@ -160,7 +160,6 @@ fn local_registry_install_skips_scripts_and_commits_verified_tree() {
     let registry = Registry::new();
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("store"));
-    let locked = store.lock().unwrap();
     let catalog = Catalog::parse(
         r#"version = 1
 [[tools]]
@@ -175,7 +174,7 @@ binaries = ["fixture"]
     let version = Version::parse(VERSION).unwrap();
     assert_eq!(latest(&registry.url, MAIN).unwrap(), version);
 
-    let invalid = locked.install_staged(tool, &version, |root| {
+    let invalid = store.install_staged(tool, &version, |root| {
         assert!(
             root.file_name()
                 .unwrap()
@@ -198,7 +197,8 @@ binaries = ["fixture"]
         0
     );
 
-    let receipt = install(&locked, tool, &version, &registry.url).unwrap();
+    let prepared = prepare(&store, tool, &version, &registry.url).unwrap();
+    let receipt = store.lock().unwrap().promote(prepared).unwrap();
     let root = store.version_dir(&tool.id, &version);
     verify_tree(&root, &receipt).unwrap();
     assert_eq!(receipt.registry.as_deref(), Some(registry.url.as_str()));

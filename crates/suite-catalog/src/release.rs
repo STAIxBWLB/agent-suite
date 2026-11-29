@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::{Kind, Tool},
-    store::{InstallReceipt, LockedStore, StagedPackage, compare_digest, file_digest},
+    store::{PreparedInstall, StagedPackage, Store, compare_digest, file_digest},
 };
 use flate2::read::GzDecoder;
 use semver::Version;
@@ -41,11 +41,15 @@ pub fn latest(source: &str) -> Result<Version> {
     Ok(Version::parse(version)?)
 }
 
-pub fn install(store: &LockedStore<'_>, tool: &Tool, version: &Version) -> Result<InstallReceipt> {
+pub fn prepare<'a>(
+    store: &'a Store,
+    tool: &'a Tool,
+    version: &'a Version,
+) -> Result<PreparedInstall<'a>> {
     if tool.kind != Kind::Release {
         return Err(format!("{} is not a release tool", tool.id).into());
     }
-    store.install_staged(tool, version, |directory| {
+    store.prepare_install(tool, version, |directory| {
         let assets = tempfile::tempdir_in(directory.parent().ok_or("missing staging parent")?)?;
         let archive_stem = format!("{}-v{version}-{}", tool.id, target()?);
         let archive_name = format!("{archive_stem}.tar.gz");
@@ -118,13 +122,14 @@ fn read_checksum(path: &Path, archive_name: &str) -> Result<String> {
     Ok(digest.to_owned())
 }
 
-pub fn install_archive(
-    store: &LockedStore<'_>,
+#[cfg(test)]
+fn install_archive(
+    store: &Store,
     tool: &Tool,
     version: &Version,
     archive: &Path,
     expected_sha256: &str,
-) -> Result<InstallReceipt> {
+) -> Result<crate::store::InstallReceipt> {
     if tool.kind != Kind::Release {
         return Err(format!("{} is not a release tool", tool.id).into());
     }
@@ -228,11 +233,10 @@ binaries = ["fixture"]
         .unwrap();
         let tool = catalog.get("fixture").unwrap();
         let store = Store::new(dir.path().join("store"));
-        let locked = store.lock().unwrap();
         let version = Version::new(1, 0, 0);
         let actual = file_digest(&archive).unwrap();
         let expected = "0".repeat(64);
-        let failure = match install_archive(&locked, tool, &version, &archive, &expected) {
+        let failure = match install_archive(&store, tool, &version, &archive, &expected) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("accepted wrong SHA-256"),
         };
@@ -243,7 +247,7 @@ binaries = ["fixture"]
             0
         );
 
-        let receipt = install_archive(&locked, tool, &version, &archive, &actual).unwrap();
+        let receipt = install_archive(&store, tool, &version, &archive, &actual).unwrap();
         assert_eq!(receipt.archive_sha256.as_deref(), Some(actual.as_str()));
         verify_tree(&store.version_dir(&tool.id, &version), &receipt).unwrap();
     }

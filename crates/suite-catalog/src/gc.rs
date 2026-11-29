@@ -144,9 +144,8 @@ binaries = ["fixture"]
         .unwrap();
         let tool = catalog.get("fixture").unwrap();
         let versions: Vec<_> = (1..=4).map(|major| Version::new(major, 0, 0)).collect();
-        let locked = store.lock().unwrap();
         for version in &versions {
-            locked
+            store
                 .install_staged(tool, version, |root| {
                     let file = root.join("fixture");
                     fs::write(&file, "#!/bin/sh\nexit 0\n")?;
@@ -160,7 +159,6 @@ binaries = ["fixture"]
         }
         symlink("4.0.0", store.package_dir("fixture").join("current")).unwrap();
         symlink("3.0.0", store.package_dir("fixture").join("previous")).unwrap();
-        drop(locked);
 
         let held = store.version_dir("fixture", &versions[0]).join("fixture");
         let mut child = Running(

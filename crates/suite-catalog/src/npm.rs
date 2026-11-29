@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::{Kind, Tool},
-    store::{InstallReceipt, LockedStore, StagedPackage, file_digest},
+    store::{PreparedInstall, StagedPackage, Store, file_digest},
 };
 use semver::Version;
 use serde::Deserialize;
@@ -39,16 +39,16 @@ pub fn latest(registry: &str, source: &str) -> Result<Version> {
     Ok(Version::parse(std::str::from_utf8(&bytes)?.trim())?)
 }
 
-pub fn install(
-    store: &LockedStore<'_>,
-    tool: &Tool,
-    version: &Version,
+pub fn prepare<'a>(
+    store: &'a Store,
+    tool: &'a Tool,
+    version: &'a Version,
     registry: &str,
-) -> Result<InstallReceipt> {
+) -> Result<PreparedInstall<'a>> {
     if tool.kind != Kind::Npm {
         return Err(format!("{} is not an npm tool", tool.id).into());
     }
-    store.install_staged(tool, version, |directory| {
+    store.prepare_install(tool, version, |directory| {
         stage(directory, tool, version, registry)
     })
 }

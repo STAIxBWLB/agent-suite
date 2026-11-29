@@ -1,0 +1,364 @@
+{
+  "hosts": {
+    "claude": {
+      "id": "claude",
+      "files": [
+        {
+          "scope": "user",
+          "path": ".claude.json",
+          "defaultSiblingRoot": ".claude",
+          "override": {
+            "key": "CLAUDE_CONFIG_DIR",
+            "rule": "trim-presence",
+            "directory": ""
+          },
+          "personalSource": {
+            "profile": "claude",
+            "orcaHomeVariable": "ORCA_USER_DATA_PATH"
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]",
+        "type": "stdio",
+        "env": "Record<string, string>"
+      },
+      "verified": [
+        "2.1.332"
+      ]
+    },
+    "codex": {
+      "id": "codex",
+      "files": [
+        {
+          "scope": "user",
+          "path": "config.toml",
+          "override": {
+            "key": "CODEX_HOME",
+            "rule": "trim-presence",
+            "directory": ".codex"
+          },
+          "personalSource": {
+            "profile": "codex",
+            "orcaHomeVariable": "ORCA_USER_DATA_PATH"
+          }
+        }
+      ],
+      "format": {
+        "kind": "toml",
+        "table": [
+          "mcp_servers"
+        ]
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "0.165.0",
+        "0.172.0"
+      ]
+    },
+    "kimi": {
+      "id": "kimi",
+      "files": [
+        {
+          "scope": "user",
+          "path": "mcp.json",
+          "override": {
+            "key": "KIMI_CODE_HOME",
+            "rule": "trim-presence",
+            "directory": ".kimi-code"
+          }
+        },
+        {
+          "scope": "project",
+          "path": ".kimi-code/mcp.json"
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "2.7.2"
+      ]
+    },
+    "pi": {
+      "id": "pi",
+      "files": [
+        {
+          "scope": "user",
+          "path": "mcp.json",
+          "override": {
+            "key": "PI_CODING_AGENT_DIR",
+            "rule": "trim-presence",
+            "directory": ".pi/agent"
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "1.6.0",
+        "1.6.1"
+      ]
+    },
+    "qwen": {
+      "id": "qwen",
+      "files": [
+        {
+          "scope": "user",
+          "path": "settings.json",
+          "override": {
+            "key": "QWEN_HOME",
+            "rule": "expand-tilde",
+            "directory": ".qwen"
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "0.26.1",
+        "0.27.1"
+      ]
+    },
+    "jcode": {
+      "id": "jcode",
+      "files": [
+        {
+          "scope": "user",
+          "path": "mcp.json",
+          "override": {
+            "key": "JCODE_HOME",
+            "rule": "empty-means-set",
+            "directory": ".jcode"
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "servers",
+        "aliases": [
+          "mcpServers"
+        ]
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]",
+        "shared": "boolean"
+      },
+      "verified": [
+        "0.99.1",
+        "1.0.3"
+      ]
+    },
+    "opencode": {
+      "id": "opencode",
+      "files": [
+        {
+          "scope": "user",
+          "path": "opencode/opencode.json",
+          "override": {
+            "key": "XDG_CONFIG_HOME",
+            "rule": "absolute-only",
+            "directory": ".config"
+          },
+          "routeVariables": [
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT"
+          ],
+          "mergedFiles": [
+            "opencode.jsonc",
+            "config.json"
+          ]
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcp"
+      },
+      "entry": {
+        "type": "local",
+        "command": "string[]",
+        "enabled": "boolean"
+      },
+      "verified": [
+        "1.18.35",
+        "1.19.5"
+      ]
+    },
+    "gemini": {
+      "id": "gemini",
+      "files": [
+        {
+          "scope": "user",
+          "path": ".gemini/settings.json",
+          "override": {
+            "key": "GEMINI_CLI_HOME",
+            "rule": "absolute-only",
+            "directory": ""
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "0.61.0",
+        "0.67.0"
+      ]
+    },
+    "copilot": {
+      "id": "copilot",
+      "files": [
+        {
+          "scope": "user",
+          "path": "mcp-config.json",
+          "override": {
+            "key": "COPILOT_HOME",
+            "rule": "absolute-only",
+            "directory": ".copilot"
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]",
+        "type": "local",
+        "tools": "string[]"
+      },
+      "verified": [
+        "1.0.107"
+      ]
+    },
+    "agy": {
+      "id": "agy",
+      "files": [
+        {
+          "scope": "project",
+          "path": ".agents/mcp_config.json"
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "1.5.18"
+      ]
+    }
+  },
+  "skills": {
+    "claude": {
+      "path": "skills",
+      "override": {
+        "key": "CLAUDE_CONFIG_DIR",
+        "rule": "trim-presence",
+        "directory": ".claude"
+      },
+      "managedProfile": "claude",
+      "verified": [
+        "2.1.332"
+      ]
+    },
+    "codex": {
+      "path": "skills",
+      "override": {
+        "key": "CODEX_HOME",
+        "rule": "trim-presence",
+        "directory": ".codex"
+      },
+      "managedProfile": "codex",
+      "verified": [
+        "0.172.0"
+      ]
+    },
+    "pi": {
+      "path": "skills",
+      "override": {
+        "key": "PI_CODING_AGENT_DIR",
+        "rule": "trim-presence",
+        "directory": ".pi/agent"
+      },
+      "verified": [
+        "1.6.1"
+      ]
+    },
+    "qwen": {
+      "path": "skills",
+      "override": {
+        "key": "QWEN_HOME",
+        "rule": "expand-tilde",
+        "directory": ".qwen"
+      },
+      "verified": [
+        "0.26.9",
+        "0.27.1"
+      ]
+    },
+    "opencode": {
+      "path": "opencode/skills",
+      "override": {
+        "key": "XDG_CONFIG_HOME",
+        "rule": "absolute-only",
+        "directory": ".config"
+      },
+      "preferredOverride": {
+        "key": "OPENCODE_CONFIG_DIR",
+        "rule": "absolute-only",
+        "directory": ""
+      },
+      "verified": [
+        "1.19.5"
+      ]
+    },
+    "gemini": {
+      "path": ".gemini/skills",
+      "override": {
+        "key": "GEMINI_CLI_HOME",
+        "rule": "absolute-only",
+        "directory": ""
+      },
+      "verified": [
+        "0.67.0"
+      ]
+    }
+  }
+}

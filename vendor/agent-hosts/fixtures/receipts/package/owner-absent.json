@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "host": "copilot",
+  "file": "$FIXTURE/.copilot/mcp-config.json",
+  "name": "managed",
+  "intent": "0b94d73653701e2cb41bcecfc36ed121f345dc10510128fa8252ec811b9dc884",
+  "before": {
+    "bytes": "eyJtY3BTZXJ2ZXJzIjp7Im90aGVyIjp7ImNvbW1hbmQiOiJrZWVwIn19LCJrZWVwIjp0cnVlfQo=",
+    "mode": 384
+  },
+  "after": {
+    "bytes": "eyJtY3BTZXJ2ZXJzIjp7Im90aGVyIjp7ImNvbW1hbmQiOiJrZWVwIn0sIm1hbmFnZWQiOnsiY29tbWFuZCI6InByZXZpb3VzIiwiYXJncyI6WyJtY3Atc2hpbSIsImV4YW1wbGUiXSwidHlwZSI6ImxvY2FsIiwidG9vbHMiOlsiKiJdfX0sImtlZXAiOnRydWV9Cg==",
+    "mode": 384
+  }
+}

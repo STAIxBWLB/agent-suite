@@ -6,7 +6,7 @@ cargo metadata --locked --offline --no-deps --format-version 1 |
 import json
 import sys
 
-allowed = {"suite-cli": {"suite-catalog"}, "suite-catalog": set()}
+allowed = {"suite-cli": {"suite-catalog"}, "suite-catalog": set(), "suite-hosts": set()}
 packages = json.load(sys.stdin)["packages"]
 for package in packages:
     source = package["name"]

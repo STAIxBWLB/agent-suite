@@ -7,6 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 scripts/check-crate-edges.sh
+scripts/check-vendor.sh
 (
   cd contracts/cli-output
   find fixtures tokens -type f | LC_ALL=C sort > "$scratch/files"

@@ -420,3 +420,42 @@ fn unique_keys(text: &str, range: Range<usize>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) fn patch_root(image: &Image, values: &serde_json::Map<String, Value>) -> Result<Image> {
+    if image.bytes.is_none() {
+        return Ok(Image::new(
+            format!("{}\n", serde_json::to_string_pretty(values)?),
+            0o600,
+        ));
+    }
+    let mut text = image.text("{}")?;
+    let original = text.clone();
+    for (key, desired) in values {
+        let _: serde_json::Map<String, Value> = serde_json::from_str(&text)?;
+        let root = object(&text, whitespace(text.as_bytes(), 0))?;
+        let mut matches = root.members.iter().filter(|member| member.name == *key);
+        let owned = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("duplicate console manifest field {key}").into());
+        }
+        let edit = if let Some(owned) = owned {
+            let actual: Value = serde_json::from_str(&text[owned.value.clone()])?;
+            if actual == *desired {
+                continue;
+            }
+            (owned.value.clone(), serde_json::to_string(desired)?)
+        } else {
+            root.insert(format!(
+                "{}:{}",
+                serde_json::to_string(key)?,
+                serde_json::to_string(desired)?
+            ))
+        };
+        text.replace_range(edit.0, &edit.1);
+    }
+    if text == original {
+        Ok(image.clone())
+    } else {
+        Ok(Image::new(text, 0o600))
+    }
+}

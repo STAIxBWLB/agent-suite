@@ -996,6 +996,7 @@ dependencies = [
  "suite-catalog",
  "suite-hosts",
  "tempfile",
+ "toml",
  "unicode-segmentation",
  "unicode-width",
 ]

@@ -22,4 +22,6 @@ suite-hosts = { path = "../suite-hosts" }
 
 
 [dev-dependencies]
+toml = "0.9"
+
 tempfile = "3"

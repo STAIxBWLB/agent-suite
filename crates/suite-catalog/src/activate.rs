@@ -102,6 +102,7 @@ pub fn activate(
     executable: &Path,
     user_bin: &Path,
     adopt: bool,
+    after_pointers: impl FnOnce() -> Result<()>,
 ) -> Result<Activation> {
     let store = store.store();
     let mut selected = current_versions(store)?;
@@ -160,22 +161,11 @@ pub fn activate(
         let applied = write_pointer(&directory, "previous", item.current.as_ref())
             .and_then(|()| write_pointer(&directory, "current", Some(item.version)));
         if let Err(error) = applied {
-            for rollback in changes[..=index].iter().rev().filter(|item| item.changed) {
-                let directory = store.package_dir(rollback.id);
-                if let Err(restore) =
-                    write_pointer(&directory, "current", rollback.current.as_ref()).and_then(|()| {
-                        write_pointer(&directory, "previous", rollback.previous.as_ref())
-                    })
-                {
-                    return Err(format!(
-                        "activate {}: {error}; restore {}: {restore}",
-                        item.id, rollback.id
-                    )
-                    .into());
-                }
-            }
-            return Err(error);
+            return restore_pointers(store, &changes[..=index], error);
         }
+    }
+    if let Err(error) = after_pointers() {
+        return restore_pointers(store, &changes, error);
     }
 
     let live_older = processes
@@ -213,6 +203,30 @@ struct PointerChange<'a> {
     current: Option<Version>,
     previous: Option<Version>,
     changed: bool,
+}
+
+fn restore_pointers(
+    store: &Store,
+    changes: &[PointerChange<'_>],
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Result<Activation> {
+    let mut failures = Vec::new();
+    for rollback in changes.iter().rev().filter(|item| item.changed) {
+        let directory = store.package_dir(rollback.id);
+        for (name, version) in [
+            ("current", &rollback.current),
+            ("previous", &rollback.previous),
+        ] {
+            if let Err(restore) = write_pointer(&directory, name, version.as_ref()) {
+                failures.push(format!("restore {} {name}: {restore}", rollback.id));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Err(error)
+    } else {
+        Err(format!("{error}; {}", failures.join("; ")).into())
+    }
 }
 
 fn write_pointer(directory: &Path, name: &str, version: Option<&Version>) -> Result<()> {

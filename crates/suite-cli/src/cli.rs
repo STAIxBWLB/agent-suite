@@ -148,7 +148,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
             } else {
                 ids
             };
-            install(&context, selected, version.as_ref(), adopt, options)
+            install(&context, selected, version.as_ref(), adopt, false, options)
         }
         Command::Update { ids, options } => {
             let selected = if ids.is_empty() {
@@ -158,7 +158,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
             } else {
                 ids
             };
-            install(&context, selected, None, false, options)
+            install(&context, selected, None, false, true, options)
         }
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json } => list(&context, json),
@@ -196,6 +196,7 @@ fn install(
     ids: Vec<String>,
     version: Option<&Version>,
     adopt: bool,
+    refresh_console: bool,
     options: Options,
 ) -> Result<()> {
     let mut selection = BTreeMap::new();
@@ -237,6 +238,13 @@ fn install(
         &context.executable,
         &context.user_bin,
         adopt,
+        || {
+            if refresh_console {
+                sync::refresh_console(context, &selection)
+            } else {
+                Ok(())
+            }
+        },
     )?;
     show_activation(&result, options.json)
 }
@@ -254,13 +262,15 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         return show_plan(&selected()?, options);
     }
     let locked = context.store.lock()?;
+    let candidates = selected()?;
     let result = activate::activate(
         &locked,
         &context.catalog,
-        &selected()?,
+        &candidates,
         &context.executable,
         &context.user_bin,
         false,
+        || sync::refresh_console(context, &candidates),
     )?;
     show_activation(&result, options.json)
 }

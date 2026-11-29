@@ -1,5 +1,6 @@
 //! Host integration contract from the tagged agent-hosts package.
 
+pub mod console;
 pub mod entry;
 mod fs_safe;
 pub mod hosts;

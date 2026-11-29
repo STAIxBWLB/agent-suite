@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     fn stage(&self, id: &str, version: &str, body: &str, manifest: Option<Value>) {
-        self.stage_with(id, version, body, manifest, || {});
+        self.stage_with(id, version, body, manifest, |_| {});
     }
 
     fn stage_with(
@@ -87,14 +87,14 @@ impl Fixture {
         version: &str,
         body: &str,
         manifest: Option<Value>,
-        before_write: impl FnOnce(),
+        before_write: impl FnOnce(&Path),
     ) {
         let catalog = Catalog::load(self.store.home()).unwrap();
         let tool = catalog.get(id).unwrap();
         let version = Version::parse(version).unwrap();
         self.store
             .install_staged(tool, &version, |root| {
-                before_write();
+                before_write(root);
                 let path = root.join(id);
                 fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -332,7 +332,7 @@ fn launcher_runs_while_an_install_is_staging() {
         let (release_tx, release_rx) = mpsc::channel();
         let fixture = &fixture;
         let install = scope.spawn(move || {
-            fixture.stage_with("fixture", "2.0.0", "exit 0", None, || {
+            fixture.stage_with("fixture", "2.0.0", "exit 0", None, |_| {
                 ready_tx.send(()).unwrap();
                 release_rx.recv_timeout(timeout + timeout).unwrap();
             });
@@ -430,4 +430,96 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
     assert_eq!(result[0]["code"], "managed-entry-changed");
     assert_eq!(result[0]["file"], json!(config.canonicalize().unwrap()));
     assert_eq!(fs::read(&config).unwrap(), bytes);
+}
+
+#[test]
+fn update_refreshes_the_owned_console_manifest_and_leaves_mcp_unchanged() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for (version, module) in [("1.0.0", "old module"), ("2.0.0", "new module")] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({
+                "version": version, "mcp": {"server": "fixture"},
+                "consolePlugin": {"path": "plugin.js", "api": 1}
+            })),
+            |root| fs::write(root.join("plugin.js"), module).unwrap(),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    let console = fixture
+        ._temp
+        .path()
+        .join("hub/console/plugins/fixture.json");
+    let preview = fixture.checked(&["sync", "--hosts", "console", "--json"]);
+    assert_eq!(preview[0]["change"], "add");
+    assert!(!console.exists());
+    fixture.checked(&["sync", "--hosts", "console,claude", "--apply", "--json"]);
+    assert_eq!(
+        fs::metadata(&console).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mcp = fixture.home.join(".claude.json");
+    let before = fs::read(&mcp).unwrap();
+
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    fixture.checked(&["update", "fixture", "--json"]);
+    let installed: Value = serde_json::from_slice(&fs::read(&console).unwrap()).unwrap();
+    let module = fixture
+        .store
+        .version_dir("fixture", &Version::new(2, 0, 0))
+        .join("plugin.js");
+    assert_eq!(installed["module"], json!(module));
+    assert_eq!(
+        installed["sha256"],
+        suite_catalog::store::file_digest(&module).unwrap()
+    );
+    assert_eq!(fs::read(&mcp).unwrap(), before);
+
+    fixture.checked(&["rollback", "fixture", "--json"]);
+    let installed: Value = serde_json::from_slice(&fs::read(&console).unwrap()).unwrap();
+    assert!(
+        installed["module"]
+            .as_str()
+            .unwrap()
+            .ends_with("/1.0.0/plugin.js")
+    );
+    assert_eq!(fs::read(mcp).unwrap(), before);
+}
+
+#[test]
+fn native_codex_grants_only_explicit_read_only_manifest_tools() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0",
+            "mcp": {"server": "fixture", "tools": [
+                {"name": "read_entry", "readOnly": true},
+                {"name": "write_entry", "readOnly": false},
+                {"name": "missing_flag"},
+                "string_tool",
+                {"name": "*", "readOnly": true},
+                {"name": "ambiguous", "readOnly": true},
+                {"name": "ambiguous", "readOnly": false}
+            ]}
+        })),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    let config: toml::Table = fs::read_to_string(fixture.home.join(".codex/config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let grants = config["mcp_servers"]["fixture"]["tools"]
+        .as_table()
+        .unwrap();
+    assert_eq!(grants.keys().collect::<Vec<_>>(), ["read_entry"]);
+    assert_eq!(
+        grants["read_entry"]["approval_mode"].as_str(),
+        Some("approve")
+    );
 }

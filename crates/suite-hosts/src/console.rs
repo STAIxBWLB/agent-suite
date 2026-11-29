@@ -1,0 +1,284 @@
+use crate::{
+    Result, fs_safe, json,
+    paths::canonical,
+    receipt::{self, CONFIG_LIMIT, Image, Operation, Pending, Receipt, Target},
+    refuse,
+};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+const OWNER: &str = "asuite";
+
+#[derive(Serialize)]
+pub struct Plugin {
+    pub api: u32,
+    pub tool: String,
+    pub module: PathBuf,
+    pub sha256: String,
+}
+
+pub struct Plan {
+    pub file: PathBuf,
+    pub change: &'static str,
+    path: PathBuf,
+    prior_receipt: Image,
+    before: Image,
+    after: Image,
+    receipt: Receipt,
+}
+
+pub struct Applied {
+    plan: Plan,
+    written_receipt: Image,
+}
+
+pub fn root(hub: &Path) -> Result<PathBuf> {
+    Ok(canonical(hub)?.join("console/plugins"))
+}
+
+fn target(root: &Path, tool: &str) -> Result<Target> {
+    if tool.is_empty()
+        || !tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("invalid console plugin tool ID".into());
+    }
+    Ok(Target {
+        host: "console".into(),
+        file: root.join(format!("{tool}.json")),
+        name: tool.into(),
+    })
+}
+
+pub fn owned(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    Ok(receipt::read_receipt(&path, &target)?
+        .1
+        .is_some_and(|receipt| receipt.owner.as_deref() == Some(OWNER)))
+}
+
+pub fn plan(root: &Path, directory: &Path, plugin: &Plugin) -> Result<Plan> {
+    let target = target(root, &plugin.tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (prior_receipt, previous) = receipt::read_receipt(&path, &target)?;
+    let before = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+    if let Some(previous) = &previous
+        && previous.owner.as_deref() != Some(OWNER)
+    {
+        return Err(refuse(
+            "invalid-receipt",
+            &target.file,
+            "console receipt belongs to another writer",
+        ));
+    }
+    let file = target.file.clone();
+    let desired = serde_json::to_value(plugin)?;
+    let fields = desired.as_object().ok_or("invalid plugin fields")?;
+    let intent = receipt::digest(&(&target.host, &target.file, &target.name, &desired))?;
+    if let Some(previous) = &previous
+        && let Some(pending) = &previous.pending
+    {
+        let live = receipt::image_digest(&before)?;
+        if pending.kind != Operation::Apply
+            || previous.intent != intent
+            || (live != pending.start && live != pending.result)
+        {
+            return Err(refuse(
+                "pending-operation",
+                &file,
+                "retry the interrupted console operation",
+            ));
+        }
+        let change = if before == previous.after {
+            "unchanged"
+        } else if before.bytes.is_none() {
+            "add"
+        } else {
+            "replace"
+        };
+        return Ok(Plan {
+            file,
+            change,
+            path,
+            prior_receipt,
+            before,
+            after: previous.after.clone(),
+            receipt: previous.clone(),
+        });
+    }
+    if let Some(previous) = &previous
+        && before != previous.after
+    {
+        return Err(refuse(
+            "managed-entry-changed",
+            &file,
+            "console manifest changed since installation",
+        ));
+    }
+    if let Some(existing) = before.decode()? {
+        let existing: serde_json::Value = serde_json::from_slice(&existing)
+            .map_err(|error| refuse("invalid-configuration", &file, error.to_string()))?;
+        if existing["tool"].as_str() != Some(&plugin.tool) {
+            return Err(refuse(
+                "invalid-configuration",
+                &file,
+                "console manifest belongs to another tool",
+            ));
+        }
+    }
+    let after = json::patch_root(&before, fields)
+        .map_err(|error| refuse("invalid-configuration", &file, error.to_string()))?;
+    let change = if before == after {
+        "unchanged"
+    } else if before.bytes.is_none() {
+        "add"
+    } else {
+        "replace"
+    };
+    let baseline = previous.map_or_else(|| before.clone(), |receipt| receipt.before);
+    let receipt = Receipt {
+        version: 1,
+        target,
+        owner: Some(OWNER.into()),
+        intent,
+        before: baseline,
+        after: after.clone(),
+        pending: None,
+    };
+    Ok(Plan {
+        file,
+        change,
+        path,
+        prior_receipt,
+        before,
+        after,
+        receipt,
+    })
+}
+
+pub fn apply(plan: Plan) -> Result<Applied> {
+    let written_receipt = fs_safe::with_config_lock(&plan.file, || {
+        let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
+        if image != plan.prior_receipt
+            || fs_safe::read_image(&plan.file, CONFIG_LIMIT)? != plan.before
+        {
+            return Err(refuse(
+                "changed-since-preview",
+                &plan.file,
+                "console manifest or receipt changed since preview",
+            ));
+        }
+        if plan.change == "unchanged"
+            && existing
+                .as_ref()
+                .is_some_and(|receipt| receipt.pending.is_none() && receipt == &plan.receipt)
+        {
+            return Ok(image);
+        }
+        let mut completed = plan.receipt.clone();
+        completed.pending = None;
+        let mut journal = completed.clone();
+        journal.pending = Some(Pending {
+            kind: Operation::Apply,
+            start: receipt::image_digest(&plan.before)?,
+            result: receipt::image_digest(&plan.after)?,
+        });
+        let pending = receipt::write_receipt(&plan.path, &image, Some(&journal))?;
+        if let Err(error) = fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.before, &plan.after) {
+            fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
+            return Err(error);
+        }
+        match receipt::write_receipt(&plan.path, &pending, Some(&completed)) {
+            Ok(written) => Ok(written),
+            Err(error) => {
+                fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
+                fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
+                Err(error)
+            }
+        }
+    })?;
+    Ok(Applied {
+        plan,
+        written_receipt,
+    })
+}
+
+impl Applied {
+    pub fn rollback(self) -> Result<()> {
+        let plan = self.plan;
+        fs_safe::with_config_lock(&plan.file, || {
+            if receipt::read_receipt(&plan.path, &plan.receipt.target)?.0 != self.written_receipt {
+                return Err(refuse(
+                    "changed-since-preview",
+                    &plan.file,
+                    "console receipt changed before rollback",
+                ));
+            }
+            fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
+            fs_safe::publish(
+                &plan.path,
+                receipt::RECEIPT_LIMIT,
+                &self.written_receipt,
+                &plan.prior_receipt,
+            )
+        })
+    }
+}
+
+pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    if receipt::read_receipt(&path, &target)?.1.is_none() {
+        return Ok("unchanged");
+    }
+    fs_safe::with_config_lock(&target.file, || {
+        let (image, Some(mut stored)) = receipt::read_receipt(&path, &target)? else {
+            return Ok("unchanged");
+        };
+        if stored.owner.as_deref() != Some(OWNER) {
+            return Err(refuse(
+                "invalid-receipt",
+                &target.file,
+                "console receipt belongs to another writer",
+            ));
+        }
+        let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+        let change = if stored.before.bytes.is_none() {
+            "removed"
+        } else {
+            "restored"
+        };
+        let digest = receipt::image_digest(&current)?;
+        if let Some(pending) = &stored.pending {
+            if pending.kind == Operation::Undo && digest == pending.result {
+                receipt::write_receipt(&path, &image, None)?;
+                return Ok(change);
+            }
+            if pending.kind != Operation::Undo || digest != pending.start {
+                return Err(refuse(
+                    "pending-operation",
+                    &target.file,
+                    "retry the interrupted console operation",
+                ));
+            }
+        }
+        if current != stored.after {
+            return Err(refuse(
+                "managed-entry-changed",
+                &target.file,
+                "console manifest changed since installation",
+            ));
+        }
+        stored.pending = Some(Pending {
+            kind: Operation::Undo,
+            start: digest,
+            result: receipt::image_digest(&stored.before)?,
+        });
+        let journal = receipt::write_receipt(&path, &image, Some(&stored))?;
+        fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &stored.before)?;
+        receipt::write_receipt(&path, &journal, None)?;
+        Ok(change)
+    })
+}

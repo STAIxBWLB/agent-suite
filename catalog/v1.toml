@@ -9,6 +9,12 @@ pin = "0.50.0"
 binaries = ["ahub", "agent-hub"]
 mcp = { server = "ahub" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
+skills = [
+  "plugins/agent-hub/skills/ahub-manage",
+  "plugins/agent-hub/skills/ahub-status",
+  "plugins/agent-hub/skills/ahub-use",
+  "plugins/agent-hub/skills/ahub",
+]
 
 [[tools]]
 id = "amem"
@@ -18,6 +24,13 @@ pin = "0.43.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
+skills = [
+  "skills/amem-ops",
+  "skills/amem-recall",
+  "skills/amem-remember",
+  "skills/amem-review",
+  "skills/amem-status",
+]
 
 [[tools]]
 id = "vmem"
@@ -27,6 +40,22 @@ pin = "0.16.0"
 binaries = ["vmem"]
 mcp = { server = "vmem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
+skills = [
+  "skills/skill-mine",
+  "skills/vault-connect",
+  "skills/vault-enrich",
+  "skills/vault-extract",
+  "skills/vault-graph",
+  "skills/vault-learn",
+  "skills/vault-lint",
+  "skills/vault-refactor",
+  "skills/vault-remember",
+  "skills/vault-rethink",
+  "skills/vault-stats",
+  "skills/vault-sync",
+  "skills/vault-update",
+  "skills/vmem-status",
+]
 
 [[tools]]
 id = "vmem-ui"
@@ -34,7 +63,7 @@ kind = "npm"
 source = "@staix/vault-mem-ui"
 pin = "0.2.0"
 binaries = ["vmem-ui"]
-console_plugin = { path = "src/plugin/index.ts", api = 1 }
+console_plugin = { path = "src/plugin/index.ts", api = 1, tool = "vmem" }
 
 [[tools]]
 id = "acon"
@@ -58,6 +87,9 @@ kind = "npm"
 source = "@staix/agent-review"
 pin = "0.2.0"
 binaries = ["arev"]
+skills = [
+  "skills/arev-review",
+]
 
 [[tools]]
 id = "adec"

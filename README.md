@@ -14,6 +14,7 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite list` | Inspect installed and active versions, live processes, and compatibility. |
 | `asuite gc` | Remove inactive versions after checking running processes. |
 | `asuite sync` | Preview, apply, or undo host integration. |
+| `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 
@@ -24,6 +25,12 @@ Set `AGENT_SUITE_HOME` to choose the store directory. It defaults to `$AGENTHUB_
 Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
 
 Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
+
+## Host sync
+
+`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Use `--hosts` and `--tools` to select specific targets, and `--workspace` for an Antigravity project. Select `console` to preview or apply only console plugin manifests.
+
+The tool manifest can declare packaged skill directories in `skills` and a package-relative text file in `instructionBlock`. `asuite blocks --json` returns the tool ID and text for each active package that declares a block.
 
 ## Release dry run
 

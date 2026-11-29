@@ -36,6 +36,8 @@
     "console_plugin": { "$ref": "#/$defs/plugin" },
     "consoleApi": { "$ref": "#/$defs/api" },
     "console_api": { "$ref": "#/$defs/api" },
+    "instructionBlock": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] },
+    "instruction_block": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] },
     "skills": {
       "type": ["array", "null"],
       "items": { "$ref": "#/$defs/path" }
@@ -64,6 +66,7 @@
       "required": ["path"],
       "properties": {
         "path": { "$ref": "#/$defs/path" },
+        "tool": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{1,15}$" },
         "api": { "$ref": "#/$defs/api" }
       }
     }

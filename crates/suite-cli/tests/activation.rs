@@ -523,3 +523,91 @@ fn native_codex_grants_only_explicit_read_only_manifest_tools() {
         Some("approve")
     );
 }
+
+#[test]
+fn skill_sync_links_packaged_skills_and_preserves_unmanaged_directories() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0",
+            "skills": ["skills/owned", "skills/foreign"],
+            "instructionBlock": "instructions.md"
+        })),
+        |root| {
+            for name in ["owned", "foreign"] {
+                let skill = root.join("skills").join(name);
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(skill.join("SKILL.md"), "packaged skill\n").unwrap();
+            }
+            fs::write(
+                root.join("instructions.md"),
+                "Use fixture to inspect local records.\n",
+            )
+            .unwrap();
+        },
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let root = fixture.home.join(".claude/skills");
+    let target = root.join("owned");
+    let foreign = root.join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("SKILL.md"), "owner skill").unwrap();
+
+    let preview = fixture.checked(&["sync", "--hosts", "claude", "--json"]);
+    assert_eq!(
+        preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["tool"] == "foreign")
+            .unwrap()["code"],
+        "unmanaged-skill-target"
+    );
+    assert!(!target.exists());
+    let apply = fixture.run(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    assert!(!apply.status.success());
+    let apply: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(
+        apply
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["tool"] == "owned")
+            .unwrap()["change"],
+        "add"
+    );
+    let link = fs::read_link(&target).unwrap();
+    assert!(!link.is_absolute());
+    assert_eq!(
+        root.join(link).canonicalize().unwrap(),
+        fixture
+            .store
+            .version_dir("fixture", &Version::new(1, 0, 0))
+            .join("skills/owned")
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
+        "owner skill"
+    );
+    assert_eq!(
+        fixture.checked(&["blocks", "--json"]),
+        json!([{"tool": "fixture", "text": "Use fixture to inspect local records.\n"}])
+    );
+
+    let fresh_root = fixture.home.join(".codex/skills");
+    assert!(!fresh_root.exists());
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    assert!(fresh_root.join("owned").is_symlink());
+    fixture.checked(&["sync", "--hosts", "codex", "--undo", "--json"]);
+    assert!(!fresh_root.join("owned").exists());
+
+    fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert!(!target.exists());
+    assert_eq!(
+        fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
+        "owner skill"
+    );
+}

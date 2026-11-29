@@ -51,12 +51,17 @@ fn target(root: &Path, tool: &str) -> Result<Target> {
     })
 }
 
-pub fn owned(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
+pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Path) -> Result<bool> {
     let target = target(root, tool)?;
     let path = receipt::receipt_path(directory, &target)?;
-    Ok(receipt::read_receipt(&path, &target)?
-        .1
-        .is_some_and(|receipt| receipt.owner.as_deref() == Some(OWNER)))
+    let (_, stored) = receipt::read_receipt(&path, &target)?;
+    let Some(stored) = stored.filter(|receipt| receipt.owner.as_deref() == Some(OWNER)) else {
+        return Ok(false);
+    };
+    let manifest: serde_json::Value = serde_json::from_str(&stored.after.text("{}")?)?;
+    Ok(manifest["module"]
+        .as_str()
+        .is_some_and(|module| Path::new(module).starts_with(package)))
 }
 
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin) -> Result<Plan> {

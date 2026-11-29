@@ -141,7 +141,15 @@ pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Recei
         return Ok((image, None));
     };
     let invalid = || refuse("invalid-receipt", path, "invalid or unsupported receipt");
-    let receipt: Receipt = serde_json::from_slice(&content).map_err(|_| invalid())?;
+    let raw: serde_json::Value = serde_json::from_slice(&content).map_err(|_| invalid())?;
+    if raw.get("owner").is_some_and(serde_json::Value::is_null)
+        || raw.get("pending").is_some_and(serde_json::Value::is_null)
+        || raw["before"].get("bytes").is_none()
+        || raw["after"].get("bytes").is_none()
+    {
+        return Err(invalid());
+    }
+    let receipt: Receipt = serde_json::from_value(raw).map_err(|_| invalid())?;
     if receipt.version != 1
         || receipt.target != *target
         || receipt

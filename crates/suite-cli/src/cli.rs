@@ -1,3 +1,5 @@
+#[path = "cmd/blocks.rs"]
+mod blocks;
 #[path = "cmd/sync.rs"]
 mod sync;
 
@@ -76,6 +78,11 @@ enum Command {
     Gc(Options),
     /// Preview, apply, or undo host integration.
     Sync(sync::Options),
+    /// Print instruction blocks shipped by active tools.
+    Blocks {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -164,6 +171,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
         Command::List { json } => list(&context, json),
         Command::Gc(options) => gc_command(&context, options),
         Command::Sync(options) => sync::run(&context, options),
+        Command::Blocks { json } => blocks::run(&context, json),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }

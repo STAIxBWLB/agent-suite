@@ -8,6 +8,7 @@ mod json;
 pub mod paths;
 pub mod receipt;
 mod receipt_legacy;
+pub mod skills;
 mod toml;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

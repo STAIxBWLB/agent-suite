@@ -9,15 +9,18 @@ use std::{
 };
 use suite_catalog::{
     Result, activate,
-    catalog::Kind,
-    manifest::{Mcp, McpTool},
+    catalog::{Kind, Tool},
+    manifest::{ConsolePlugin, Mcp, McpTool},
     store::file_digest,
 };
 use suite_hosts::{
     Refusal, console,
     entry::{apply_entry, plan_entry, undo_entry},
     hosts::{Scope, TABLE},
-    paths::{Environment, HostEnvironment, ResolveOptions, resolve_host_paths},
+    paths::{
+        Environment, HostEnvironment, ResolveOptions, resolve_host_paths, resolve_skill_roots,
+    },
+    skills,
 };
 
 const OWNER: &str = "asuite";
@@ -206,6 +209,15 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
             actions.push(action);
         }
+        actions.extend(skill_actions(
+            context,
+            &environment,
+            host,
+            directory,
+            &tools,
+            &current,
+            &options,
+        )?);
     }
     print_actions(&actions, options.json)?;
     if (options.apply || options.undo) && actions.iter().any(|action| action.change == "refused") {
@@ -331,44 +343,82 @@ fn console_locations(context: &Context, variables: &Environment) -> Result<(Path
     Ok((console::root(&hub)?, context.store.home().join("receipts")))
 }
 
-fn plugin(context: &Context, id: &str, version: &Version) -> Result<Option<console::Plugin>> {
+fn plugin_metadata<'a>(
+    context: &'a Context,
+    id: &str,
+    version: &Version,
+) -> Result<(&'a Tool, Option<ConsolePlugin>)> {
     let tool = context
         .catalog
         .get(id)
         .ok_or_else(|| format!("unknown tool {id}"))?;
     let manifest = context.store.read_receipt(id, version)?.manifest;
     let metadata = manifest
-        .as_ref()
-        .and_then(|manifest| manifest.console_plugin.as_ref())
-        .or(tool.console_plugin.as_ref());
-    let Some(metadata) = metadata else {
-        return Ok(None);
-    };
-    let root = context.store.version_dir(id, version);
-    let package = match tool.kind {
-        Kind::Npm => root.join("node_modules").join(&tool.source),
-        Kind::Release => root.clone(),
-    }
-    .canonicalize()?;
-    let module = package.join(&metadata.path).canonicalize()?;
-    if !package.starts_with(root.canonicalize()?)
-        || !module.starts_with(&package)
-        || !module.is_file()
-    {
-        return Err(format!(
-            "{id} console module is outside the installed package or is not a file"
-        )
-        .into());
+        .and_then(|manifest| manifest.console_plugin)
+        .or_else(|| tool.console_plugin.clone());
+    Ok((tool, metadata))
+}
+
+fn slot<'a>(tool: &'a Tool, metadata: Option<&'a ConsolePlugin>) -> &'a str {
+    metadata
+        .and_then(|metadata| metadata.tool.as_deref())
+        .or_else(|| {
+            tool.console_plugin
+                .as_ref()
+                .and_then(|metadata| metadata.tool.as_deref())
+        })
+        .unwrap_or(&tool.id)
+}
+
+fn plugin(
+    context: &Context,
+    tool: &Tool,
+    version: &Version,
+    metadata: &ConsolePlugin,
+) -> Result<console::Plugin> {
+    let id = &tool.id;
+    let module = package_path(context, tool, version, Path::new(&metadata.path))?;
+    if !module.is_file() {
+        return Err(format!("{id} console module is not a regular file").into());
     }
     let api = metadata.api.ok_or_else(|| {
         format!("{id} has no console plugin API in its manifest or catalog entry")
     })?;
-    Ok(Some(console::Plugin {
+    Ok(console::Plugin {
         api,
-        tool: id.into(),
+        tool: slot(tool, Some(metadata)).into(),
         sha256: file_digest(&module)?,
         module,
-    }))
+    })
+}
+
+pub(super) fn package_path(
+    context: &Context,
+    tool: &Tool,
+    version: &Version,
+    relative: &Path,
+) -> Result<PathBuf> {
+    let root = context
+        .store
+        .version_dir(&tool.id, version)
+        .canonicalize()?;
+    let package = match tool.kind {
+        Kind::Npm => root
+            .join("node_modules")
+            .join(&tool.source)
+            .canonicalize()?,
+        Kind::Release => root.clone(),
+    };
+    let asset = package.join(relative).canonicalize()?;
+    if !package.starts_with(&root) || !asset.starts_with(&package) {
+        return Err(format!(
+            "{} is outside the installed {} package",
+            asset.display(),
+            tool.id
+        )
+        .into());
+    }
+    Ok(asset)
 }
 
 fn console_actions(
@@ -380,23 +430,49 @@ fn console_actions(
 ) -> Result<Vec<Action>> {
     let (root, directory) = console_locations(context, variables)?;
     let mut actions = Vec::new();
+    let mut providers = BTreeMap::new();
     for &id in tools {
+        let (tool, metadata) = plugin_metadata(context, id, &current[id])?;
+        providers.insert(id, (tool, metadata));
+    }
+    let mut counts = BTreeMap::new();
+    for (tool, metadata) in providers.values() {
+        if metadata.is_some() {
+            *counts.entry(slot(tool, metadata.as_ref())).or_insert(0) += 1;
+        }
+    }
+    for (&id, (tool, metadata)) in &providers {
+        let name = slot(tool, metadata.as_ref());
         let mut action = Action::new("console", id);
-        action.file = Some(root.join(format!("{id}.json")));
+        action.file = Some(root.join(format!("{name}.json")));
         let result = if options.undo {
-            console::undo(&root, &directory, id).map(Some)
+            if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
+                console::undo(&root, &directory, name).map(Some)
+            } else {
+                Ok(None)
+            }
+        } else if let Some(metadata) = metadata {
+            if counts[name] > 1 {
+                Err(Box::new(Refusal {
+                    code: "invalid-entry",
+                    file: action.file.clone().unwrap_or_default(),
+                    reason: format!(
+                        "multiple packages provide console slot {name}; select one with --tools"
+                    ),
+                })
+                    as Box<dyn std::error::Error + Send + Sync>)
+            } else {
+                plugin(context, tool, &current[id], metadata).and_then(|plugin| {
+                    let plan = console::plan(&root, &directory, &plugin)?;
+                    let change = plan.change;
+                    if options.apply {
+                        console::apply(plan)?;
+                    }
+                    Ok(Some(change))
+                })
+            }
         } else {
-            plugin(context, id, &current[id]).and_then(|plugin| {
-                let Some(plugin) = plugin else {
-                    return Ok(None);
-                };
-                let plan = console::plan(&root, &directory, &plugin)?;
-                let change = plan.change;
-                if options.apply {
-                    console::apply(plan)?;
-                }
-                Ok(Some(change))
-            })
+            Ok(None)
         };
         match result {
             Ok(None) => continue,
@@ -415,10 +491,13 @@ pub(super) fn refresh_console(
     let (root, directory) = console_locations(context, &environment())?;
     let mut plans = Vec::new();
     for (id, version) in candidates {
-        if console::owned(&root, &directory, id)? {
-            let plugin = plugin(context, id, version)?.ok_or_else(|| {
+        let (tool, metadata) = plugin_metadata(context, id, version)?;
+        let name = slot(tool, metadata.as_ref());
+        if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
+            let metadata = metadata.as_ref().ok_or_else(|| {
                 format!("{id} {version} has no module for its managed console manifest")
             })?;
+            let plugin = plugin(context, tool, version, metadata)?;
             plans.push(console::plan(&root, &directory, &plugin)?);
         }
     }
@@ -448,4 +527,102 @@ pub(super) fn refresh_console(
         }
     }
     Ok(())
+}
+
+fn skill_actions(
+    context: &Context,
+    environment: &HostEnvironment<'_>,
+    host: &str,
+    directory: Option<&Path>,
+    tools: &BTreeSet<&str>,
+    current: &BTreeMap<String, Version>,
+    options: &Options,
+) -> Result<Vec<Action>> {
+    if !TABLE.skills.contains_key(host) {
+        return Ok(Vec::new());
+    }
+    let roots = resolve_skill_roots(
+        environment,
+        &ResolveOptions {
+            hosts: &[host],
+            ..ResolveOptions::default()
+        },
+    )?;
+    let mut actions = Vec::new();
+    let mut placements = BTreeMap::<String, Vec<(&Tool, &Version, &str)>>::new();
+    let mut manifests = BTreeMap::new();
+    for &id in tools {
+        manifests.insert(id, context.store.read_receipt(id, &current[id])?.manifest);
+    }
+    for &id in tools {
+        let tool = context
+            .catalog
+            .get(id)
+            .ok_or_else(|| format!("unknown tool {id}"))?;
+        let assets = manifests[id]
+            .as_ref()
+            .and_then(|manifest| manifest.skills.as_deref())
+            .unwrap_or(&tool.skills);
+        for asset in assets {
+            let name = Path::new(asset)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("invalid packaged skill name")?;
+            placements
+                .entry(name.into())
+                .or_default()
+                .push((tool, &current[id], asset));
+        }
+    }
+    for (name, providers) in placements {
+        let mut action = Action::new(&format!("skill:{host}"), &name);
+        let result = (|| {
+            if providers.len() != 1 {
+                return Err(Box::new(Refusal {
+                    code: "invalid-entry",
+                    file: PathBuf::new(),
+                    reason: format!(
+                        "multiple installed packages ship {name}; select one with --tools"
+                    ),
+                })
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Some(refusal) = roots.refusals.first() {
+                return Err(Box::new(Refusal {
+                    code: refusal.code,
+                    file: refusal.file.clone().unwrap_or_default(),
+                    reason: refusal.reason.clone(),
+                }));
+            }
+            let root = roots
+                .roots
+                .get(host)
+                .and_then(|roots| roots.first())
+                .ok_or("missing skill root")?;
+            action.file = Some(root.join(&name));
+            let target = skills::Target {
+                host,
+                root,
+                name: &name,
+                receipt_dir: directory.ok_or("missing suite receipt directory")?,
+            };
+            if options.undo {
+                return skills::undo(&target);
+            }
+            let (tool, version, asset) = providers[0];
+            let source = package_path(context, tool, version, Path::new(asset))?;
+            let plan = skills::plan(&target, &source)?;
+            if options.apply {
+                skills::apply(&plan)
+            } else {
+                Ok(plan.change)
+            }
+        })();
+        match result {
+            Ok(change) => action.change = change.into(),
+            Err(error) => action = action.refused(error.as_ref()),
+        }
+        actions.push(action);
+    }
+    Ok(actions)
 }

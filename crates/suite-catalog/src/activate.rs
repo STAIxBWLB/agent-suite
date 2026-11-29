@@ -1,0 +1,308 @@
+use crate::{
+    Result,
+    catalog::{Catalog, valid_name},
+    compat::{self, Compatibility, State},
+    process::{self, LiveProcess},
+    store::{LockedStore, Store, file_digest},
+};
+use semver::Version;
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::Builder;
+
+pub const LAUNCHER: &str = ".asuite-launcher";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VersionChange {
+    pub id: String,
+    pub current: Version,
+    pub previous: Option<Version>,
+}
+
+#[derive(Serialize)]
+pub struct Activation {
+    pub changes: Vec<VersionChange>,
+    pub compatibility: Vec<Compatibility>,
+    pub live_older: Vec<LiveProcess>,
+    pub preserved_links: Vec<PathBuf>,
+    pub inspection_warning: Option<String>,
+}
+
+pub fn pointer(store: &Store, id: &str, name: &str) -> Result<Option<Version>> {
+    let path = store.package_dir(id).join(name);
+    let target = match fs::read_link(&path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("read {}: {error}", path.display()).into()),
+    };
+    let version = target
+        .to_str()
+        .ok_or("non-UTF-8 version link")?
+        .parse::<Version>()
+        .map_err(|error| format!("invalid version pointer {}: {error}", path.display()))?;
+    if !fs::symlink_metadata(store.version_dir(id, &version))?.is_dir() {
+        return Err(format!(
+            "version pointer targets a non-directory: {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(Some(version))
+}
+
+pub fn current_versions(store: &Store) -> Result<BTreeMap<String, Version>> {
+    let mut result = BTreeMap::new();
+    for entry in process::optional_directory(&store.home().join("pkgs"))? {
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let id = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF-8 tool directory")?;
+        if !valid_name(&id) {
+            return Err(format!("invalid stored tool id {id}").into());
+        }
+        if let Some(version) = pointer(store, &id, "current")? {
+            result.insert(id, version);
+        }
+    }
+    Ok(result)
+}
+
+pub fn installed_versions(store: &Store, id: &str) -> Result<Vec<Version>> {
+    let mut result = Vec::new();
+    for entry in process::optional_directory(&store.package_dir(id))? {
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && let Ok(version) = Version::parse(name)
+        {
+            result.push(version);
+        }
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+pub fn activate(
+    store: &LockedStore<'_>,
+    catalog: &Catalog,
+    candidates: &BTreeMap<String, Version>,
+    executable: &Path,
+    user_bin: &Path,
+    adopt: bool,
+) -> Result<Activation> {
+    let store = store.store();
+    let mut selected = current_versions(store)?;
+    let changes = candidates
+        .iter()
+        .map(|(id, version)| {
+            let current = selected.insert(id.clone(), version.clone());
+            let previous = pointer(store, id, "previous")?;
+            let changed = current.as_ref() != Some(version);
+            Ok(PointerChange {
+                id,
+                version,
+                current,
+                previous,
+                changed,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let compatibility = compat::evaluate(store, catalog, &selected)?;
+    if let Some(block) = compatibility
+        .iter()
+        .find(|rule| rule.state == State::Incompatible)
+    {
+        return Err(format!("activation refused: {}", block.detail).into());
+    }
+    let (processes, inspection_warning) = match process::inspect(store) {
+        Ok(processes) => (processes, None),
+        Err(error) => (process::leases(store)?, Some(error.to_string())),
+    };
+    let bin = store.home().join("bin");
+    fs::create_dir_all(&bin)?;
+    provision_launcher(&bin, executable)?;
+    let mut preserved_links = Vec::new();
+    for id in candidates.keys() {
+        let tool = catalog
+            .get(id)
+            .ok_or_else(|| format!("missing catalog entry for {id}"))?;
+        for binary in &tool.binaries {
+            let stable = bin.join(binary);
+            if !link(&stable, Path::new(LAUNCHER), false)? {
+                return Err(format!("foreign suite launcher {}", stable.display()).into());
+            }
+            fs::create_dir_all(user_bin)?;
+            let user = user_bin.join(binary);
+            if user != stable && !link(&user, &stable, adopt)? {
+                preserved_links.push(user);
+            }
+        }
+    }
+
+    for (index, item) in changes.iter().enumerate() {
+        if !item.changed {
+            continue;
+        }
+        let directory = store.package_dir(item.id);
+        let applied = write_pointer(&directory, "previous", item.current.as_ref())
+            .and_then(|()| write_pointer(&directory, "current", Some(item.version)));
+        if let Err(error) = applied {
+            for rollback in changes[..=index].iter().rev().filter(|item| item.changed) {
+                let directory = store.package_dir(rollback.id);
+                if let Err(restore) =
+                    write_pointer(&directory, "current", rollback.current.as_ref()).and_then(|()| {
+                        write_pointer(&directory, "previous", rollback.previous.as_ref())
+                    })
+                {
+                    return Err(format!(
+                        "activate {}: {error}; restore {}: {restore}",
+                        item.id, rollback.id
+                    )
+                    .into());
+                }
+            }
+            return Err(error);
+        }
+    }
+
+    let live_older = processes
+        .into_iter()
+        .filter(|process| {
+            candidates
+                .get(&process.id)
+                .is_some_and(|version| process.version != *version)
+        })
+        .collect();
+    let changes = changes
+        .into_iter()
+        .map(|item| VersionChange {
+            id: item.id.clone(),
+            current: item.version.clone(),
+            previous: if item.changed {
+                item.current
+            } else {
+                item.previous
+            },
+        })
+        .collect();
+    Ok(Activation {
+        changes,
+        compatibility,
+        live_older,
+        preserved_links,
+        inspection_warning,
+    })
+}
+
+struct PointerChange<'a> {
+    id: &'a String,
+    version: &'a Version,
+    current: Option<Version>,
+    previous: Option<Version>,
+    changed: bool,
+}
+
+fn write_pointer(directory: &Path, name: &str, version: Option<&Version>) -> Result<()> {
+    let destination = directory.join(name);
+    if let Some(version) = version {
+        replace_link(&destination, Path::new(&version.to_string()))?;
+    } else {
+        match fs::remove_file(&destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
+    let destination = bin.join(LAUNCHER);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata)
+            if metadata.is_file() && file_digest(&destination)? == file_digest(executable)? =>
+        {
+            return Ok(());
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!("unsafe launcher file {}", destination.display()).into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let temporary = Builder::new().prefix(".launcher-").tempfile_in(bin)?;
+    fs::copy(executable, temporary.path())?;
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(destination)?;
+    Ok(())
+}
+
+fn link(path: &Path, target: &Path, adopt: bool) -> Result<bool> {
+    match symlink(target, path) {
+        Ok(()) => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    if fs::read_link(path).is_ok_and(|current| current == target) {
+        return Ok(true);
+    }
+    if adopt {
+        replace_link(path, target)?;
+    }
+    Ok(adopt)
+}
+
+fn replace_link(destination: &Path, target: &Path) -> Result<()> {
+    let parent = destination.parent().ok_or("link has no parent")?;
+    let directory = Builder::new().prefix(".link-").tempdir_in(parent)?;
+    let temporary = directory.path().join("link");
+    symlink(target, &temporary)?;
+    fs::rename(temporary, destination)?;
+    Ok(())
+}
+
+pub fn launch(
+    store: &Store,
+    binary: &str,
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<()> {
+    let locked = store.lock()?;
+    let catalog = Catalog::load(store.home())?;
+    let tool = catalog
+        .tools
+        .iter()
+        .find(|tool| tool.binaries.iter().any(|name| name == binary))
+        .ok_or_else(|| format!("unknown suite launcher {binary}"))?;
+    let version = pointer(store, &tool.id, "current")?
+        .ok_or_else(|| format!("{} has no current version", tool.id))?;
+    let receipt = store.read_receipt(&tool.id, &version)?;
+    let relative = receipt
+        .binaries
+        .get(binary)
+        .ok_or_else(|| format!("current {} {version} has no {binary}", tool.id))?;
+    let root = store.version_dir(&tool.id, &version).canonicalize()?;
+    let executable = root.join(relative).canonicalize()?;
+    if !executable.starts_with(&root) {
+        return Err(format!("launcher {binary} targets a path outside the version root").into());
+    }
+    let _lease = process::lease(&locked, &tool.id, &version)?;
+    drop(locked);
+    Err(Command::new(executable).args(arguments).exec().into())
+}

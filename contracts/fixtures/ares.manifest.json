@@ -1,0 +1,381 @@
+{
+  "name": "ares",
+  "version": "0.6.0",
+  "mcp": {
+    "server": "ares",
+    "tools": [
+      {
+        "name": "ares_retention_inspect",
+        "readOnly": false
+      },
+      {
+        "name": "ares_retention_prune",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lesson_propose",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lesson_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_lesson_check",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lesson_decide",
+        "readOnly": false
+      },
+      {
+        "name": "ares_skill_check",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_close",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_contrast",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_compose",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_adopt",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_stream_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_stream_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_experience_select",
+        "readOnly": false
+      },
+      {
+        "name": "ares_experience_freeze",
+        "readOnly": false
+      },
+      {
+        "name": "ares_experience_check",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_harness_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_harness_import",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lineage_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_lineage_compare",
+        "readOnly": true
+      },
+      {
+        "name": "ares_autonomy_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_autonomy_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_watch_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_watch_run",
+        "readOnly": false
+      },
+      {
+        "name": "ares_watch_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_console_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_console_remove",
+        "readOnly": false
+      },
+      {
+        "name": "ares_console_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_setup",
+        "readOnly": false
+      },
+      {
+        "name": "ares_manifest",
+        "readOnly": true
+      },
+      {
+        "name": "ares_archive",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lessons",
+        "readOnly": false
+      },
+      {
+        "name": "ares_skill_propose",
+        "readOnly": false
+      },
+      {
+        "name": "ares_skill_decide",
+        "readOnly": false
+      },
+      {
+        "name": "ares_skill_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_plan_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_plan_control",
+        "readOnly": false
+      },
+      {
+        "name": "ares_plan_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_status",
+        "readOnly": true
+      },
+      {
+        "name": "ares_study_export",
+        "readOnly": false
+      },
+      {
+        "name": "ares_scope_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_gate",
+        "readOnly": false
+      },
+      {
+        "name": "ares_idea_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_idea_decide",
+        "readOnly": false
+      },
+      {
+        "name": "ares_idea_categories",
+        "readOnly": false
+      },
+      {
+        "name": "ares_idea_report",
+        "readOnly": true
+      },
+      {
+        "name": "ares_investigate_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_investigate_close",
+        "readOnly": false
+      },
+      {
+        "name": "ares_ablate_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_ablate_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_ablate_close",
+        "readOnly": false
+      },
+      {
+        "name": "ares_posthoc_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_final_close",
+        "readOnly": false
+      },
+      {
+        "name": "ares_final_seeds",
+        "readOnly": false
+      },
+      {
+        "name": "ares_selection_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_selection_calibrate",
+        "readOnly": false
+      },
+      {
+        "name": "ares_protocol_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_executor_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_executor_inputs_hash",
+        "readOnly": false
+      },
+      {
+        "name": "ares_executor_check",
+        "readOnly": false
+      },
+      {
+        "name": "ares_attempt_run",
+        "readOnly": false
+      },
+      {
+        "name": "ares_attempt_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_attempt_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_attempt_cancel",
+        "readOnly": false
+      },
+      {
+        "name": "ares_attempt_reconcile",
+        "readOnly": false
+      },
+      {
+        "name": "ares_attempt_logs",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_search",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_queries",
+        "readOnly": true
+      },
+      {
+        "name": "ares_lit_flow",
+        "readOnly": true
+      },
+      {
+        "name": "ares_lit_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_lit_screen",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_card",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_card_export",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_card_import",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_card_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_lit_verify",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_bib",
+        "readOnly": false
+      },
+      {
+        "name": "ares_review_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_review_resolve",
+        "readOnly": false
+      },
+      {
+        "name": "ares_review_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_review_checklist",
+        "readOnly": true
+      },
+      {
+        "name": "ares_paper_plan_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_paper_plan_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_paper_build",
+        "readOnly": false
+      },
+      {
+        "name": "ares_paper_render_record",
+        "readOnly": false
+      },
+      {
+        "name": "ares_paper_render_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_renderer_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_renderer_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_renderer_check",
+        "readOnly": true
+      },
+      {
+        "name": "ares_paper_check",
+        "readOnly": true
+      },
+      {
+        "name": "ares_cite_check",
+        "readOnly": true
+      },
+      {
+        "name": "ares_playbook",
+        "readOnly": true
+      }
+    ]
+  }
+}

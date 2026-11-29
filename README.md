@@ -2,14 +2,31 @@
 
 One Rust binary that installs the agent tool family, wires it into coding hosts and runs its local MCP layer: `ahub`, `amem`, `vmem`, `vmem-ui`, `acon`, `ares`, `arev`, `adec`, `atex`, `ahwp`, `asrv`, `askill` and the `ahub-*` companions.
 
-Status: planned (`0.0.0`), no code yet. The plan of record, the ownership boundaries and the delivery phases (`U1` to `U5`) are in issue #1.
+The plan of record and delivery phases are in issue #1. The initial CLI is under development in issue #2.
 
-## What it will do
+## Commands
 
-- **Install**: staged, versioned installs of family npm packages and native binaries, with drain-aware activation, rollback and process-aware cleanup. Versions coexist; a running session keeps the version it started with.
-- **Sync** (`asuite sync`): preview-first, receipt-backed MCP entries, console plugin manifests and package-shipped skill links across the hosts `@staix/agent-hosts` defines. Host entries name one stable command, so an update rewrites no host config.
-- **Shim** (`asuite mcp-shim <tool>`): a small native process per session that answers the MCP handshake and starts the tool's server only when a tool is called, then shares one server per tool and version between sessions.
-- **Observe**: `asuite status`, `ps` and `doctor` for versions, skew and memory across the family.
+| Command | Purpose |
+| --- | --- |
+| `asuite install` | Install and activate one or more tools. |
+| `asuite update` | Update selected tools or all active tools. |
+| `asuite rollback` | Activate a tool's previous version. |
+| `asuite list` | Inspect installed and active versions, live processes, and compatibility. |
+| `asuite gc` | Remove inactive versions after checking running processes. |
+| `asuite help` | Show usage. |
+| `asuite version` | Print the installed CLI version. |
+
+## Store
+
+Set `AGENT_SUITE_HOME` to choose the store directory. It defaults to `$AGENTHUB_HOME/suite`, or `~/.agenthub/suite` when `AGENTHUB_HOME` is unset. A `catalog.toml` in that directory overrides the embedded [catalog](catalog/v1.toml). The store directory must be owned by the invoking user and have mode `0700`.
+
+Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
+
+Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
+
+## Release dry run
+
+A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archives in GitHub Actions. The release workflow retains prerelease archives as Actions artifacts. Both macOS targets require the release signing credentials and `APPLE_TEAM_ID` for Developer ID signing, hardened runtime and notarization.
 
 ## Boundaries
 
@@ -20,3 +37,7 @@ Status: planned (`0.0.0`), no code yet. The plan of record, the ownership bounda
 ## License
 
 MIT, STAIx Inc.
+
+## AGENTS.md background
+
+- 2026-11-29: Issue #2 records the GC policy for permission-denied processes and process listing failures.

@@ -1,0 +1,137 @@
+use crate::{
+    Result,
+    manifest::{ConsolePlugin, Mcp, Requirement},
+};
+use semver::Version;
+use serde::Deserialize;
+use std::{collections::BTreeSet, fs, io, path::Path};
+
+pub const DEFAULT_CATALOG: &str = include_str!("../../../catalog/v1.toml");
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    version: u32,
+    pub registry: Option<String>,
+    pub tools: Vec<Tool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Npm,
+    Release,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tool {
+    pub id: String,
+    pub kind: Kind,
+    pub source: String,
+    pub pin: Option<Version>,
+    pub binaries: Vec<String>,
+    pub mcp: Option<Mcp>,
+    pub console_plugin: Option<ConsolePlugin>,
+    pub console_api: Option<u32>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<Requirement>,
+}
+
+impl Catalog {
+    pub fn load(home: &Path) -> Result<Self> {
+        let file = home.join("catalog.toml");
+        match fs::read_to_string(&file) {
+            Ok(text) => {
+                Self::parse(&text).map_err(|err| format!("{}: {err}", file.display()).into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::parse(DEFAULT_CATALOG),
+            Err(error) => Err(format!("read {}: {error}", file.display()).into()),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let catalog: Self = toml::from_str(text)?;
+        if catalog.version != 1 {
+            return Err(format!("unsupported catalog version {}", catalog.version).into());
+        }
+        let mut ids = BTreeSet::new();
+        let mut binaries = BTreeSet::new();
+        for tool in &catalog.tools {
+            let valid_source = match tool.kind {
+                Kind::Npm => {
+                    let source = tool.source.as_str();
+                    if let Some(scoped) = source.strip_prefix('@') {
+                        valid_pair(scoped)
+                    } else {
+                        valid_name(source)
+                    }
+                }
+                Kind::Release => valid_pair(&tool.source),
+            };
+            if !valid_source {
+                return Err(format!("invalid source {:?} for {}", tool.source, tool.id).into());
+            }
+            if !valid_name(&tool.id) || !ids.insert(&tool.id) {
+                return Err(format!("invalid or duplicate tool id {:?}", tool.id).into());
+            }
+            if tool.binaries.is_empty()
+                || tool
+                    .binaries
+                    .iter()
+                    .any(|name| !valid_name(name) || !binaries.insert(name))
+            {
+                return Err(format!("invalid or duplicate binary in {}", tool.id).into());
+            }
+            crate::manifest::validate_metadata(
+                &tool.skills,
+                tool.console_plugin.as_ref(),
+                &tool.requires,
+            )?;
+        }
+        Ok(catalog)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Tool> {
+        self.tools.iter().find(|tool| tool.id == id)
+    }
+}
+
+fn valid_pair(text: &str) -> bool {
+    text.split_once('/')
+        .is_some_and(|(left, right)| valid_name(left) && valid_name(right))
+}
+
+pub(crate) fn valid_name(text: &str) -> bool {
+    text.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_catalog_has_unique_tools_and_binaries() {
+        let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+        assert_eq!(catalog.get("ahub").unwrap().kind, Kind::Npm);
+        assert_eq!(catalog.get("ahwp").unwrap().kind, Kind::Release);
+        assert_eq!(catalog.get("acon").unwrap().console_api, Some(1));
+    }
+
+    #[test]
+    fn invalid_sources_and_ids_are_rejected() {
+        for input in [
+            DEFAULT_CATALOG.replace("@staix/agent-hub", "--ignore-scripts=false"),
+            DEFAULT_CATALOG.replace("id = \"ahub\"", "id = \"..\""),
+        ] {
+            assert!(Catalog::parse(&input).is_err());
+        }
+    }
+}

@@ -1,0 +1,157 @@
+name: Release
+on:
+  push:
+    tags: [v*]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: 2
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Match the tag to the crate version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --locked --format-version 1 |
+            jq -er '.packages[] | select(.name == "suite-cli") | .version')"
+          case "$GITHUB_REF_NAME" in
+            "v$version"|"v$version"-*) ;;
+            *) echo "Tag must start with v$version and may add a prerelease suffix" >&2; exit 1 ;;
+          esac
+      - name: Install the target and fetch locked dependencies
+        run: |
+          rustup target add "$TARGET"
+          cargo fetch --locked --target "$TARGET"
+      - name: Prepare Linux cross-build tools
+        if: runner.os == 'Linux'
+        run: pip3 install --break-system-packages cargo-zigbuild==0.23.4 ziglang==0.16.0
+      - name: Build the executable
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo zigbuild --locked --offline --release --bin asuite --target "$TARGET.2.17"
+          else
+            cargo build --locked --offline --release --bin asuite --target "$TARGET"
+          fi
+      - name: Sign and notarize macOS artifacts
+        if: runner.os == 'macOS'
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: scripts/sign-macos-release.sh "target/$TARGET/release/asuite"
+      - name: Package and verify the archive
+        run: scripts/package-release.sh "$GITHUB_REF_NAME" "$TARGET" "target/$TARGET/release/asuite" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asuite-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  verify-macos-artifacts:
+    needs: package
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asuite-*-apple-darwin
+          path: dist
+          merge-multiple: true
+      - name: Verify uploaded macOS archives
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            scripts/sign-macos-release.sh --verify-archive "dist/asuite-$GITHUB_REF_NAME-$target.tar.gz"
+          done
+
+  verify-and-attest:
+    needs: [package, verify-macos-artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asuite-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all four archives
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 8
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            stem="asuite-$GITHUB_REF_NAME-$target"
+            sha256sum -c "$stem.sha256"
+            entries="$(tar -tzf "$stem.tar.gz")"
+            grep -Fx asuite <<<"$entries" >/dev/null
+            grep -Fx LICENSE <<<"$entries" >/dev/null
+            test "$(wc -l <<<"$entries")" -eq 2
+          done
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.tar.gz
+
+  publish:
+    needs: verify-and-attest
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asuite-*
+          path: dist
+          merge-multiple: true
+      - name: Upload verified assets to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*
+
+  publish-verified-assets:
+    needs: publish
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify uploaded release assets and publish
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          gh release download "$GITHUB_REF_NAME" --pattern '*-apple-darwin.tar.gz' --pattern '*-apple-darwin.sha256' --dir dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            stem="asuite-$GITHUB_REF_NAME-$target"
+            (cd dist && shasum -a 256 -c "$stem.sha256")
+            scripts/sign-macos-release.sh --verify-archive "dist/$stem.tar.gz"
+          done
+          gh release edit "$GITHUB_REF_NAME" --draft=false

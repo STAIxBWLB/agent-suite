@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+scripts/check-crate-edges.sh
+(
+  cd contracts/cli-output
+  find fixtures tokens -type f | LC_ALL=C sort > "$scratch/files"
+  cut -d ' ' -f 3- SHA256SUMS | LC_ALL=C sort | diff - "$scratch/files"
+  shasum -a 256 -c SHA256SUMS
+)
+# Keep rustup and Cargo on the pre-fetched toolchain while isolating the suite.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export HOME="$scratch/home"
+export AGENTHUB_HOME="$scratch/agent-hub"
+export AGENT_SUITE_HOME="$scratch/agent-suite"
+mkdir -p "$HOME" "$AGENTHUB_HOME" "$AGENT_SUITE_HOME"
+cargo test --workspace --locked --offline -- --test-threads=2
+cargo run --quiet --locked --offline --bin asuite -- help |
+  awk '/^Commands:$/ { commands=1; next } commands && NF {print $1}' > "$scratch/commands"
+awk -F '`' '/^\| `asuite [^ -]/ { split($2, words, " "); print words[2] }' README.md |
+  diff - "$scratch/commands"

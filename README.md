@@ -2,14 +2,14 @@
 
 One Rust binary that installs the agent tool family, wires it into coding hosts and runs its local MCP layer: `ahub`, `amem`, `vmem`, `vmem-ui`, `acon`, `ares`, `arev`, `adec`, `atex`, `ahwp`, `asrv`, `askill` and the `ahub-*` companions.
 
-Status: planned (`0.0.0`), no code yet. The plan of record, the ownership boundaries and the delivery phases (`U1` to `U5`) are in issue #1.
+The plan of record and delivery phases are in issue #1. The initial CLI is under development in issue #2.
 
-## What it will do
+## Commands
 
-- **Install**: staged, versioned installs of family npm packages and native binaries, with drain-aware activation, rollback and process-aware cleanup. Versions coexist; a running session keeps the version it started with.
-- **Sync** (`asuite sync`): preview-first, receipt-backed MCP entries, console plugin manifests and package-shipped skill links across the hosts `@staix/agent-hosts` defines. Host entries name one stable command, so an update rewrites no host config.
-- **Shim** (`asuite mcp-shim <tool>`): a small native process per session that answers the MCP handshake and starts the tool's server only when a tool is called, then shares one server per tool and version between sessions.
-- **Observe**: `asuite status`, `ps` and `doctor` for versions, skew and memory across the family.
+| Command | Purpose |
+| --- | --- |
+| `asuite help` | Show usage. |
+| `asuite version` | Print the installed CLI version. |
 
 ## Boundaries
 

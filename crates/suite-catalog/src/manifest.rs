@@ -1,0 +1,136 @@
+use crate::{Result, catalog::valid_name};
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Manifest {
+    pub version: Version,
+    pub name: Option<String>,
+    pub mcp: Option<Mcp>,
+    #[serde(alias = "console_plugin", rename = "consolePlugin")]
+    pub console_plugin: Option<ConsolePlugin>,
+    #[serde(alias = "console_api", rename = "consoleApi")]
+    pub console_api: Option<u32>,
+    pub skills: Option<Vec<String>>,
+    pub requires: Option<Vec<Requirement>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Mcp {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<McpTool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum McpTool {
+    Name(String),
+    Detail {
+        name: String,
+        #[serde(rename = "readOnly", skip_serializing_if = "Option::is_none")]
+        read_only: Option<bool>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ConsolePlugin {
+    pub path: String,
+    pub api: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Requirement {
+    pub tool: String,
+    pub version: VersionReq,
+}
+
+impl Manifest {
+    pub fn parse(input: &[u8]) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(input)?;
+        validate_metadata(
+            manifest.skills.as_deref().unwrap_or_default(),
+            manifest.console_plugin.as_ref(),
+            manifest.requires.as_deref().unwrap_or_default(),
+        )?;
+        Ok(manifest)
+    }
+}
+
+pub(crate) fn validate_metadata(
+    skills: &[String],
+    plugin: Option<&ConsolePlugin>,
+    requirements: &[Requirement],
+) -> Result<()> {
+    let paths = skills
+        .iter()
+        .map(String::as_str)
+        .chain(plugin.map(|plugin| plugin.path.as_str()));
+    for path in paths {
+        if path.is_empty()
+            || path.chars().any(char::is_control)
+            || path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || !Path::new(path)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        {
+            return Err(format!("expected a relative package path, got {path:?}").into());
+        }
+    }
+    for requirement in requirements {
+        if !valid_name(&requirement.tool) {
+            return Err(format!("invalid requirement tool {:?}", requirement.tool).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> jsonschema::Validator {
+        let schema = serde_json::from_str(include_str!(
+            "../../../contracts/tool-manifest-v1.schema.json"
+        ))
+        .unwrap();
+        jsonschema::validator_for(&schema).unwrap()
+    }
+
+    #[test]
+    fn installed_manifest_shapes_parse() {
+        for (name, data) in [
+            (
+                "amem",
+                include_bytes!("../../../contracts/fixtures/amem.manifest.json").as_slice(),
+            ),
+            (
+                "vmem",
+                include_bytes!("../../../contracts/fixtures/vmem.manifest.json").as_slice(),
+            ),
+            (
+                "ares",
+                include_bytes!("../../../contracts/fixtures/ares.manifest.json").as_slice(),
+            ),
+        ] {
+            schema()
+                .validate(&serde_json::from_slice(data).unwrap())
+                .unwrap();
+            let manifest = Manifest::parse(data).unwrap();
+            let mcp = manifest.mcp.unwrap();
+            assert_eq!(mcp.server, name);
+            assert!(!mcp.tools.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_manifest_without_version() {
+        let input = br#"{"name":"sample"}"#;
+        assert!(!schema().is_valid(&serde_json::from_slice(input).unwrap()));
+        let err = Manifest::parse(input).unwrap_err();
+        assert!(err.to_string().contains("missing field `version`"));
+    }
+}

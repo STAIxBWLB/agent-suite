@@ -1,0 +1,91 @@
+version = 1
+
+[[tools]]
+id = "ahub"
+kind = "npm"
+source = "@staix/agent-hub"
+pin = "0.50.0"
+binaries = ["ahub", "agent-hub"]
+mcp = { server = "ahub" }
+console_plugin = { path = "src/ui/plugin.ts", api = 1 }
+
+[[tools]]
+id = "amem"
+kind = "npm"
+source = "@staix/agent-mem"
+pin = "0.43.0"
+binaries = ["amem"]
+mcp = { server = "amem" }
+console_plugin = { path = "src/ui/plugin.ts", api = 1 }
+
+[[tools]]
+id = "vmem"
+kind = "npm"
+source = "@staix/vault-mem"
+pin = "0.16.0"
+binaries = ["vmem"]
+mcp = { server = "vmem" }
+console_plugin = { path = "src/ui/plugin.ts", api = 1 }
+
+[[tools]]
+id = "vmem-ui"
+kind = "npm"
+source = "@staix/vault-mem-ui"
+pin = "0.2.0"
+binaries = ["vmem-ui"]
+console_plugin = { path = "src/plugin/index.ts", api = 1 }
+
+[[tools]]
+id = "acon"
+kind = "npm"
+source = "@staix/agent-console"
+pin = "0.2.0"
+binaries = ["acon"]
+console_api = 1
+
+[[tools]]
+id = "ares"
+kind = "npm"
+source = "@staix/agent-research"
+pin = "0.6.0"
+binaries = ["ares"]
+mcp = { server = "ares" }
+
+[[tools]]
+id = "arev"
+kind = "npm"
+source = "@staix/agent-review"
+pin = "0.2.0"
+binaries = ["arev"]
+
+[[tools]]
+id = "adec"
+kind = "npm"
+source = "@staix/agent-decide"
+binaries = ["adec"]
+console_plugin = { path = "src/ui/plugin.ts" }
+
+[[tools]]
+id = "atex"
+kind = "npm"
+source = "@staix/agent-tex"
+binaries = ["atex"]
+
+[[tools]]
+id = "ahwp"
+kind = "release"
+source = "STAIxBWLB/agent-hwp"
+pin = "2.1.1"
+binaries = ["ahwp"]
+
+[[tools]]
+id = "asrv"
+kind = "release"
+source = "STAIxBWLB/agent-server"
+binaries = ["asrv"]
+
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "STAIxBWLB/agent-suite"
+binaries = ["asuite"]

@@ -1,0 +1,159 @@
+{
+  "name": "@staix/vault-mem",
+  "version": "0.16.0",
+  "mcp": {
+    "server": "vmem",
+    "tools": [
+      {
+        "name": "vmem_status",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_search",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_enrichment_work",
+        "readOnly": true
+      },
+      "vmem_enrichment_intake",
+      {
+        "name": "vmem_enrichment_get",
+        "readOnly": true
+      },
+      "vmem_enrichment_reconcile",
+      {
+        "name": "vmem_similar",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_brief",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_read",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_read_many",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_list",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_links",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_history",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_changes",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_mocs",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_check",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_log_tail",
+        "readOnly": true
+      },
+      "vmem_create",
+      "vmem_patch",
+      "vmem_append",
+      "vmem_set_frontmatter",
+      "vmem_link",
+      "vmem_supersede",
+      "vmem_log_append",
+      "vmem_move",
+      "vmem_merge",
+      "vmem_delete",
+      "vmem_promote_from_amem",
+      "vmem_lint",
+      "vmem_graph_build",
+      {
+        "name": "vmem_graph_neighbors",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_graph_path",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_graph_explain",
+        "readOnly": true
+      },
+      "vmem_promote",
+      {
+        "name": "vmem_skills_mine",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_read_file",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_list_files",
+        "readOnly": true
+      },
+      "vmem_report",
+      {
+        "name": "vmem_evidence",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_stats",
+        "readOnly": true
+      },
+      "vmem_proposal_submit",
+      {
+        "name": "vmem_proposal_list",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_proposal_show",
+        "readOnly": true
+      },
+      "vmem_proposal_apply",
+      "vmem_proposal_reject",
+      "vmem_proposal_reconcile",
+      "vmem_assert",
+      {
+        "name": "vmem_assertions",
+        "readOnly": true
+      },
+      "vmem_assertions_purge",
+      {
+        "name": "vmem_assertions_exposure",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_spec_get",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_spec_graph",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_spec_grep",
+        "readOnly": true
+      },
+      {
+        "name": "vmem_spec_validate",
+        "readOnly": true
+      },
+      "vmem_spec_create",
+      "vmem_spec_update",
+      "vmem_spec_delete"
+    ]
+  }
+}

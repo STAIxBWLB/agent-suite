@@ -1,0 +1,48 @@
+{
+  "name": "@staix/agent-mem",
+  "version": "0.43.0",
+  "mcp": {
+    "server": "amem",
+    "tools": [
+      {
+        "name": "amem_search",
+        "readOnly": true
+      },
+      {
+        "name": "amem_evidence",
+        "readOnly": true
+      },
+      {
+        "name": "amem_show",
+        "readOnly": true
+      },
+      {
+        "name": "amem_timeline",
+        "readOnly": true
+      },
+      {
+        "name": "amem_brief",
+        "readOnly": true
+      },
+      {
+        "name": "amem_graph",
+        "readOnly": true
+      },
+      {
+        "name": "amem_work_state_read",
+        "readOnly": true
+      },
+      "amem_work_state_write",
+      "amem_remember",
+      "amem_correct",
+      {
+        "name": "amem_vault_candidates",
+        "readOnly": true
+      },
+      {
+        "name": "amem_capacity",
+        "readOnly": true
+      }
+    ]
+  }
+}

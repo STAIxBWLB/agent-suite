@@ -13,6 +13,7 @@ scripts/check-crate-edges.sh
   cut -d ' ' -f 3- SHA256SUMS | LC_ALL=C sort | diff - "$scratch/files"
   shasum -a 256 -c SHA256SUMS
 )
+(cd contracts/fixtures && shasum -a 256 -c SHA256SUMS)
 # Keep rustup and Cargo on the pre-fetched toolchain while isolating the suite.
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"

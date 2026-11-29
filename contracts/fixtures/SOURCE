@@ -1,0 +1,5 @@
+Fixtures retain name, version and mcp from the indicated tool's manifest --json.
+
+amem.manifest.json  STAIxBWLB/agent-mem v0.43.0 5e3fb097f440754aa4e0f9f49fb66bf6be270d85
+vmem.manifest.json  STAIxBWLB/vault-mem v0.16.0 19e4b8e8cadf7a5ba8e9842fd24d907656d0068f
+ares.manifest.json  STAIxBWLB/agent-research v0.6.0 1c0f81d49ca88755c0e42f98f12813e78c11ebab

@@ -247,7 +247,7 @@ mod platform {
         _: &Store,
         roots: &[VersionRoot],
         out: &mut Vec<LiveProcess>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u32>> {
         let entries =
             fs::read_dir("/proc").map_err(|error| format!("read /proc process list: {error}"))?;
         let processes = entries.filter_map(|entry| {
@@ -282,7 +282,7 @@ mod platform {
             .ok()
     }
 
-    pub(super) fn inspect_scope(
+    pub(crate) fn inspect_scope(
         uid: u32,
         processes: impl IntoIterator<Item = Result<(u32, u32)>>,
         mut inspect: impl FnMut(u32) -> Result<()>,

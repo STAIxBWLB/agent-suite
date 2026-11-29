@@ -1,4 +1,5 @@
 version = 1
+registry = "https://registry.npmjs.org"
 
 [[tools]]
 id = "ahub"

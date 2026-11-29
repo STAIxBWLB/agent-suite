@@ -12,6 +12,7 @@ pub const DEFAULT_CATALOG: &str = include_str!("../../../catalog/v1.toml");
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
     version: u32,
+    pub registry: Option<String>,
     pub tools: Vec<Tool>,
 }
 

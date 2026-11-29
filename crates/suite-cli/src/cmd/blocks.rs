@@ -11,41 +11,64 @@ struct Block {
 
 pub(super) fn run(context: &Context, json: bool) -> Result<()> {
     let mut blocks = Vec::new();
+    let mut failures = Vec::new();
     for (id, version) in activate::current_versions(&context.store)? {
         let Some(tool) = context.catalog.get(&id) else {
             continue;
         };
-        let receipt = context.store.read_receipt(&id, &version)?;
+        let receipt = match context.store.read_receipt(&id, &version) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                failures.push(format!("read receipt for {id} {version} at {}: {error}; inspect the receipt or reinstall", context.store.version_dir(&id, &version).join(".suite.json").display()));
+                continue;
+            }
+        };
         let block = receipt
             .manifest
             .as_ref()
             .and_then(|manifest| manifest.instruction_block.as_deref())
             .or(tool.instruction_block.as_deref());
         if let Some(block) = block {
-            let path = package_path(context, tool, &version, Path::new(block))?;
-            if !path.is_file() {
-                return Err(format!("{} is not an instruction block file", path.display()).into());
+            let loaded = (|| -> Result<String> {
+                let path = package_path(context, tool, &version, Path::new(block))?;
+                let error_at = |cause: &dyn std::fmt::Display| {
+                    format!(
+                        "read block {} for {id} {version}: {cause}; correct its package metadata or reinstall",
+                        path.display()
+                    )
+                };
+                if !path.is_file() {
+                    return Err(error_at(&"expected a regular file").into());
+                }
+                const LIMIT: usize = 1024 * 1024;
+                let mut bytes = Vec::new();
+                fs::File::open(&path)
+                    .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|error| error_at(&error))?;
+                if bytes.len() > LIMIT {
+                    return Err(error_at(&"exceeds 1 MiB").into());
+                }
+                Ok(String::from_utf8(bytes).map_err(|error| error_at(&error))?)
+            })();
+            match loaded {
+                Ok(text) => blocks.push(Block { tool: id, text }),
+                Err(error) => failures.push(error.to_string()),
             }
-            let mut content = String::new();
-            fs::File::open(&path)?
-                .take(1024 * 1024 + 1)
-                .read_to_string(&mut content)?;
-            if content.len() > 1024 * 1024 {
-                return Err(format!("{} exceeds 1 MiB", path.display()).into());
-            }
-            blocks.push(Block {
-                tool: id,
-                text: content,
-            });
         }
     }
     if json {
-        return write_json(&blocks);
+        write_json(&blocks)?;
+    } else {
+        let (mut report, color) = report();
+        for block in blocks {
+            report.section(&block.tool, None);
+            report.line(&block.text);
+        }
+        print_report(&report, color)?;
     }
-    let (mut report, color) = report();
-    for block in blocks {
-        report.section(&block.tool, None);
-        report.line(&block.text);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n").into())
     }
-    print_report(&report, color)
 }

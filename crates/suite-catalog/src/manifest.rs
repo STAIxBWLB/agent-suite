@@ -38,6 +38,8 @@ pub enum McpTool {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConsolePlugin {
+    #[serde(default)]
+    pub priority: i32,
     pub path: String,
     pub tool: Option<String>,
     pub api: Option<u32>,

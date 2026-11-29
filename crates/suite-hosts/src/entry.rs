@@ -219,8 +219,12 @@ fn assert_suite_owner(
 
 fn edit_config<T>(target: &Target, operation: impl FnOnce() -> Result<T>) -> Result<T> {
     operation().map_err(|error| {
-        if error.is::<Refusal>() {
-            error
+        if let Some(refusal) = error.downcast_ref::<Refusal>() {
+            if refusal.file.as_os_str().is_empty() {
+                refuse(refusal.code, &target.file, &refusal.reason)
+            } else {
+                error
+            }
         } else {
             refuse(
                 "invalid-configuration",
@@ -405,19 +409,19 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
             remove_recovery(backup)?;
             return Ok(outcome(target, path, change, None));
         }
-        if current != plan.before || after != plan.after {
-            return Err(refuse(
-                "changed-since-preview",
-                &target.file,
-                "configuration changed since preview; generate a fresh plan",
-            ));
-        }
         if previous
             .as_ref()
             .is_some_and(|previous| previous.intent == plan.intent && previous.owner == plan.owner)
             && change == Change::Unchanged
         {
             return Ok(outcome(target, path, change, None));
+        }
+        if current != plan.before || after != plan.after {
+            return Err(refuse(
+                "changed-since-preview",
+                &target.file,
+                "configuration changed since preview; generate a fresh plan",
+            ));
         }
         let legacy = if previous.is_none() {
             receipt_legacy::find(directory, target, &plan.legacy_paths)?
@@ -701,7 +705,14 @@ fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<
             Legacy::Memory { after, .. } => codec.read(after)?.filter(Value::is_object),
             Legacy::Entry { installed, .. } => Some(installed.clone()),
         };
-        if installed.is_none() || live != installed {
+        if installed.is_none() {
+            return Err(refuse(
+                "invalid-receipt",
+                &target.file,
+                "legacy receipt has no installed MCP entry; inspect the original receipt",
+            ));
+        }
+        if live != installed {
             return Err(refuse(
                 "managed-entry-changed",
                 &target.file,

@@ -44,7 +44,11 @@ impl Codec<'_> {
     fn document(&self, image: &Image) -> Result<Document> {
         let text = image.text("{}")?;
         if text.len() > CONFIG_LIMIT {
-            return Err("JSON document exceeds 8 MiB".into());
+            return Err(crate::refuse(
+                "size-limit",
+                std::path::Path::new(""),
+                "JSON document exceeds 8 MiB",
+            ));
         }
         let _: Value = serde_json::from_str(&text)?;
         let root = object(&text, whitespace(text.as_bytes(), 0))?;
@@ -162,7 +166,7 @@ impl Codec<'_> {
                         .insert(format!("{}:{body}", serde_json::to_string(key)?)),
                 );
             }
-            (Some(container), Some(servers))
+            (Some(_), Some(servers))
                 if value.is_none()
                     && !options.keep_empty
                     && servers

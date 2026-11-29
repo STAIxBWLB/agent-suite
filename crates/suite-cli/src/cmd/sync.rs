@@ -33,7 +33,7 @@ pub(super) struct Options {
     tools: String,
     #[arg(long, value_name = "DIR")]
     workspace: Option<PathBuf>,
-    /// Point hosts at the tools' stable launchers.
+    /// Use the stable tool launcher (the default in this phase).
     #[arg(long = "direct")]
     _direct: bool,
     #[arg(long, conflicts_with = "undo")]
@@ -90,7 +90,13 @@ pub(super) fn environment() -> Environment {
 
 pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     let variables = environment();
-    let home = PathBuf::from(variables.get("HOME").ok_or("HOME is not set")?).canonicalize()?;
+    let home = PathBuf::from(variables.get("HOME").ok_or("HOME is not set")?);
+    let home = home.canonicalize().map_err(|error| {
+        format!(
+            "resolve HOME {}: {error}; set HOME to an existing directory",
+            home.display()
+        )
+    })?;
     let environment = HostEnvironment {
         home: &home,
         variables: &variables,
@@ -98,7 +104,14 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     let workspace = options
         .workspace
         .as_ref()
-        .map(|path| path.canonicalize())
+        .map(|path| {
+            path.canonicalize().map_err(|error| {
+                format!(
+                    "resolve workspace {}: {error}; pass an existing directory to --workspace",
+                    path.display()
+                )
+            })
+        })
         .transpose()?;
     let hosts = select(
         &options.hosts,
@@ -387,7 +400,9 @@ fn plugin(
     Ok(console::Plugin {
         api,
         tool: slot(tool, Some(metadata)).into(),
-        sha256: file_digest(&module)?,
+        sha256: file_digest(&module).map_err(|error| format!(
+            "hash console module {} for {id} {version}: {error}; inspect its permissions or reinstall", module.display()
+        ))?,
         module,
     })
 }
@@ -398,18 +413,17 @@ pub(super) fn package_path(
     version: &Version,
     relative: &Path,
 ) -> Result<PathBuf> {
-    let root = context
-        .store
-        .version_dir(&tool.id, version)
-        .canonicalize()?;
+    let resolve = |path: &Path| {
+        path.canonicalize().map_err(|error| {
+        format!("resolve {} for {} {version}: {error}; reinstall with asuite install {} --version {version} or correct its package metadata", path.display(), tool.id, tool.id)
+    })
+    };
+    let root = resolve(&context.store.version_dir(&tool.id, version))?;
     let package = match tool.kind {
-        Kind::Npm => root
-            .join("node_modules")
-            .join(&tool.source)
-            .canonicalize()?,
+        Kind::Npm => resolve(&root.join("node_modules").join(&tool.source))?,
         Kind::Release => root.clone(),
     };
-    let asset = package.join(relative).canonicalize()?;
+    let asset = resolve(&package.join(relative))?;
     if !package.starts_with(&root) || !asset.starts_with(&package) {
         return Err(format!(
             "{} is outside the installed {} package",
@@ -435,10 +449,23 @@ fn console_actions(
         let (tool, metadata) = plugin_metadata(context, id, &current[id])?;
         providers.insert(id, (tool, metadata));
     }
-    let mut counts = BTreeMap::new();
+    let priority_of = |tool: &Tool, metadata: &ConsolePlugin| {
+        tool.console_plugin
+            .as_ref()
+            .map_or(metadata.priority, |catalog| catalog.priority)
+    };
+    let mut priorities = BTreeMap::<&str, (i32, usize)>::new();
     for (tool, metadata) in providers.values() {
-        if metadata.is_some() {
-            *counts.entry(slot(tool, metadata.as_ref())).or_insert(0) += 1;
+        if let Some(metadata) = metadata {
+            let priority = priority_of(tool, metadata);
+            let best = priorities
+                .entry(slot(tool, Some(metadata)))
+                .or_insert((priority, 0));
+            if priority > best.0 {
+                *best = (priority, 1);
+            } else if priority == best.0 {
+                best.1 += 1;
+            }
         }
     }
     for (&id, (tool, metadata)) in &providers {
@@ -452,7 +479,11 @@ fn console_actions(
                 Ok(None)
             }
         } else if let Some(metadata) = metadata {
-            if counts[name] > 1 {
+            let (priority, count) = priorities[name];
+            if priority_of(tool, metadata) < priority {
+                continue;
+            }
+            if count > 1 {
                 Err(Box::new(Refusal {
                     code: "invalid-entry",
                     file: action.file.clone().unwrap_or_default(),
@@ -463,7 +494,7 @@ fn console_actions(
                     as Box<dyn std::error::Error + Send + Sync>)
             } else {
                 plugin(context, tool, &current[id], metadata).and_then(|plugin| {
-                    let plan = console::plan(&root, &directory, &plugin)?;
+                    let plan = console::plan(&root, &directory, &plugin, true)?;
                     let change = plan.change;
                     if options.apply {
                         console::apply(plan)?;
@@ -487,46 +518,39 @@ fn console_actions(
 pub(super) fn refresh_console(
     context: &Context,
     candidates: &BTreeMap<String, Version>,
-) -> Result<()> {
-    let (root, directory) = console_locations(context, &environment())?;
-    let mut plans = Vec::new();
+) -> Vec<String> {
+    if !context.store.home().join("receipts").exists() {
+        return Vec::new();
+    }
+    let (root, directory) = match console_locations(context, &environment()) {
+        Ok(locations) => locations,
+        Err(error) => {
+            return vec![format!(
+                "console refresh skipped: {error}; correct AGENTHUB_HOME and run asuite sync --hosts console --apply"
+            )];
+        }
+    };
+    let mut warnings = Vec::new();
     for (id, version) in candidates {
-        let (tool, metadata) = plugin_metadata(context, id, version)?;
-        let name = slot(tool, metadata.as_ref());
-        if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
-            let metadata = metadata.as_ref().ok_or_else(|| {
-                format!("{id} {version} has no module for its managed console manifest")
-            })?;
-            let plugin = plugin(context, tool, version, metadata)?;
-            plans.push(console::plan(&root, &directory, &plugin)?);
-        }
-    }
-    let mut applied = Vec::new();
-    for plan in plans {
-        match console::apply(plan) {
-            Ok(receipt) => applied.push(receipt),
-            Err(error) => {
-                let failures = applied
-                    .into_iter()
-                    .rev()
-                    .filter_map(|receipt| receipt.rollback().err())
-                    .collect::<Vec<_>>();
-                if failures.is_empty() {
-                    return Err(error);
-                }
-                return Err(format!(
-                    "{error}; console rollback failed: {}",
-                    failures
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )
-                .into());
+        let mut file = root.join(format!("{id}.json"));
+        let refresh = (|| -> Result<()> {
+            let (tool, metadata) = plugin_metadata(context, id, version)?;
+            let name = slot(tool, metadata.as_ref());
+            file = root.join(format!("{name}.json"));
+            if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
+                let metadata = metadata.as_ref().ok_or_else(|| {
+                    format!("{id} {version} has no module for its managed console manifest")
+                })?;
+                let plugin = plugin(context, tool, version, metadata)?;
+                console::apply(console::plan(&root, &directory, &plugin, false)?)?;
             }
+            Ok(())
+        })();
+        if let Err(error) = refresh {
+            warnings.push(format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display()));
         }
     }
-    Ok(())
+    warnings
 }
 
 fn skill_actions(

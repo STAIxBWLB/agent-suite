@@ -102,7 +102,6 @@ pub fn activate(
     executable: &Path,
     user_bin: &Path,
     adopt: bool,
-    after_pointers: impl FnOnce() -> Result<()>,
 ) -> Result<Activation> {
     let store = store.store();
     let mut selected = current_versions(store)?;
@@ -163,9 +162,6 @@ pub fn activate(
         if let Err(error) = applied {
             return restore_pointers(store, &changes[..=index], error);
         }
-    }
-    if let Err(error) = after_pointers() {
-        return restore_pointers(store, &changes, error);
     }
 
     let live_older = processes

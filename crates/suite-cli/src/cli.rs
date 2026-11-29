@@ -155,7 +155,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
             } else {
                 ids
             };
-            install(&context, selected, version.as_ref(), adopt, false, options)
+            install(&context, selected, version.as_ref(), adopt, options)
         }
         Command::Update { ids, options } => {
             let selected = if ids.is_empty() {
@@ -165,7 +165,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
             } else {
                 ids
             };
-            install(&context, selected, None, false, true, options)
+            install(&context, selected, None, false, options)
         }
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json } => list(&context, json),
@@ -204,7 +204,6 @@ fn install(
     ids: Vec<String>,
     version: Option<&Version>,
     adopt: bool,
-    refresh_console: bool,
     options: Options,
 ) -> Result<()> {
     let mut selection = BTreeMap::new();
@@ -246,15 +245,12 @@ fn install(
         &context.executable,
         &context.user_bin,
         adopt,
-        || {
-            if refresh_console {
-                sync::refresh_console(context, &selection)
-            } else {
-                Ok(())
-            }
-        },
     )?;
-    show_activation(&result, options.json)
+    show_activation(
+        &result,
+        &sync::refresh_console(context, &selection),
+        options.json,
+    )
 }
 
 fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
@@ -278,9 +274,12 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         &context.executable,
         &context.user_bin,
         false,
-        || sync::refresh_console(context, &candidates),
     )?;
-    show_activation(&result, options.json)
+    show_activation(
+        &result,
+        &sync::refresh_console(context, &candidates),
+        options.json,
+    )
 }
 
 #[derive(Serialize)]
@@ -400,9 +399,18 @@ fn show_plan(selection: &BTreeMap<String, Version>, options: Options) -> Result<
     print_report(&report, color)
 }
 
-fn show_activation(result: &Activation, json: bool) -> Result<()> {
+fn show_activation(result: &Activation, console_warnings: &[String], json: bool) -> Result<()> {
     if json {
-        return write_json(result);
+        #[derive(Serialize)]
+        struct ActivationOutput<'a> {
+            #[serde(flatten)]
+            activation: &'a Activation,
+            console_warnings: &'a [String],
+        }
+        return write_json(&ActivationOutput {
+            activation: result,
+            console_warnings,
+        });
     }
     let (mut report, color) = report();
     report.section("Active versions", None);
@@ -425,6 +433,9 @@ fn show_activation(result: &Activation, json: bool) -> Result<()> {
         report.bullet("warn", &format!("kept existing {}", path.display()), false);
     }
     show_compatibility(&mut report, &result.compatibility);
+    for warning in console_warnings {
+        report.bullet("warn", warning, false);
+    }
     show_inspection_warning(&mut report, result.inspection_warning.as_deref());
     print_report(&report, color)
 }

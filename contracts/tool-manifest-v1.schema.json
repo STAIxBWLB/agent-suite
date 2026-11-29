@@ -66,6 +66,7 @@
       "required": ["path"],
       "properties": {
         "path": { "$ref": "#/$defs/path" },
+        "priority": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
         "tool": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{1,15}$" },
         "api": { "$ref": "#/$defs/api" }
       }

@@ -80,11 +80,11 @@ pub struct Receipt {
     pub version: u32,
     #[serde(flatten)]
     pub target: Target,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
     pub intent: String,
     pub before: Image,
     pub after: Image,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
 }

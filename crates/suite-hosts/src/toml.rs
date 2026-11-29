@@ -74,7 +74,11 @@ impl Codec<'_> {
 
 fn parse(text: &str) -> Result<Table> {
     if text.len() > CONFIG_LIMIT {
-        return Err("TOML document exceeds 8 MiB".into());
+        return Err(crate::refuse(
+            "size-limit",
+            std::path::Path::new(""),
+            "TOML document exceeds 8 MiB",
+        ));
     }
     Ok(text.parse()?)
 }

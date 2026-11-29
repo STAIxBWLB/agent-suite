@@ -63,7 +63,7 @@ kind = "npm"
 source = "@staix/vault-mem-ui"
 pin = "0.2.0"
 binaries = ["vmem-ui"]
-console_plugin = { path = "src/plugin/index.ts", api = 1, tool = "vmem" }
+console_plugin = { path = "src/plugin/index.ts", api = 1, tool = "vmem", priority = 1 }
 
 [[tools]]
 id = "acon"

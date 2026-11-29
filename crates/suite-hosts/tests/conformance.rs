@@ -183,14 +183,24 @@ fn package_receipts_round_trip_and_undo() {
             &ResolveOptions::default(),
         )
         .unwrap();
-        let mut receipt: Receipt = serde_json::from_value(read(filename)).unwrap();
-        receipt.target.file = paths.paths["copilot"][0].clone();
+        let upstream = fs::read_to_string(Path::new(FIXTURES).join(filename))
+            .unwrap()
+            .replace("$FIXTURE", home.to_str().unwrap());
+        let target = Target {
+            host: "copilot".into(),
+            file: paths.paths["copilot"][0].clone(),
+            name: "managed".into(),
+        };
         let dir = paths.suite_receipts.as_deref().unwrap();
-        let path = receipt_path(dir, &receipt.target).unwrap();
-        write_receipt(&path, &Image::absent(), Some(&receipt)).unwrap();
-        let (image, read) = read_receipt(&path, &receipt.target).unwrap();
-        assert_eq!(read.as_ref(), Some(&receipt));
-        assert_eq!(write_receipt(&path, &image, read.as_ref()).unwrap(), image);
+        let path = receipt_path(dir, &target).unwrap();
+        write(&path, &upstream, 0o600);
+        let (image, loaded) = read_receipt(&path, &target).unwrap();
+        let receipt = loaded.unwrap();
+        write_receipt(&path, &image, Some(&receipt)).unwrap();
+        // Upstream writeReceipt uses JSON.stringify, retaining fixture member order.
+        let compact =
+            serde_json::to_vec(&serde_json::from_str::<Value>(&upstream).unwrap()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), compact);
         write(
             &receipt.target.file,
             receipt.after.decode().unwrap().unwrap(),

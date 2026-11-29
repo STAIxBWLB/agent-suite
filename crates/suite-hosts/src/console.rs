@@ -27,11 +27,6 @@ pub struct Plan {
     receipt: Receipt,
 }
 
-pub struct Applied {
-    plan: Plan,
-    written_receipt: Image,
-}
-
 pub fn root(hub: &Path) -> Result<PathBuf> {
     Ok(canonical(hub)?.join("console/plugins"))
 }
@@ -64,7 +59,7 @@ pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Pat
         .is_some_and(|module| Path::new(module).starts_with(package)))
 }
 
-pub fn plan(root: &Path, directory: &Path, plugin: &Plugin) -> Result<Plan> {
+pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
     let target = target(root, &plugin.tool)?;
     let path = receipt::receipt_path(directory, &target)?;
     let (prior_receipt, previous) = receipt::read_receipt(&path, &target)?;
@@ -114,12 +109,13 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin) -> Result<Plan> {
         });
     }
     if let Some(previous) = &previous
+        && !repair_drift
         && before != previous.after
     {
         return Err(refuse(
             "managed-entry-changed",
             &file,
-            "console manifest changed since installation",
+            "console manifest changed since installation; preview asuite sync --hosts console and apply the intended replacement",
         ));
     }
     if let Some(existing) = before.decode()? {
@@ -163,8 +159,8 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin) -> Result<Plan> {
     })
 }
 
-pub fn apply(plan: Plan) -> Result<Applied> {
-    let written_receipt = fs_safe::with_config_lock(&plan.file, || {
+pub fn apply(plan: Plan) -> Result<()> {
+    fs_safe::with_config_lock(&plan.file, || {
         let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
         if image != plan.prior_receipt
             || fs_safe::read_image(&plan.file, CONFIG_LIMIT)? != plan.before
@@ -180,7 +176,7 @@ pub fn apply(plan: Plan) -> Result<Applied> {
                 .as_ref()
                 .is_some_and(|receipt| receipt.pending.is_none() && receipt == &plan.receipt)
         {
-            return Ok(image);
+            return Ok(());
         }
         let mut completed = plan.receipt.clone();
         completed.pending = None;
@@ -196,40 +192,14 @@ pub fn apply(plan: Plan) -> Result<Applied> {
             return Err(error);
         }
         match receipt::write_receipt(&plan.path, &pending, Some(&completed)) {
-            Ok(written) => Ok(written),
+            Ok(_) => Ok(()),
             Err(error) => {
                 fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
                 fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
                 Err(error)
             }
         }
-    })?;
-    Ok(Applied {
-        plan,
-        written_receipt,
     })
-}
-
-impl Applied {
-    pub fn rollback(self) -> Result<()> {
-        let plan = self.plan;
-        fs_safe::with_config_lock(&plan.file, || {
-            if receipt::read_receipt(&plan.path, &plan.receipt.target)?.0 != self.written_receipt {
-                return Err(refuse(
-                    "changed-since-preview",
-                    &plan.file,
-                    "console receipt changed before rollback",
-                ));
-            }
-            fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
-            fs_safe::publish(
-                &plan.path,
-                receipt::RECEIPT_LIMIT,
-                &self.written_receipt,
-                &plan.prior_receipt,
-            )
-        })
-    }
 }
 
 pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
@@ -273,7 +243,7 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
             return Err(refuse(
                 "managed-entry-changed",
                 &target.file,
-                "console manifest changed since installation",
+                "console manifest changed since installation; preview asuite sync --hosts console and apply the intended replacement",
             ));
         }
         stored.pending = Some(Pending {

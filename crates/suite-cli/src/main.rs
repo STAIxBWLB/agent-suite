@@ -1,22 +1,36 @@
-use std::{env, process::ExitCode};
+mod cli;
 
-const HELP: &str = "Usage: asuite <command>\n\nCommands:\n  help     Show help\n  version  Show the installed CLI version";
+use std::{env, path::Path, process::ExitCode};
+use suite_catalog::{Result, activate, store::Store};
+use suite_cli::output;
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [] => println!("{HELP}"),
-        [command] if command == "help" || command == "--help" => println!("{HELP}"),
-        [command] if command == "version" || command == "--version" => {
-            println!("asuite {}", env!("CARGO_PKG_VERSION"));
-        }
-        _ => {
-            eprintln!(
-                "{}",
-                suite_cli::output::usage_error("unknown arguments. Run asuite help for usage.")
-            );
-            return ExitCode::from(2);
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", output::usage_error(&error.to_string()));
+            ExitCode::FAILURE
         }
     }
-    ExitCode::SUCCESS
+}
+
+fn run() -> Result<()> {
+    let executable = env::current_exe()?.canonicalize()?;
+    if executable
+        .file_name()
+        .is_some_and(|name| name == activate::LAUNCHER)
+    {
+        let home = executable
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("cannot locate suite home for launcher")?;
+        let mut arguments = env::args_os();
+        let invoked = arguments.next().ok_or("launcher name missing")?;
+        let name = Path::new(&invoked)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid launcher name")?;
+        return activate::launch(&Store::new(home), name, arguments);
+    }
+    cli::run(executable)
 }

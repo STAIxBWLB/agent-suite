@@ -23,6 +23,6 @@ export AGENT_SUITE_HOME="$scratch/agent-suite"
 mkdir -p "$HOME" "$AGENTHUB_HOME" "$AGENT_SUITE_HOME"
 cargo test --workspace --locked --offline -- --test-threads=2
 cargo run --quiet --locked --offline --bin asuite -- help |
-  awk '/^Commands:$/ { commands=1; next } commands && NF {print $1}' > "$scratch/commands"
+  awk '/^Commands:$/ { commands=1; next } commands && /^[^[:space:]]/ { exit } commands && NF { print $1 }' > "$scratch/commands"
 awk -F '`' '/^\| `asuite [^ -]/ { split($2, words, " "); print words[2] }' README.md |
   diff - "$scratch/commands"

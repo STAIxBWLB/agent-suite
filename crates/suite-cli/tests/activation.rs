@@ -1,0 +1,274 @@
+use semver::Version;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+};
+use suite_catalog::{
+    activate::{self, pointer},
+    catalog::Catalog,
+    manifest::Manifest,
+    store::{StagedPackage, Store},
+};
+use tempfile::TempDir;
+
+struct Fixture {
+    _temp: TempDir,
+    store: Store,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new(catalog: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_path = temp.path().join("suite");
+        fs::create_dir(&catalog_path).unwrap();
+        fs::write(catalog_path.join("catalog.toml"), catalog).unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        Self {
+            _temp: temp,
+            store: Store::new(catalog_path),
+            home,
+        }
+    }
+
+    fn set_catalog(&self, content: &str) {
+        fs::write(self.store.home().join("catalog.toml"), content).unwrap();
+    }
+
+    fn bin(&self, name: &str) -> PathBuf {
+        self.home.join(".local/bin").join(name)
+    }
+
+    fn command(&self, path: impl AsRef<Path>) -> Command {
+        let mut command = Command::new(path.as_ref());
+        command
+            .env("HOME", &self.home)
+            .env("AGENT_SUITE_HOME", self.store.home())
+            .env("AGENTHUB_HOME", self._temp.path().join("hub"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(env!("CARGO_BIN_EXE_asuite"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn checked(&self, args: &[&str]) -> Value {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn stage(&self, id: &str, version: &str, body: &str, manifest: Option<Value>) {
+        let catalog = Catalog::load(self.store.home()).unwrap();
+        let tool = catalog.get(id).unwrap();
+        let locked = self.store.lock().unwrap();
+        let version = Version::parse(version).unwrap();
+        locked
+            .install_staged(tool, &version, |root| {
+                let path = root.join(id);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+                let manifest = manifest
+                    .as_ref()
+                    .map(|data| Manifest::parse(&serde_json::to_vec(data)?))
+                    .transpose()?;
+                Ok(StagedPackage {
+                    binaries: [(id.into(), PathBuf::from(id))].into(),
+                    manifest,
+                    ..StagedPackage::default()
+                })
+            })
+            .unwrap();
+    }
+}
+
+fn tool_catalog(version: &str) -> String {
+    format!(
+        r#"version = 1
+[[tools]]
+id = "fixture"
+kind = "release"
+source = "example/fixture"
+pin = "{version}"
+binaries = ["fixture"]
+requires = [{{ tool = "missing", version = "^1.0" }}]
+"#
+    )
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn update_preserves_a_launched_process_and_reports_the_old_version() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        r#"
+if [ "${1:-}" = hold ]; then
+    printf 'old\n'
+    exec sleep 30
+fi
+printf 'old\n'
+"#,
+        None,
+    );
+    fixture.stage("fixture", "2.0.0", "printf 'new\n'", None);
+    fixture.checked(&["install", "fixture", "--json"]);
+    let stable = fixture.store.home().join("bin/fixture");
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        PathBuf::from(activate::LAUNCHER)
+    );
+    assert_eq!(fs::read_link(fixture.bin("fixture")).unwrap(), stable);
+
+    let mut child = Running(
+        fixture
+            .command(fixture.bin("fixture"))
+            .arg("hold")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    assert_eq!(line, "old\n");
+
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    let update = fixture.checked(&["update", "--json"]);
+    assert_eq!(update["changes"][0]["current"], "2.0.0");
+    assert_eq!(update["changes"][0]["previous"], "1.0.0");
+    assert_eq!(
+        update["live_older"][0],
+        json!({"id":"fixture","version":"1.0.0","pid":child.0.id()})
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        fixture
+            .command(fixture.bin("fixture"))
+            .output()
+            .unwrap()
+            .stdout,
+        b"new\n"
+    );
+
+    let list = fixture.checked(&["list", "--json"]);
+    assert_eq!(list["tools"][0]["current"], "2.0.0");
+    assert_eq!(list["tools"][0]["latest"], "2.0.0");
+    assert_eq!(list["tools"][0]["live_processes"][0]["pid"], child.0.id());
+    assert_eq!(list["compatibility"][0]["state"], "unknown");
+
+    let dry_run = fixture.checked(&["rollback", "fixture", "--dry-run", "--json"]);
+    assert_eq!(dry_run["activate"]["fixture"], "1.0.0");
+    assert_eq!(
+        pointer(&fixture.store, "fixture", "current")
+            .unwrap()
+            .unwrap()
+            .to_string(),
+        "2.0.0"
+    );
+    fixture.checked(&["rollback", "fixture", "--json"]);
+    assert_eq!(
+        fixture
+            .command(fixture.bin("fixture"))
+            .output()
+            .unwrap()
+            .stdout,
+        b"old\n"
+    );
+}
+
+#[test]
+fn incompatible_manifest_refuses_activation_before_current_moves() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "acon"
+kind = "release"
+source = "example/acon"
+pin = "1.0.0"
+binaries = ["acon"]
+console_api = 1
+
+[[tools]]
+id = "plugin"
+kind = "release"
+source = "example/plugin"
+pin = "2.0.0"
+binaries = ["plugin"]
+console_plugin = {path = "plugin.js", api = 1}
+"#,
+    );
+    fixture.stage("acon", "1.0.0", "exit 0", None);
+    fixture.stage("plugin", "1.0.0", "exit 0", None);
+    fixture.stage(
+        "plugin",
+        "2.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "2.0.0", "consolePlugin": { "path": "plugin.js", "api": 2 }
+        })),
+    );
+    fixture.checked(&["install", "acon", "--json"]);
+    fixture.checked(&["install", "plugin", "--version", "1.0.0", "--json"]);
+
+    let rejected = fixture.run(&["update", "plugin", "--json"]);
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("plugin 2.0.0 plugin API 2"), "{error}");
+    assert!(error.contains("acon 1.0.0 API 1"), "{error}");
+    assert_eq!(
+        pointer(&fixture.store, "plugin", "current")
+            .unwrap()
+            .unwrap()
+            .to_string(),
+        "1.0.0"
+    );
+}
+
+#[test]
+fn only_adopt_replaces_foreign_local_bin_paths() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    let link = fixture.bin("fixture");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::write(&link, "owner file").unwrap();
+
+    let first = fixture.checked(&["install", "fixture", "--json"]);
+    assert_eq!(first["preserved_links"], json!([link]));
+    assert_eq!(fs::read_to_string(&link).unwrap(), "owner file");
+
+    fs::remove_file(&link).unwrap();
+    symlink("foreign-target", &link).unwrap();
+    fixture.checked(&["install", "fixture", "--json"]);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from("foreign-target")
+    );
+
+    fixture.checked(&["install", "fixture", "--adopt", "--json"]);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        fixture.store.home().join("bin/fixture")
+    );
+}

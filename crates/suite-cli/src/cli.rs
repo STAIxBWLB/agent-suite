@@ -1,0 +1,444 @@
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use semver::Version;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+};
+use suite_catalog::{
+    Result,
+    activate::{self, Activation},
+    catalog::{Catalog, Kind, Tool},
+    compat::{self, Compatibility, State},
+    npm,
+    process::{self, LiveProcess},
+    release,
+    store::Store,
+};
+use suite_cli::output::{self, Report, ReportOptions};
+
+#[derive(Parser)]
+#[command(
+    name = "asuite",
+    version,
+    about = "Manage versioned agent tool installs",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Install and activate tools.
+    Install {
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        ids: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, value_name = "X.Y.Z")]
+        version: Option<Version>,
+        #[arg(long)]
+        adopt: bool,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Update selected tools, or all active tools when no IDs are given.
+    Update {
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Activate the previous version of one tool.
+    Rollback {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Show installed versions, process usage and compatibility.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show command usage.
+    Help,
+    /// Print the installed CLI version.
+    Version,
+}
+
+#[derive(Args, Clone, Copy)]
+struct Options {
+    /// Show the changes without installing or activating tools.
+    #[arg(long)]
+    dry_run: bool,
+    /// Emit machine-readable output.
+    #[arg(long)]
+    json: bool,
+}
+
+struct Context {
+    executable: PathBuf,
+    user_bin: PathBuf,
+    store: Store,
+    catalog: Catalog,
+}
+
+pub fn run(executable: PathBuf) -> Result<()> {
+    let cli = Cli::parse();
+    let command = match cli.command {
+        None | Some(Command::Help) => {
+            Cli::command().print_help()?;
+            println!();
+            return Ok(());
+        }
+        Some(Command::Version) => {
+            println!("asuite {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(command) => command,
+    };
+
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+    let user_bin = absolute(home.join(".local/bin"))?;
+    let home = absolute(
+        env::var_os("AGENT_SUITE_HOME")
+            .map_or_else(|| home.join(".local/share/agent-suite"), PathBuf::from),
+    )?;
+    let catalog = Catalog::load(&home)?;
+    let context = Context {
+        executable,
+        user_bin,
+        store: Store::new(home),
+        catalog,
+    };
+
+    match command {
+        Command::Install {
+            ids,
+            all,
+            version,
+            adopt,
+            options,
+        } => {
+            let selected = if all {
+                context
+                    .catalog
+                    .tools
+                    .iter()
+                    .map(|tool| tool.id.to_owned())
+                    .collect()
+            } else {
+                ids
+            };
+            install(&context, selected, version.as_ref(), adopt, options)
+        }
+        Command::Update { ids, options } => {
+            let selected = if ids.is_empty() {
+                activate::current_versions(&context.store)?
+                    .into_keys()
+                    .collect()
+            } else {
+                ids
+            };
+            install(&context, selected, None, false, options)
+        }
+        Command::Rollback { id, options } => rollback(&context, &id, options),
+        Command::List { json } => list(&context, json),
+        Command::Help | Command::Version => unreachable!("handled before loading the store"),
+    }
+}
+
+fn absolute(path: PathBuf) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(env::current_dir()?.join(path))
+    }
+}
+
+fn registry(context: &Context) -> &str {
+    context
+        .catalog
+        .registry
+        .as_deref()
+        .unwrap_or(npm::DEFAULT_REGISTRY)
+}
+
+fn latest(context: &Context, tool: &Tool) -> Result<Version> {
+    match tool.kind {
+        Kind::Npm => npm::latest(registry(context), &tool.source),
+        Kind::Release => release::latest(&tool.source),
+    }
+}
+
+fn install(
+    context: &Context,
+    ids: Vec<String>,
+    version: Option<&Version>,
+    adopt: bool,
+    options: Options,
+) -> Result<()> {
+    let mut selection = BTreeMap::new();
+    for id in ids.into_iter().collect::<BTreeSet<_>>() {
+        let tool = context
+            .catalog
+            .get(&id)
+            .ok_or_else(|| format!("unknown tool {id}"))?;
+        let version = match version.or(tool.pin.as_ref()) {
+            Some(version) => version.to_owned(),
+            None => latest(context, tool)?,
+        };
+        selection.insert(id, version);
+    }
+    if options.dry_run || selection.is_empty() {
+        return show_plan(&selection, options);
+    }
+    let locked = context.store.lock()?;
+    for (id, version) in &selection {
+        let tool = context
+            .catalog
+            .get(id)
+            .expect("selection only contains catalog tools");
+        match tool.kind {
+            Kind::Npm => npm::install(&locked, tool, version, registry(context))?,
+            Kind::Release => release::install(&locked, tool, version)?,
+        };
+    }
+    let result = activate::activate(
+        &locked,
+        &context.catalog,
+        &selection,
+        &context.executable,
+        &context.user_bin,
+        adopt,
+    )?;
+    show_activation(&result, options.json)
+}
+
+fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
+    if context.catalog.get(id).is_none() {
+        return Err(format!("unknown tool {id}").into());
+    }
+    let selected = || -> Result<BTreeMap<String, Version>> {
+        let version = activate::pointer(&context.store, id, "previous")?
+            .ok_or_else(|| format!("{id} has no previous version"))?;
+        Ok(BTreeMap::from([(id.to_owned(), version)]))
+    };
+    if options.dry_run {
+        return show_plan(&selected()?, options);
+    }
+    let locked = context.store.lock()?;
+    let result = activate::activate(
+        &locked,
+        &context.catalog,
+        &selected()?,
+        &context.executable,
+        &context.user_bin,
+        false,
+    )?;
+    show_activation(&result, options.json)
+}
+
+#[derive(Serialize)]
+struct ToolState {
+    id: String,
+    installed: Vec<Version>,
+    current: Option<Version>,
+    previous: Option<Version>,
+    latest: Option<Version>,
+    live_processes: Vec<LiveProcess>,
+}
+
+#[derive(Serialize)]
+struct Status {
+    tools: Vec<ToolState>,
+    compatibility: Vec<Compatibility>,
+}
+
+fn list(context: &Context, json: bool) -> Result<()> {
+    let selected = activate::current_versions(&context.store)?;
+    let compatibility = compat::evaluate(&context.store, &context.catalog, &selected)?;
+    let live = process::leases(&context.store)?;
+    let tools = context
+        .catalog
+        .tools
+        .iter()
+        .map(|tool| {
+            let id = tool.id.as_str();
+            let installed = activate::installed_versions(&context.store, id)?;
+            let latest = tool.pin.clone().or_else(|| {
+                (!installed.is_empty())
+                    .then(|| latest(context, tool).ok())
+                    .flatten()
+            });
+            Ok(ToolState {
+                id: tool.id.clone(),
+                installed,
+                current: selected.get(id).cloned(),
+                previous: activate::pointer(&context.store, id, "previous")?,
+                latest,
+                live_processes: live
+                    .iter()
+                    .filter(|process| process.id == id)
+                    .cloned()
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let status = Status {
+        tools,
+        compatibility,
+    };
+    if json {
+        return write_json(&status);
+    }
+    let (mut report, color) = report();
+    report.section("Tools", None);
+    for tool in &status.tools {
+        let installed = tool
+            .installed
+            .iter()
+            .map(Version::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let latest = tool
+            .latest
+            .as_ref()
+            .map_or_else(|| "unknown".into(), Version::to_string);
+        report.note(
+            &format!(
+                "{}  installed [{}]  current {}  previous {}  latest {}",
+                tool.id,
+                installed,
+                version_text(tool.current.as_ref()),
+                version_text(tool.previous.as_ref()),
+                latest
+            ),
+            "value",
+        );
+        show_processes(&mut report, &tool.live_processes);
+    }
+    show_compatibility(&mut report, &status.compatibility);
+    print_report(&report, color)
+}
+
+fn version_text(version: Option<&Version>) -> String {
+    version.map_or_else(|| "-".into(), Version::to_string)
+}
+
+fn show_plan(selection: &BTreeMap<String, Version>, options: Options) -> Result<()> {
+    if options.json {
+        #[derive(Serialize)]
+        struct Plan<'a> {
+            dry_run: bool,
+            activate: &'a BTreeMap<String, Version>,
+        }
+        return write_json(&Plan {
+            dry_run: options.dry_run,
+            activate: selection,
+        });
+    }
+    let (mut report, color) = report();
+    if selection.is_empty() {
+        report.line("No tools selected.");
+    } else {
+        report.section("Planned activation", None);
+        for (id, version) in selection {
+            report.note(&format!("{id} {version}"), "value");
+        }
+    }
+    print_report(&report, color)
+}
+
+fn show_activation(result: &Activation, json: bool) -> Result<()> {
+    if json {
+        return write_json(result);
+    }
+    let (mut report, color) = report();
+    report.section("Active versions", None);
+    for change in &result.changes {
+        report.note(
+            &format!(
+                "{} {} (previous {})",
+                change.id,
+                change.current,
+                version_text(change.previous.as_ref())
+            ),
+            "value",
+        );
+    }
+    if !result.live_older.is_empty() {
+        report.section("Processes on older versions", None);
+        show_processes(&mut report, &result.live_older);
+    }
+    for path in &result.preserved_links {
+        report.bullet("warn", &format!("kept existing {}", path.display()), false);
+    }
+    show_compatibility(&mut report, &result.compatibility);
+    print_report(&report, color)
+}
+
+fn show_processes(report: &mut Report, processes: &[LiveProcess]) {
+    for process in processes {
+        report.note(
+            &format!("{} {} PID {}", process.id, process.version, process.pid),
+            "hint",
+        );
+    }
+}
+
+fn show_compatibility(report: &mut Report, entries: &[Compatibility]) {
+    if entries.is_empty() {
+        return;
+    }
+    report.section("Compatibility", None);
+    for rule in entries {
+        let (marker, label) = match rule.state {
+            State::Compatible => ("ok", "compatible"),
+            State::Incompatible => ("fail", "incompatible"),
+            State::Unknown => ("unknown", "unknown"),
+        };
+        report.bullet(marker, &format!("{label}: {}", rule.detail), false);
+    }
+}
+
+pub(crate) fn write_json(value: &impl Serialize) -> Result<()> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, value)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+pub(crate) fn report() -> (Report, bool) {
+    let tty = io::stdout().is_terminal();
+    let variables = |key: &str| env::var(key).ok();
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(variables)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ascii = !locale.contains("utf-8") && !locale.contains("utf8");
+    let width = variables("COLUMNS")
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0);
+    let color = output::resolve_color(None, "asuite", tty, variables).unwrap_or(false);
+    (Report::new(width, ascii, ReportOptions::default()), color)
+}
+
+pub(crate) fn print_report(report: &Report, color: bool) -> Result<()> {
+    let mut output = io::stdout().lock();
+    for line in report.render(color) {
+        writeln!(output, "{line}")?;
+    }
+    Ok(())
+}

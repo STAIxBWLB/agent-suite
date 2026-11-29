@@ -186,10 +186,25 @@ binaries = ["fixture"]
                 .all(|version| store.version_dir("fixture", version).is_dir())
         );
 
-        let preview = collect(&store, true).unwrap();
+        let pid = child.0.id();
+        let inspect_child = |_store: &Store, roots: &[VersionRoot]| {
+            #[cfg(target_os = "linux")]
+            {
+                process::inspect_test_child(roots, pid)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(process::inspect_roots(_store, roots)?
+                    .into_iter()
+                    .filter(|entry| entry.pid == pid)
+                    .collect())
+            }
+        };
+
+        let preview = collect_with(&store, true, inspect_child).unwrap();
         assert_eq!(preview.would_remove[0].version, versions[1]);
         assert!(store.version_dir("fixture", &versions[1]).is_dir());
-        let report = collect(&store, false).unwrap();
+        let report = collect_with(&store, false, inspect_child).unwrap();
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.removed[0].version, versions[1]);
         assert!(report.kept.iter().any(
@@ -198,7 +213,7 @@ binaries = ["fixture"]
         assert!(child.0.try_wait().unwrap().is_none());
         drop(child);
 
-        let report = collect(&store, false).unwrap();
+        let report = collect_with(&store, false, inspect_child).unwrap();
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.removed[0].version, versions[0]);
         assert_eq!(report.kept.len(), 2);

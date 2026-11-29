@@ -170,6 +170,20 @@ pub(crate) fn inspect_roots(store: &Store, roots: &[VersionRoot]) -> Result<Vec<
     Ok(live)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inspect_test_child(roots: &[VersionRoot], pid: u32) -> Result<Vec<LiveProcess>> {
+    let mut live = Vec::new();
+    platform::inspect_pid(
+        &Path::new("/proc").join(pid.to_string()),
+        roots,
+        pid,
+        &mut live,
+    )?;
+    live.sort_unstable();
+    live.dedup();
+    Ok(live)
+}
+
 fn match_path(path: &Path, roots: &[VersionRoot], pid: u32, out: &mut Vec<LiveProcess>) {
     for root in roots {
         if path.starts_with(&root.path) {
@@ -239,7 +253,7 @@ mod platform {
         Ok(())
     }
 
-    fn inspect_pid(
+    pub(super) fn inspect_pid(
         directory: &Path,
         roots: &[VersionRoot],
         pid: u32,

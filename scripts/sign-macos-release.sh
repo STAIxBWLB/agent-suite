@@ -3,19 +3,19 @@ set -euo pipefail
 
 binary="${1:?path to asuite is required}"
 verify_binary() {
-[[ "${APPLE_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] ||
-  { echo "Invalid APPLE_TEAM_ID" >&2; exit 1; }
+  local binary="${1:?path to asuite is required}" details
+  [[ "${APPLE_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] ||
+    { echo "Invalid APPLE_TEAM_ID" >&2; exit 1; }
 
-codesign --verify --strict -R "=anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$binary"
-details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
-grep -E '^Authority=Developer ID Application:' <<<"$details" >/dev/null
-grep -E '^CodeDirectory .*flags=.*[(]runtime[)]' <<<"$details" >/dev/null
-grep -E '^Timestamp=.' <<<"$details" >/dev/null
-if grep -Ei '^Timestamp=(none|not set)' <<<"$details" >/dev/null; then
-  echo "The signature lacks a secure timestamp" >&2
-  exit 1
-fi
-
+  codesign --verify --strict -R "=anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$binary"
+  details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
+  grep -E '^Authority=Developer ID Application:' <<<"$details" >/dev/null
+  grep -E '^CodeDirectory .*flags=.*[(]runtime[)]' <<<"$details" >/dev/null
+  grep -E '^Timestamp=.' <<<"$details" >/dev/null
+  if grep -Ei '^Timestamp=(none|not set)' <<<"$details" >/dev/null; then
+    echo "The signature lacks a secure timestamp" >&2
+    exit 1
+  fi
 }
 
 if [[ "$binary" == --verify-archive ]]; then

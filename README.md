@@ -18,15 +18,15 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 
 ## Store
 
-The store defaults to `~/.local/share/agent-suite`. Set `AGENT_SUITE_HOME` to choose another directory. A `catalog.toml` in that directory overrides the embedded [catalog](catalog/v1.toml).
+The store defaults to `~/.local/share/agent-suite`. Set `AGENT_SUITE_HOME` to choose another directory. A `catalog.toml` in that directory overrides the embedded [catalog](catalog/v1.toml). The store directory must be owned by the invoking user and have mode `0700`.
 
 Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
 
-Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions still in use.
+Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID.
 
 ## Release dry run
 
-A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archives in GitHub Actions. The release workflow retains prerelease archives as Actions artifacts.
+A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archives in GitHub Actions. The release workflow retains prerelease archives as Actions artifacts. Both macOS targets require the release signing credentials and `APPLE_TEAM_ID` for Developer ID signing, hardened runtime and notarization.
 
 ## Boundaries
 

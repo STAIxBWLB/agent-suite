@@ -25,6 +25,7 @@ pub struct KeptVersion {
 #[derive(Serialize)]
 pub struct GcReport {
     pub dry_run: bool,
+    pub inspected_uid: u32,
     pub kept: Vec<KeptVersion>,
     pub removed: Vec<VersionRef>,
     pub would_remove: Vec<VersionRef>,
@@ -39,12 +40,19 @@ fn collect_with(
     dry_run: bool,
     inspect: impl FnOnce(&Store, &[VersionRoot]) -> Result<Vec<LiveProcess>>,
 ) -> Result<GcReport> {
+    let inspected_uid = process::invoking_uid();
+    if inspected_uid == 0 {
+        return Err("GC does not inspect root processes; run it as the suite owner".into());
+    }
     let _lock = if dry_run || !store.home().exists() {
         None
     } else {
         Some(store.lock()?)
     };
     let roots = process::roots(store)?;
+    if !roots.is_empty() {
+        store.validate_home()?;
+    }
     let live = inspect(store, &roots)
         .map_err(|error| format!("process inspection failed; no versions deleted: {error}"))?;
     let mut pointers = BTreeMap::new();
@@ -61,6 +69,7 @@ fn collect_with(
 
     let mut report = GcReport {
         dry_run,
+        inspected_uid,
         kept: Vec::new(),
         removed: Vec::new(),
         would_remove: Vec::new(),
@@ -171,15 +180,20 @@ binaries = ["fixture"]
         assert_eq!(ready, "ready\n");
 
         let failure = collect_with(&store, false, |_, _| {
+            #[cfg(target_os = "linux")]
+            process::inspect_scope(
+                process::invoking_uid(),
+                [Ok((child.0.id(), process::invoking_uid()))],
+                |_| Err(std::io::Error::from_raw_os_error(libc::EACCES).into()),
+            )?;
             Err("fixture scanner denied fd inspection".into())
         })
         .err()
         .unwrap()
         .to_string();
-        assert!(
-            failure.contains("fixture scanner denied fd inspection"),
-            "{failure}"
-        );
+        assert!(failure.contains("no versions deleted"), "{failure}");
+        #[cfg(target_os = "linux")]
+        assert!(failure.contains("Permission denied"), "{failure}");
         assert!(
             versions
                 .iter()
@@ -190,7 +204,20 @@ binaries = ["fixture"]
         let inspect_child = |_store: &Store, roots: &[VersionRoot]| {
             #[cfg(target_os = "linux")]
             {
-                process::inspect_test_child(roots, pid)
+                let uid = process::invoking_uid();
+                let mut live = Vec::new();
+                process::inspect_scope(
+                    uid,
+                    [Ok((10, 0)), Ok((11, uid + 1)), Ok((pid, uid))],
+                    |candidate| {
+                        if candidate != pid {
+                            return Err(std::io::Error::from_raw_os_error(libc::EACCES).into());
+                        }
+                        live = process::inspect_test_child(roots, pid)?;
+                        Ok(())
+                    },
+                )?;
+                Ok(live)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -205,6 +232,7 @@ binaries = ["fixture"]
         assert_eq!(preview.would_remove[0].version, versions[1]);
         assert!(store.version_dir("fixture", &versions[1]).is_dir());
         let report = collect_with(&store, false, inspect_child).unwrap();
+        assert_eq!(report.inspected_uid, process::invoking_uid());
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.removed[0].version, versions[1]);
         assert!(report.kept.iter().any(

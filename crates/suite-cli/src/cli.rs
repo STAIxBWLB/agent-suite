@@ -403,6 +403,7 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
         return write_json(&result);
     }
     let (mut report, color) = report();
+    report.note(&format!("Inspected UID {}", result.inspected_uid), "hint");
     let (label, versions) = if options.dry_run {
         ("Would remove", &result.would_remove)
     } else {

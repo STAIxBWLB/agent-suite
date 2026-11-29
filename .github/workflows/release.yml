@@ -47,10 +47,9 @@ jobs:
           else
             cargo build --locked --offline --release --bin asuite --target "$TARGET"
           fi
-      - name: Sign and notarize macOS artifacts when configured
+      - name: Sign and notarize macOS artifacts
         if: runner.os == 'macOS'
         env:
-          ASUITE_MACOS_SIGNING: ${{ vars.ASUITE_MACOS_SIGNING }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -67,8 +66,27 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  verify-and-attest:
+  verify-macos-artifacts:
     needs: package
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asuite-*-apple-darwin
+          path: dist
+          merge-multiple: true
+      - name: Verify uploaded macOS archives
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            scripts/sign-macos-release.sh --verify-archive "dist/asuite-$GITHUB_REF_NAME-$target.tar.gz"
+          done
+
+  verify-and-attest:
+    needs: [package, verify-macos-artifacts]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -109,8 +127,31 @@ jobs:
           pattern: asuite-*
           path: dist
           merge-multiple: true
-      - name: Publish the verified release
+      - name: Upload verified assets to a draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*
+
+  publish-verified-assets:
+    needs: publish
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify uploaded release assets and publish
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          gh release download "$GITHUB_REF_NAME" --pattern '*-apple-darwin.tar.gz' --pattern '*-apple-darwin.sha256' --dir dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            stem="asuite-$GITHUB_REF_NAME-$target"
+            (cd dist && shasum -a 256 -c "$stem.sha256")
+            scripts/sign-macos-release.sh --verify-archive "dist/$stem.tar.gz"
+          done
+          gh release edit "$GITHUB_REF_NAME" --draft=false

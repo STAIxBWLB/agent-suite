@@ -26,6 +26,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let catalog_path = temp.path().join("suite");
         fs::create_dir(&catalog_path).unwrap();
+        fs::set_permissions(&catalog_path, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(catalog_path.join("catalog.toml"), catalog).unwrap();
         let home = temp.path().join("home");
         fs::create_dir(&home).unwrap();

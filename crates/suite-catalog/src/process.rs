@@ -159,6 +159,11 @@ pub fn inspect(store: &Store) -> Result<Vec<LiveProcess>> {
     inspect_roots(store, &roots(store)?)
 }
 
+pub(crate) fn invoking_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and reads the calling process identity.
+    unsafe { libc::geteuid() }
+}
+
 pub(crate) fn inspect_roots(store: &Store, roots: &[VersionRoot]) -> Result<Vec<LiveProcess>> {
     let mut live =
         leases(store).map_err(|error| format!("launcher lease inspection failed: {error}"))?;
@@ -183,6 +188,9 @@ pub(crate) fn inspect_test_child(roots: &[VersionRoot], pid: u32) -> Result<Vec<
     live.dedup();
     Ok(live)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use platform::inspect_scope;
 
 fn match_path(path: &Path, roots: &[VersionRoot], pid: u32, out: &mut Vec<LiveProcess>) {
     for root in roots {
@@ -220,34 +228,54 @@ fn match_text(value: &[u8], roots: &[VersionRoot], pid: u32, out: &mut Vec<LiveP
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
-
     pub(super) fn inspect(
         _: &Store,
         roots: &[VersionRoot],
         out: &mut Vec<LiveProcess>,
     ) -> Result<()> {
-        // SAFETY: geteuid has no arguments and returns the caller's effective UID.
-        let uid = unsafe { libc::geteuid() };
-        for entry in
-            fs::read_dir("/proc").map_err(|error| format!("read /proc process list: {error}"))?
-        {
-            let entry = entry.map_err(|error| format!("read /proc entry: {error}"))?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
+        let entries =
+            fs::read_dir("/proc").map_err(|error| format!("read /proc process list: {error}"))?;
+        let processes = entries.filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return Some(Err(error.into())),
             };
-            let directory = entry.path();
-            let info = match entry.metadata() {
-                Ok(info) => info,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("stat {}: {error}", directory.display()).into()),
-            };
-            if info.uid() == uid {
-                inspect_pid(&directory, roots, pid, out)?;
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let path = entry.path().join("status");
+            match fs::read_to_string(&path) {
+                Ok(status) => {
+                    Some(effective_uid(&status).map(|uid| (pid, uid)).ok_or_else(|| {
+                        format!("missing effective UID in {}", path.display()).into()
+                    }))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(Err(format!("read {}: {error}", path.display()).into())),
+            }
+        });
+        inspect_scope(invoking_uid(), processes, |pid| {
+            inspect_pid(&Path::new("/proc").join(pid.to_string()), roots, pid, out)
+        })
+    }
+
+    fn effective_uid(status: &str) -> Option<u32> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+
+    pub(super) fn inspect_scope(
+        uid: u32,
+        processes: impl IntoIterator<Item = Result<(u32, u32)>>,
+        mut inspect: impl FnMut(u32) -> Result<()>,
+    ) -> Result<()> {
+        for process in processes {
+            let (pid, owner) = process?;
+            if owner != 0 && owner == uid {
+                inspect(pid)?;
             }
         }
         Ok(())
@@ -317,7 +345,14 @@ mod platform {
     ) -> Result<()> {
         let root = store.home().join("pkgs").canonicalize()?;
         let output = Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-F0pfn", "+D"])
+            .args([
+                "-nP",
+                "-F0pfn",
+                "-a",
+                "-u",
+                &invoking_uid().to_string(),
+                "+D",
+            ])
             .arg(&root)
             .output()
             .map_err(|error| format!("run lsof for {}: {error}", root.display()))?;
@@ -349,7 +384,15 @@ mod platform {
         }
 
         let output = Command::new("/bin/ps")
-            .args(["-axww", "-o", "pid=", "-o", "command="])
+            .args([
+                "-xww",
+                "-u",
+                &invoking_uid().to_string(),
+                "-o",
+                "pid=",
+                "-o",
+                "command=",
+            ])
             .output()
             .map_err(|error| format!("run ps for process arguments: {error}"))?;
         if !output.status.success() || !output.stderr.is_empty() {

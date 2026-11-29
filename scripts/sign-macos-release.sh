@@ -2,18 +2,44 @@
 set -euo pipefail
 
 binary="${1:?path to asuite is required}"
-mode="${ASUITE_MACOS_SIGNING:-auto}"
-case "$mode" in
-  unsigned) exit 0 ;;
-  auto) if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then exit 0; fi ;;
-  required) ;;
-  *) echo "ASUITE_MACOS_SIGNING must be auto, required or unsigned" >&2; exit 2 ;;
-esac
+verify_binary() {
+[[ "${APPLE_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] ||
+  { echo "Invalid APPLE_TEAM_ID" >&2; exit 1; }
+
+codesign --verify --strict -R "=anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$binary"
+details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
+grep -E '^Authority=Developer ID Application:' <<<"$details" >/dev/null
+grep -E '^CodeDirectory .*flags=.*[(]runtime[)]' <<<"$details" >/dev/null
+grep -E '^Timestamp=.' <<<"$details" >/dev/null
+if grep -Ei '^Timestamp=(none|not set)' <<<"$details" >/dev/null; then
+  echo "The signature lacks a secure timestamp" >&2
+  exit 1
+fi
+
+}
+
+if [[ "$binary" == --verify-archive ]]; then
+  archive="${2:?archive is required}"
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  tar -xOf "$archive" asuite > "$work/asuite"
+  chmod 755 "$work/asuite"
+  verify_binary "$work/asuite"
+  for attempt in 1 2 3; do
+    if assessment="$(spctl --assess --type install --verbose=2 "$work/asuite" 2>&1)" &&
+      grep -Fx 'source=Notarized Developer ID' <<<"$assessment" >/dev/null; then
+      exit 0
+    fi
+    if [[ "$attempt" != 3 ]]; then sleep 10; fi
+  done
+  printf '%s\n' "$assessment" >&2
+  exit 1
+fi
 
 for var in APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
   [[ -n "${!var:-}" ]] || { echo "$var is required for macOS signing" >&2; exit 1; }
 done
-[[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] ||
+[[ "${APPLE_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] ||
   { echo "Invalid APPLE_TEAM_ID" >&2; exit 1; }
 
 umask 077
@@ -34,14 +60,7 @@ identity="$(security find-identity -v -p codesigning "$keychain" | awk '/"Develo
   { echo "Expected exactly one Developer ID Application identity" >&2; exit 1; }
 
 codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$binary"
-codesign --verify --strict -R "=anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$binary"
-details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
-grep -E '^CodeDirectory .*flags=.*[(]runtime[)]' <<<"$details" >/dev/null
-grep -E '^Timestamp=.' <<<"$details" >/dev/null
-if grep -Ei '^Timestamp=(none|not set)' <<<"$details" >/dev/null; then
-  echo "The signature lacks a secure timestamp" >&2
-  exit 1
-fi
+verify_binary "$binary"
 
 case "$APPLE_API_KEY" in
   '-----BEGIN PRIVATE KEY-----'*) printf '%s' "$APPLE_API_KEY" > "$work/notary-key.p8" ;;

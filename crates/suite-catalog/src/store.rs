@@ -8,7 +8,7 @@ use std::{
     io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -68,13 +68,32 @@ impl Store {
     }
 
     pub fn lock(&self) -> Result<LockedStore<'_>> {
-        fs::create_dir_all(&self.home)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.home)?;
+        self.validate_home()?;
         let lock = open_lock(&self.home.join(".lock"))?;
         lock.lock()?;
         Ok(LockedStore {
             store: self,
             _lock: lock,
         })
+    }
+
+    pub(crate) fn validate_home(&self) -> Result<()> {
+        let metadata = fs::symlink_metadata(&self.home)?;
+        if !metadata.is_dir()
+            || metadata.uid() != crate::process::invoking_uid()
+            || metadata.permissions().mode() & 0o777 != 0o700
+        {
+            return Err(format!(
+                "suite home must be an owner-owned directory with mode 0700: {}",
+                self.home.display()
+            )
+            .into());
+        }
+        Ok(())
     }
 
     pub fn read_receipt(&self, id: &str, version: &Version) -> Result<InstallReceipt> {

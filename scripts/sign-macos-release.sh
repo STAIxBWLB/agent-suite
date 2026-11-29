@@ -52,14 +52,16 @@ cleanup() {
 trap cleanup EXIT
 printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$work/identity.p12"
 security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+security list-keychains -d user -s "$keychain"
 security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+security set-keychain-settings -t 21600 -u "$keychain"
 security import "$work/identity.p12" -f pkcs12 -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
 identity="$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application:/ {print $2}')"
 [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]] ||
   { echo "Expected exactly one Developer ID Application identity" >&2; exit 1; }
 
-codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$binary"
+codesign --force --options runtime --timestamp --sign "$identity" "$binary"
 verify_binary "$binary"
 
 case "$APPLE_API_KEY" in

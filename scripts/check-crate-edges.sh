@@ -12,6 +12,6 @@ for package in packages:
     source = package["name"]
     for dependency in package["dependencies"]:
         target = dependency["name"]
-        if (target in allowed or dependency["path"] is not None) and target not in allowed[source]:
+        if (target in allowed or dependency.get("path") is not None) and target not in allowed[source]:
             sys.exit(f"Forbidden workspace dependency: {source} -> {target}")
 '

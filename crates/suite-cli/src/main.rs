@@ -11,7 +11,10 @@ fn main() -> ExitCode {
             println!("asuite {}", env!("CARGO_PKG_VERSION"));
         }
         _ => {
-            eprintln!("asuite: unknown arguments. Run asuite help for usage.");
+            eprintln!(
+                "{}",
+                suite_cli::output::usage_error("unknown arguments. Run asuite help for usage.")
+            );
             return ExitCode::from(2);
         }
     }

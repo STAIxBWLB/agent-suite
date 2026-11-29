@@ -117,6 +117,9 @@ fn target(paths: &HostPaths, host: &str, name: &str) -> Result<Target> {
             "select exactly one configuration path",
         ));
     };
+    if !TABLE.hosts.contains_key(host) {
+        return Err(refuse("invalid-target", file, "unsupported host"));
+    }
     if !receipt::valid_name(name) {
         return Err(refuse(
             "invalid-entry",

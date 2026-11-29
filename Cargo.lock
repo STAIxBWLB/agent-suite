@@ -994,6 +994,7 @@ dependencies = [
  "serde",
  "serde_json",
  "suite-catalog",
+ "suite-hosts",
  "tempfile",
  "unicode-segmentation",
  "unicode-width",

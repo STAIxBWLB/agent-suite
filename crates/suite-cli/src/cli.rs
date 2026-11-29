@@ -1,3 +1,6 @@
+#[path = "cmd/sync.rs"]
+mod sync;
+
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use semver::Version;
 use serde::Serialize;
@@ -71,6 +74,8 @@ enum Command {
     },
     /// Remove inactive versions after checking running processes.
     Gc(Options),
+    /// Preview, apply, or undo host integration.
+    Sync(sync::Options),
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -111,14 +116,12 @@ pub fn run(executable: PathBuf) -> Result<()> {
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let user_bin = absolute(home.join(".local/bin"))?;
-    let home = absolute(env::var_os("AGENT_SUITE_HOME").map_or_else(
-        || {
-            env::var_os("AGENTHUB_HOME")
-                .map_or_else(|| home.join(".agenthub"), PathBuf::from)
-                .join("suite")
-        },
-        PathBuf::from,
-    ))?;
+    let variables = sync::environment();
+    let home = suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
+        home: &home,
+        variables: &variables,
+    })?
+    .map_err(|refusal| refusal.reason)?;
     let catalog = Catalog::load(&home)?;
     let context = Context {
         executable,
@@ -160,6 +163,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json } => list(&context, json),
         Command::Gc(options) => gc_command(&context, options),
+        Command::Sync(options) => sync::run(&context, options),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }

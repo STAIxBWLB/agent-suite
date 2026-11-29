@@ -27,11 +27,12 @@ struct Fixture {
 impl Fixture {
     fn new(catalog: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let catalog_path = temp.path().join("suite");
+        let root = temp.path().canonicalize().unwrap();
+        let catalog_path = root.join("suite");
         fs::create_dir(&catalog_path).unwrap();
         fs::set_permissions(&catalog_path, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(catalog_path.join("catalog.toml"), catalog).unwrap();
-        let home = temp.path().join("home");
+        let home = root.join("home");
         fs::create_dir(&home).unwrap();
         Self {
             _temp: temp,
@@ -51,6 +52,8 @@ impl Fixture {
     fn command(&self, path: impl AsRef<Path>) -> Command {
         let mut command = Command::new(path.as_ref());
         command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.home)
             .env("AGENT_SUITE_HOME", self.store.home())
             .env("AGENTHUB_HOME", self._temp.path().join("hub"));
@@ -352,4 +355,79 @@ fn launcher_runs_while_an_install_is_staging() {
         );
         assert_eq!(output.stdout, b"current version\n");
     });
+}
+
+#[test]
+fn host_sync_previews_and_undoes_only_its_owned_config() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0",
+            "mcp": { "server": "fixture", "tools": ["unclassified"] }
+        })),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    let original = b"{\r\n  \"custom\": true,\r\n  \"mcpServers\": {\"other\": {\"command\": \"unchanged\"}}\r\n}\r\n";
+    fs::write(&config, original).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+    let dir = fixture.store.home().join("receipts");
+
+    let preview = fixture.checked(&["sync", "--hosts", "claude", "--tools", "fixture", "--json"]);
+    assert_eq!(preview[0]["change"], "add");
+    assert_eq!(preview[0]["file"], json!(config));
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!dir.exists());
+    assert!(!fixture.home.join(".claude.json.agent-hosts.lock").exists());
+
+    let apply = [
+        "sync", "--hosts", "claude", "--tools", "fixture", "--apply", "--json",
+    ];
+    let undo = [
+        "sync", "--hosts", "claude", "--tools", "fixture", "--undo", "--json",
+    ];
+    fixture.checked(&apply);
+    let installed = fs::read_to_string(&config).unwrap();
+    let config_value: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(
+        config_value["mcpServers"]["fixture"]["command"],
+        json!(
+            fixture
+                .store
+                .home()
+                .canonicalize()
+                .unwrap()
+                .join("bin/fixture")
+        )
+    );
+    assert_eq!(
+        config_value["mcpServers"]["fixture"]["args"],
+        json!(["mcp"])
+    );
+    let receipt = fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    let value: Value = serde_json::from_slice(&fs::read(receipt.path()).unwrap()).unwrap();
+    assert_eq!(value["owner"], "asuite");
+    fixture.checked(&undo);
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(!receipt.path().exists());
+
+    fixture.checked(&apply);
+    let mut foreign: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    foreign["mcpServers"]["fixture"]["command"] = "foreign command".into();
+    let bytes = serde_json::to_vec(&foreign).unwrap();
+    fs::write(&config, &bytes).unwrap();
+    let refused = fixture.run(&undo);
+    assert!(!refused.status.success());
+    let result: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(result[0]["change"], "refused");
+    assert_eq!(result[0]["code"], "managed-entry-changed");
+    assert_eq!(result[0]["file"], json!(config.canonicalize().unwrap()));
+    assert_eq!(fs::read(&config).unwrap(), bytes);
 }

@@ -12,7 +12,7 @@ use suite_catalog::{
     activate::{self, Activation},
     catalog::{Catalog, Kind, Tool},
     compat::{self, Compatibility, State},
-    npm,
+    gc, npm,
     process::{self, LiveProcess},
     release,
     store::Store,
@@ -69,6 +69,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Remove inactive versions after checking running processes.
+    Gc(Options),
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -153,6 +155,7 @@ pub fn run(executable: PathBuf) -> Result<()> {
         }
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json } => list(&context, json),
+        Command::Gc(options) => gc_command(&context, options),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }
@@ -262,12 +265,16 @@ struct ToolState {
 struct Status {
     tools: Vec<ToolState>,
     compatibility: Vec<Compatibility>,
+    inspection_warning: Option<String>,
 }
 
 fn list(context: &Context, json: bool) -> Result<()> {
     let selected = activate::current_versions(&context.store)?;
     let compatibility = compat::evaluate(&context.store, &context.catalog, &selected)?;
-    let live = process::leases(&context.store)?;
+    let (live, inspection_warning) = match process::inspect(&context.store) {
+        Ok(live) => (live, None),
+        Err(error) => (process::leases(&context.store)?, Some(error.to_string())),
+    };
     let tools = context
         .catalog
         .tools
@@ -297,6 +304,7 @@ fn list(context: &Context, json: bool) -> Result<()> {
     let status = Status {
         tools,
         compatibility,
+        inspection_warning,
     };
     if json {
         return write_json(&status);
@@ -328,6 +336,7 @@ fn list(context: &Context, json: bool) -> Result<()> {
         show_processes(&mut report, &tool.live_processes);
     }
     show_compatibility(&mut report, &status.compatibility);
+    show_inspection_warning(&mut report, status.inspection_warning.as_deref());
     print_report(&report, color)
 }
 
@@ -384,7 +393,60 @@ fn show_activation(result: &Activation, json: bool) -> Result<()> {
         report.bullet("warn", &format!("kept existing {}", path.display()), false);
     }
     show_compatibility(&mut report, &result.compatibility);
+    show_inspection_warning(&mut report, result.inspection_warning.as_deref());
     print_report(&report, color)
+}
+
+fn gc_command(context: &Context, options: Options) -> Result<()> {
+    let result = gc::collect(&context.store, options.dry_run)?;
+    if options.json {
+        return write_json(&result);
+    }
+    let (mut report, color) = report();
+    let (label, versions) = if options.dry_run {
+        ("Would remove", &result.would_remove)
+    } else {
+        ("Removed", &result.removed)
+    };
+    report.section(label, Some(&versions.len().to_string()));
+    for version in versions {
+        report.note(&format!("{} {}", version.id, version.version), "value");
+    }
+    if !result.kept.is_empty() {
+        report.section("Kept", Some(&result.kept.len().to_string()));
+        for entry in &result.kept {
+            let mut reasons = Vec::new();
+            if entry.current {
+                reasons.push("current".into());
+            }
+            if entry.previous {
+                reasons.push("previous".into());
+            }
+            for pid in &entry.pids {
+                reasons.push(format!("PID {pid}"));
+            }
+            report.note(
+                &format!(
+                    "{} {} ({})",
+                    entry.version.id,
+                    entry.version.version,
+                    reasons.join(", ")
+                ),
+                "hint",
+            );
+        }
+    }
+    print_report(&report, color)
+}
+
+fn show_inspection_warning(report: &mut Report, warning: Option<&str>) {
+    if let Some(warning) = warning {
+        report.bullet(
+            "warn",
+            &format!("Process inspection incomplete: {warning}"),
+            false,
+        );
+    }
 }
 
 fn show_processes(report: &mut Report, processes: &[LiveProcess]) {

@@ -3,6 +3,7 @@
 pub mod activate;
 pub mod catalog;
 pub mod compat;
+pub mod gc;
 pub mod manifest;
 pub mod npm;
 pub mod process;

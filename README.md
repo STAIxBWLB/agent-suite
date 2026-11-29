@@ -12,6 +12,7 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite update` | Update selected tools or all active tools. |
 | `asuite rollback` | Activate a tool's previous version. |
 | `asuite list` | Inspect installed and active versions, live processes, and compatibility. |
+| `asuite gc` | Remove inactive versions after checking running processes. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 

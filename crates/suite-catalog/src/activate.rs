@@ -34,6 +34,7 @@ pub struct Activation {
     pub compatibility: Vec<Compatibility>,
     pub live_older: Vec<LiveProcess>,
     pub preserved_links: Vec<PathBuf>,
+    pub inspection_warning: Option<String>,
 }
 
 pub fn pointer(store: &Store, id: &str, name: &str) -> Result<Option<Version>> {
@@ -126,8 +127,10 @@ pub fn activate(
     {
         return Err(format!("activation refused: {}", block.detail).into());
     }
-    let processes =
-        process::leases(store).map_err(|error| format!("inspect launcher leases: {error}"))?;
+    let (processes, inspection_warning) = match process::inspect(store) {
+        Ok(processes) => (processes, None),
+        Err(error) => (process::leases(store)?, Some(error.to_string())),
+    };
     let bin = store.home().join("bin");
     fs::create_dir_all(&bin)?;
     provision_launcher(&bin, executable)?;
@@ -200,6 +203,7 @@ pub fn activate(
         compatibility,
         live_older,
         preserved_links,
+        inspection_warning,
     })
 }
 

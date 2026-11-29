@@ -22,7 +22,7 @@ The store defaults to `~/.local/share/agent-suite`. Set `AGENT_SUITE_HOME` to ch
 
 Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
 
-Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID.
+Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
 
 ## Release dry run
 
@@ -37,3 +37,7 @@ A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archi
 ## License
 
 MIT, STAIx Inc.
+
+## AGENTS.md background
+
+- 2026-11-29: Issue #2 records the GC policy for permission-denied processes and process listing failures.

@@ -156,7 +156,15 @@ pub(crate) fn roots(store: &Store) -> Result<Vec<VersionRoot>> {
 }
 
 pub fn inspect(store: &Store) -> Result<Vec<LiveProcess>> {
-    inspect_roots(store, &roots(store)?)
+    let inspection = inspect_roots(store, &roots(store)?)?;
+    if !inspection.denied_pids.is_empty() {
+        return Err(format!(
+            "permission denied inspecting PIDs {:?}",
+            inspection.denied_pids
+        )
+        .into());
+    }
+    Ok(inspection.live)
 }
 
 pub(crate) fn invoking_uid() -> u32 {
@@ -164,15 +172,22 @@ pub(crate) fn invoking_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub(crate) fn inspect_roots(store: &Store, roots: &[VersionRoot]) -> Result<Vec<LiveProcess>> {
+pub(crate) struct Inspection {
+    pub live: Vec<LiveProcess>,
+    pub denied_pids: Vec<u32>,
+}
+
+pub(crate) fn inspect_roots(store: &Store, roots: &[VersionRoot]) -> Result<Inspection> {
     let mut live =
         leases(store).map_err(|error| format!("launcher lease inspection failed: {error}"))?;
-    if !roots.is_empty() {
-        platform::inspect(store, roots, &mut live)?;
-    }
+    let denied_pids = if roots.is_empty() {
+        Vec::new()
+    } else {
+        platform::inspect(store, roots, &mut live)?
+    };
     live.sort_unstable();
     live.dedup();
-    Ok(live)
+    Ok(Inspection { live, denied_pids })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -271,14 +286,26 @@ mod platform {
         uid: u32,
         processes: impl IntoIterator<Item = Result<(u32, u32)>>,
         mut inspect: impl FnMut(u32) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u32>> {
+        let mut denied = Vec::new();
         for process in processes {
             let (pid, owner) = process?;
-            if owner != 0 && owner == uid {
-                inspect(pid)?;
+            if owner == 0 || owner != uid {
+                continue;
+            }
+            if let Err(error) = inspect(pid) {
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+                {
+                    denied.push(pid);
+                } else {
+                    return Err(error);
+                }
             }
         }
-        Ok(())
+        denied.sort_unstable();
+        Ok(denied)
     }
 
     pub(super) fn inspect_pid(
@@ -295,7 +322,13 @@ mod platform {
             match fs::read(&path) {
                 Ok(bytes) => match_text(&bytes, roots, pid, out),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("read {}: {error}", path.display()).into()),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("read {}: {error}", path.display()),
+                    )
+                    .into());
+                }
             }
         }
         let fds = directory.join("fd");
@@ -304,7 +337,13 @@ mod platform {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(());
             }
-            Err(error) => return Err(format!("inspect {}: {error}", fds.display()).into()),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("inspect {}: {error}", fds.display()),
+                )
+                .into());
+            }
         };
         for entry in entries {
             match entry {
@@ -312,7 +351,13 @@ mod platform {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(());
                 }
-                Err(error) => return Err(format!("read {}: {error}", fds.display()).into()),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("read {}: {error}", fds.display()),
+                    )
+                    .into());
+                }
             }
         }
         Ok(())
@@ -327,7 +372,13 @@ mod platform {
         match fs::read_link(link) {
             Ok(path) => match_path(&path, roots, pid, out),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("inspect {}: {error}", link.display()).into()),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("inspect {}: {error}", link.display()),
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -342,7 +393,7 @@ mod platform {
         store: &Store,
         roots: &[VersionRoot],
         out: &mut Vec<LiveProcess>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u32>> {
         let root = store.home().join("pkgs").canonicalize()?;
         let output = Command::new("/usr/sbin/lsof")
             .args([
@@ -427,7 +478,7 @@ mod platform {
             match_text(command, roots, pid, out);
             match_text(command, &aliases, pid, out);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 }
 
@@ -435,7 +486,11 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub(super) fn inspect(_: &Store, _: &[VersionRoot], _: &mut Vec<LiveProcess>) -> Result<()> {
+    pub(super) fn inspect(
+        _: &Store,
+        _: &[VersionRoot],
+        _: &mut Vec<LiveProcess>,
+    ) -> Result<Vec<u32>> {
         Err("process inspection is unavailable on this platform".into())
     }
 }

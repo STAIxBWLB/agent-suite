@@ -404,6 +404,13 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
     }
     let (mut report, color) = report();
     report.note(&format!("Inspected UID {}", result.inspected_uid), "hint");
+    for pid in &result.permission_denied_pids {
+        report.bullet(
+            "warn",
+            &format!("Skipped PID {pid}: permission denied"),
+            false,
+        );
+    }
     let (label, versions) = if options.dry_run {
         ("Would remove", &result.would_remove)
     } else {

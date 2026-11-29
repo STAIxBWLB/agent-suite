@@ -19,7 +19,7 @@
 - A write to a host config, console plugin manifest or service unit previews by default and changes files only with `--apply`. It preserves foreign keys and formatting, refuses a symlinked config file and records a receipt that restores the before image.
 - A running process keeps the version it started with. Activation moves `current` for new processes only and stops nothing.
 - A host MCP entry names the stable launcher, never a versioned path.
-- Never delete a version directory a live process uses. When process inspection is incomplete, delete nothing and say which inspection failed.
+- Never delete a version directory a live process uses. For GC, skip and report own-UID processes whose inspection is permission-denied. If listing processes fails or inspection fails for another reason, delete nothing and name the failure. See issue #2, GC.
 - `suite-shim` links no async runtime, HTTP client, archive code or SQLite.
 - A socket lives in a `0700` directory with mode `0600`, and the server checks the peer user id before it reads a frame.
 - A contract owned by another repository (CLI output, host entries and receipts, MCP transcripts) is vendored from an exact tag with a digest manifest. Do not re-implement it from memory.

@@ -1,6 +1,6 @@
 use crate::{
     Result, activate,
-    process::{self, LiveProcess, VersionRoot},
+    process::{self, Inspection, VersionRoot},
     store::Store,
 };
 use semver::Version;
@@ -26,6 +26,7 @@ pub struct KeptVersion {
 pub struct GcReport {
     pub dry_run: bool,
     pub inspected_uid: u32,
+    pub permission_denied_pids: Vec<u32>,
     pub kept: Vec<KeptVersion>,
     pub removed: Vec<VersionRef>,
     pub would_remove: Vec<VersionRef>,
@@ -38,7 +39,7 @@ pub fn collect(store: &Store, dry_run: bool) -> Result<GcReport> {
 fn collect_with(
     store: &Store,
     dry_run: bool,
-    inspect: impl FnOnce(&Store, &[VersionRoot]) -> Result<Vec<LiveProcess>>,
+    inspect: impl FnOnce(&Store, &[VersionRoot]) -> Result<Inspection>,
 ) -> Result<GcReport> {
     let inspected_uid = process::invoking_uid();
     if inspected_uid == 0 {
@@ -53,7 +54,7 @@ fn collect_with(
     if !roots.is_empty() {
         store.validate_home()?;
     }
-    let live = inspect(store, &roots)
+    let Inspection { live, denied_pids } = inspect(store, &roots)
         .map_err(|error| format!("process inspection failed; no versions deleted: {error}"))?;
     let mut pointers = BTreeMap::new();
     for root in &roots {
@@ -70,6 +71,7 @@ fn collect_with(
     let mut report = GcReport {
         dry_run,
         inspected_uid,
+        permission_denied_pids: denied_pids,
         kept: Vec::new(),
         removed: Vec::new(),
         would_remove: Vec::new(),
@@ -183,17 +185,19 @@ binaries = ["fixture"]
             #[cfg(target_os = "linux")]
             process::inspect_scope(
                 process::invoking_uid(),
-                [Ok((child.0.id(), process::invoking_uid()))],
-                |_| Err(std::io::Error::from_raw_os_error(libc::EACCES).into()),
+                [Err("fixture process listing failed".into())],
+                |_| panic!("listing failed before inspection"),
             )?;
-            Err("fixture scanner denied fd inspection".into())
+            Err("fixture process listing failed".into())
         })
         .err()
         .unwrap()
         .to_string();
         assert!(failure.contains("no versions deleted"), "{failure}");
-        #[cfg(target_os = "linux")]
-        assert!(failure.contains("Permission denied"), "{failure}");
+        assert!(
+            failure.contains("fixture process listing failed"),
+            "{failure}"
+        );
         assert!(
             versions
                 .iter()
@@ -206,9 +210,15 @@ binaries = ["fixture"]
             {
                 let uid = process::invoking_uid();
                 let mut live = Vec::new();
-                process::inspect_scope(
+                let own_denied = if pid == 12 { 13 } else { 12 };
+                let denied_pids = process::inspect_scope(
                     uid,
-                    [Ok((10, 0)), Ok((11, uid + 1)), Ok((pid, uid))],
+                    [
+                        Ok((10, 0)),
+                        Ok((11, uid + 1)),
+                        Ok((own_denied, uid)),
+                        Ok((pid, uid)),
+                    ],
                     |candidate| {
                         if candidate != pid {
                             return Err(std::io::Error::from_raw_os_error(libc::EACCES).into());
@@ -217,14 +227,13 @@ binaries = ["fixture"]
                         Ok(())
                     },
                 )?;
-                Ok(live)
+                Ok(Inspection { live, denied_pids })
             }
             #[cfg(not(target_os = "linux"))]
             {
-                Ok(process::inspect_roots(_store, roots)?
-                    .into_iter()
-                    .filter(|entry| entry.pid == pid)
-                    .collect())
+                let mut inspection = process::inspect_roots(_store, roots)?;
+                inspection.live.retain(|entry| entry.pid == pid);
+                Ok(inspection)
             }
         };
 
@@ -233,6 +242,11 @@ binaries = ["fixture"]
         assert!(store.version_dir("fixture", &versions[1]).is_dir());
         let report = collect_with(&store, false, inspect_child).unwrap();
         assert_eq!(report.inspected_uid, process::invoking_uid());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            report.permission_denied_pids,
+            [if pid == 12 { 13 } else { 12 }]
+        );
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.removed[0].version, versions[1]);
         assert!(report.kept.iter().any(

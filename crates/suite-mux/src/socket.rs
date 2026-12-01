@@ -2,7 +2,7 @@ use crate::peercred::{effective_uid, peer_uid};
 use std::{
     fs, io,
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Component, Path, PathBuf},
@@ -71,6 +71,11 @@ impl SocketListener {
         let path = directory.join(format!("{version}.sock"));
         let listener = UnixListener::bind(&path).map_err(|error| {
             let next = match error.kind() {
+                io::ErrorKind::AddrInUse
+                    if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_socket()) =>
+                {
+                    "move the non-socket file aside and retry"
+                }
                 io::ErrorKind::AddrInUse => "check whether the existing listener is live; remove a stale socket only if it refuses connections",
                 io::ErrorKind::InvalidInput => "shorten AGENT_SUITE_HOME or the socket path",
                 _ => "check directory permissions and the socket path, then retry",
@@ -173,7 +178,7 @@ fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
     } else if metadata.uid() != uid {
         Some((
             "is owned by another UID",
-            "use a runtime directory owned by the suite user",
+            "move this directory aside or chown it to the suite user and retry; you can also set AGENT_SUITE_HOME to a directory you own",
         ))
     } else if metadata.mode() & 0o777 != 0o700 {
         Some((
@@ -282,7 +287,11 @@ mod tests {
 
         let occupied = home.path().join("run/mcp/fixture/2.0.0.sock");
         fs::write(&occupied, b"existing file").unwrap();
-        assert!(SocketListener::bind(home.path(), "fixture", "2.0.0").is_err());
+        let error = SocketListener::bind(home.path(), "fixture", "2.0.0")
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains("move the non-socket file aside"));
         assert_eq!(fs::read(occupied).unwrap(), b"existing file");
     }
 

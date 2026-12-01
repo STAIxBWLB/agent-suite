@@ -468,6 +468,17 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
     assert_eq!(result[0]["code"], "managed-entry-changed");
     assert_eq!(result[0]["file"], json!(config.canonicalize().unwrap()));
     assert_eq!(fs::read(&config).unwrap(), bytes);
+
+    fs::write(&config, original).unwrap();
+    let refused = fixture.run(&undo);
+    assert!(!refused.status.success());
+    let result: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(result[0]["code"], "managed-entry-changed");
+    let reason = result[0]["reason"].as_str().unwrap();
+    assert!(reason.contains(config.to_str().unwrap()));
+    assert!(reason.contains(receipt.path().to_str().unwrap()));
+    assert!(reason.contains("retry undo"));
+    assert!(receipt.path().is_file());
 }
 
 #[test]

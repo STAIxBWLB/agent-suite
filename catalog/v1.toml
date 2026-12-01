@@ -40,22 +40,6 @@ pin = "0.16.0"
 binaries = ["vmem"]
 mcp = { server = "vmem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
-skills = [
-  "skills/skill-mine",
-  "skills/vault-connect",
-  "skills/vault-enrich",
-  "skills/vault-extract",
-  "skills/vault-graph",
-  "skills/vault-learn",
-  "skills/vault-lint",
-  "skills/vault-refactor",
-  "skills/vault-remember",
-  "skills/vault-rethink",
-  "skills/vault-stats",
-  "skills/vault-sync",
-  "skills/vault-update",
-  "skills/vmem-status",
-]
 
 [[tools]]
 id = "vmem-ui"

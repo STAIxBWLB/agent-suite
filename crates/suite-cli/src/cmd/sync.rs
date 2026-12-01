@@ -140,13 +140,18 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         None
     };
     let current = activate::current_versions(&context.store)?;
-    let tools = select(&options.tools, current.keys().map(String::as_str))?;
+    let tools = select(
+        &options.tools,
+        current
+            .keys()
+            .map(String::as_str)
+            .filter(|id| context.catalog.get(id).is_some()),
+    )?;
     let mut placements = BTreeMap::new();
     for &id in &tools {
-        let tool = context
-            .catalog
-            .get(id)
-            .ok_or_else(|| format!("unknown tool {id}"))?;
+        let tool = context.catalog.get(id).ok_or_else(|| {
+            format!("unknown tool {id}; use an ID from the suite catalog or pass --tools all")
+        })?;
         let version = current
             .get(id)
             .ok_or_else(|| format!("{id} has no active version; run asuite install {id}"))?;

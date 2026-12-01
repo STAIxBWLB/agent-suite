@@ -635,7 +635,11 @@ pub fn undo_entry(
                 return Err(refuse(
                     "managed-entry-changed",
                     &target.file,
-                    "managed entry was removed since installation",
+                    format!(
+                        "managed entry was removed from {} since installation; restore just the installed entry from the after image in receipt {} and retry undo",
+                        target.file.display(),
+                        path.display()
+                    ),
                 ));
             }
             receipt::write_receipt(&path, &image, None)?;

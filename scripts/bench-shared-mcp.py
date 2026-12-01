@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import selectors
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -121,7 +122,7 @@ def client_env(case):
     return env
 
 
-def benchmark(binary, directories, cases, count):
+def benchmark(binary, directories, cases, count, socket_path, test_fallback):
     clients = []
     backend_ids = set()
     try:
@@ -145,6 +146,9 @@ def benchmark(binary, directories, cases, count):
         assert backend_ids.isdisjoint(shim_ids), backend_ids
         backend_id = next(iter(backend_ids))
         peak = max((memory_sample(shim_ids | backend_ids) for _ in range(3)), key=lambda sample: sum(sample.values()))
+        assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
+        if test_fallback:
+            verify_hello_fallback(binary, directories[0], cases[0], socket_path)
         return {
             "shim_count": count,
             "backend_count": len(backend_ids),
@@ -159,6 +163,26 @@ def benchmark(binary, directories, cases, count):
         finally:
             for client in clients:
                 client.close()
+
+
+def verify_hello_fallback(binary, cwd, case, socket_path):
+    marker = socket_path.with_suffix(".sock.hello-mode")
+    try:
+        for mode in ("reject", "eof"):
+            marker.write_text(mode)
+            client = Client(binary, "shared-fixture", cwd, client_env(case), case["mode"])
+            try:
+                client.initialize()
+                result = client.context_response(client.context_request())
+                assert result["shared"] is False, result
+                assert result["cwd"] == str(cwd) and result["env"] == case["env"], result
+            finally:
+                diagnostic = client.close()
+            assert "serving this session with a stdio backend" in diagnostic, diagnostic
+            if mode == "reject":
+                assert "Socket hello version differs from unreleased" in diagnostic, diagnostic
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 def verify_fallback(binary, cwd, case, suite):
@@ -206,10 +230,12 @@ def main():
         directories = [root / case["cwd"].lstrip("/") for case in cases]
         for directory in directories:
             directory.mkdir()
-        report = benchmark(args.binary, directories, cases, args.clients)
+        socket_path = suite / "run/mcp/shared-fixture/1.0.0.sock"
+        report = benchmark(args.binary, directories, cases, args.clients, socket_path, args.fallback)
         if args.fallback:
             verify_fallback(args.binary, directories[0], cases[0], suite)
             report["u3_fallback_disabled_and_unreachable"] = "passed"
+            report["u3_fallback_hello_rejected_and_eof"] = "passed"
     print(json.dumps(report, sort_keys=True))
 
 

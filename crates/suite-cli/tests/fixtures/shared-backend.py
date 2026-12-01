@@ -64,6 +64,16 @@ class Session(socketserver.StreamRequestHandler):
         raw = self.rfile.readline()
         if not raw:
             return
+        mode_path = Path(str(self.server.server_address) + ".hello-mode")
+        if mode_path.exists():
+            mode = mode_path.read_text()
+            if mode == "reject":
+                error = {"jsonrpc": "2.0", "id": None, "error": {
+                    "code": -32600, "message": "Socket hello version differs from unreleased.",
+                }}
+                self.wfile.write((json.dumps(error) + "\n").encode())
+                self.wfile.flush()
+            return
         hello = json.loads(raw)
         assert set(hello) == {"v", "tool", "version", "cwd", "env", "pid"}
         assert hello["v"] == 1 and hello["tool"] == "shared-fixture" and hello["version"] == "1.0.0"
@@ -122,7 +132,6 @@ def main():
         return
     assert args.idle_exit_ms is not None and args.idle_exit_ms > 0
     server = Server(args.listen, args.idle_exit_ms / 1000)
-    os.chmod(args.listen, 0o600)
     try:
         server.run()
     finally:

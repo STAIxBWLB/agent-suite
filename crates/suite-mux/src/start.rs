@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, Metadata, OpenOptions, TryLockError},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -23,10 +23,15 @@ use std::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
+// v1.2.0 accepts ping before initialization without changing session state.
+const HELLO_PROBE_ID: &str = "asuite:shared-hello";
+const HELLO_PROBE: &[u8] =
+    b"{\"jsonrpc\":\"2.0\",\"id\":\"asuite:shared-hello\",\"method\":\"ping\"}\n";
+const MAX_PROBE_RESPONSE: usize = 65536;
 
 /// Connect to an authenticated version-bound backend and send one session hello.
 ///
-/// The start deadline includes lock contention, backend startup and the hello write.
+/// The start deadline includes lock contention, backend startup and hello confirmation.
 /// The caller can use its stdio backend if this operation fails.
 pub fn connect_or_start(
     suite_home: &Path,
@@ -39,9 +44,11 @@ pub fn connect_or_start(
     let deadline = Instant::now() + START_TIMEOUT;
     let try_shared = || {
         let path = prepare_socket_path(&std::path::absolute(suite_home)?, tool, version)?;
-        let hello = hello_frame(tool, version, env_allowlist)?;
+        let mut handshake = hello_frame(tool, version, env_allowlist)?;
+        handshake.extend_from_slice(HELLO_PROBE);
         let mut stream = connect_or_launch(&path, backend, env_allowlist, idle_timeout, deadline)?;
-        send_hello(&mut stream, &hello, deadline)?;
+        send_handshake(&mut stream, &handshake, deadline)?;
+        confirm_hello(&mut stream, deadline)?;
         Ok(stream)
     };
     try_shared().map_err(|error| {
@@ -190,7 +197,7 @@ fn spawn_backend(
     let lock_fd = lifetime_lock.as_raw_fd();
     // Keep the same locked file description alive in the backend. Contending
     // shims can connect while it runs, but a full backlog cannot authorize unlinking.
-    // SAFETY: setsid, fcntl and umask are async-signal-safe; the borrowed file
+    // SAFETY: setsid and fcntl are async-signal-safe; the borrowed file
     // keeps lock_fd open in the parent through spawn.
     unsafe {
         command.pre_exec(move || {
@@ -200,7 +207,6 @@ fn spawn_backend(
             if libc::fcntl(lock_fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            libc::umask(0o077);
             Ok(())
         });
     }
@@ -252,11 +258,11 @@ fn connect_existing(path: &Path, deadline: Instant) -> io::Result<Connection> {
         Err(error) => return Err(error),
     };
     let uid = effective_uid();
-    if !metadata.file_type().is_socket() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+    if !metadata.file_type().is_socket() || metadata.uid() != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "shared MCP path {} is not a private socket owned by the suite user; check the conflicting entry and its permissions",
+                "shared MCP path {} is not a socket owned by the suite user; check the conflicting entry and its ownership",
                 path.display()
             ),
         ));
@@ -280,8 +286,8 @@ fn connect_existing(path: &Path, deadline: Instant) -> io::Result<Connection> {
         ));
     }
     if metadata.mode() & 0o777 != 0o600 {
-        // Bun binds with its inherited private umask before the shim connects.
-        // Normalize owner-only permission bits before sending the first hello.
+        // The verified 0700 directory protects the socket before chmod.
+        // Keep the backend's inherited umask for its session work.
         if !same_socket(&fs::symlink_metadata(path)?, &metadata) {
             return Ok(Connection::Pending);
         }
@@ -312,14 +318,14 @@ fn pause(deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
-fn send_hello(stream: &mut UnixStream, mut frame: &[u8], deadline: Instant) -> io::Result<()> {
+fn send_handshake(stream: &mut UnixStream, mut frame: &[u8], deadline: Instant) -> io::Result<()> {
     while !frame.is_empty() {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         match stream.write(frame) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "shared MCP socket closed while sending the hello",
+                    "shared MCP socket closed while sending the hello and ping",
                 ));
             }
             Ok(written) => frame = &frame[written..],
@@ -328,6 +334,56 @@ fn send_hello(stream: &mut UnixStream, mut frame: &[u8], deadline: Instant) -> i
         }
     }
     stream.set_write_timeout(None)
+}
+
+fn confirm_hello(stream: &mut UnixStream, deadline: Instant) -> io::Result<()> {
+    let mut response = Vec::new();
+    let mut byte = [0; 1];
+    // Read one frame without taking bytes that belong to the relay.
+    loop {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        if let Err(error) = stream.read_exact(&mut byte) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("shared backend closed or did not answer the hello probe: {error}"),
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if response.len() == MAX_PROBE_RESPONSE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared backend hello probe response exceeded 64 KiB",
+            ));
+        }
+        response.push(byte[0]);
+    }
+    let response: serde_json::Value = serde_json::from_slice(&response).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON in shared backend hello probe response: {error}"),
+        )
+    })?;
+    if response["jsonrpc"] == "2.0"
+        && response["id"] == HELLO_PROBE_ID
+        && response["result"].is_object()
+        && response.get("error").is_none()
+    {
+        return stream.set_read_timeout(None);
+    }
+    if let Some(message) = response
+        .pointer("/error/message")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Err(io::Error::other(format!(
+            "shared backend rejected the hello or ping: {message:?}"
+        )));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "shared backend returned an unexpected hello probe response",
+    ))
 }
 
 fn connect_bounded(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
@@ -445,6 +501,34 @@ mod tests {
         assert_eq!(backend_sid, pid);
         assert_ne!(backend_pgid, shim_pgid);
         assert_ne!(backend_sid, shim_sid);
+    }
+
+    #[test]
+    fn shared_backend_inherits_the_host_umask() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let launcher = home.path().join("backend");
+        fs::write(&launcher, "#!/bin/sh\numask > observed-mask\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = open_start_lock(&home.path().join("fixture.start.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let expected = Command::new("/bin/sh")
+            .args(["-c", "umask"])
+            .output()
+            .unwrap();
+        assert!(expected.status.success());
+        let mut child = spawn_backend(
+            &home.path().join("fixture.sock"),
+            &launcher,
+            &[],
+            Duration::from_secs(1),
+            &lock,
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fs::read(home.path().join("observed-mask")).unwrap(),
+            expected.stdout
+        );
     }
 
     #[test]

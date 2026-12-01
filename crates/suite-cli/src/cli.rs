@@ -128,7 +128,13 @@ pub fn run(executable: PathBuf) -> Result<()> {
         home: &home,
         variables: &variables,
     })?
-    .map_err(|refusal| refusal.reason)?;
+    .map_err(|refusal| {
+        format!(
+            "{}. {}",
+            refusal.reason,
+            suite_hosts::refusal_next_step(refusal.code)
+        )
+    })?;
     let catalog = Catalog::load(&home)?;
     let context = Context {
         executable,

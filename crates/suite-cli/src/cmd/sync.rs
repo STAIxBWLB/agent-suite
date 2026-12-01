@@ -77,6 +77,11 @@ impl Action {
             if refusal.file.is_absolute() {
                 self.file = Some(refusal.file.clone());
             }
+        } else {
+            self.reason = Some(format!(
+                "{error}. {}",
+                suite_hosts::refusal_next_step("io-error")
+            ));
         }
         self
     }
@@ -174,6 +179,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         }
     }
     let mut actions = Vec::new();
+    let mut ordered_placements: Vec<_> = placements.iter().collect();
+    if options.undo {
+        ordered_placements.reverse();
+    }
     for host in hosts {
         if host == "console" {
             match console_actions(context, &variables, &tools, &current, &options) {
@@ -202,7 +211,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
         };
         let directory = paths.suite_receipts.as_deref();
-        for (&id, (executable, mcp)) in &placements {
+        for &(&id, (executable, mcp)) in &ordered_placements {
             let mut action = Action::new(host, id);
             action.file = paths
                 .paths

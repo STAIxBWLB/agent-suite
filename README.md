@@ -49,3 +49,4 @@ MIT, STAIx Inc.
 ## AGENTS.md background
 
 - 2026-11-29: Issue #2 records the GC policy for permission-denied processes and process listing failures.
+- 2026-12-01: Issue #3 documents post-activation refresh of owned console manifests.

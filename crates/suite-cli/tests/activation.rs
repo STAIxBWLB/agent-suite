@@ -359,6 +359,55 @@ fn launcher_runs_while_an_install_is_staging() {
 }
 
 #[test]
+fn multi_tool_undo_restores_json_and_toml_before_images() {
+    let catalog = format!(
+        "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    for id in ["fixture", "second"] {
+        fixture.stage(
+            id,
+            "1.0.0",
+            "exit 0",
+            Some(json!({"version": "1.0.0", "mcp": {"server": id}})),
+        );
+    }
+    fixture.checked(&["install", "--all", "--json"]);
+    let files = [
+        (
+            fixture.home.join(".claude.json"),
+            b"{ \"custom\": true }\r\n".as_slice(),
+            0o640,
+        ),
+        (
+            fixture.home.join(".codex/config.toml"),
+            b"# preserve this\r\ncustom = true\r\n".as_slice(),
+            0o644,
+        ),
+    ];
+    let apply = ["sync", "--hosts", "claude,codex", "--apply", "--json"];
+    let undo = ["sync", "--hosts", "claude,codex", "--undo", "--json"];
+
+    assert_eq!(fixture.checked(&apply).as_array().unwrap().len(), 4);
+    fixture.checked(&undo);
+    for (file, bytes, mode) in &files {
+        assert!(!file.exists(), "{}", file.display());
+        fs::write(file, bytes).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    assert_eq!(fixture.checked(&apply).as_array().unwrap().len(), 4);
+    fixture.checked(&undo);
+    for (file, bytes, mode) in &files {
+        assert_eq!(fs::read(file).unwrap(), *bytes);
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            *mode
+        );
+    }
+}
+
+#[test]
 fn explicit_agy_sync_requires_a_workspace() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     let output = fixture.run(&["sync", "--hosts", "agy", "--apply"]);

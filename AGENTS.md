@@ -17,6 +17,7 @@
 ## Invariants
 
 - A write to a host config, console plugin manifest or service unit previews by default and changes files only with `--apply`. It preserves foreign keys and formatting, refuses a symlinked config file and records a receipt that restores the before image.
+- Install, update and rollback also refresh owned console plugin manifests after activation, as specified in issue #3.
 - A running process keeps the version it started with. Activation moves `current` for new processes only and stops nothing.
 - A host MCP entry names the stable launcher, never a versioned path.
 - Never delete a version directory a live process uses. For GC, skip and report own-UID processes whose inspection is permission-denied. If listing processes fails or inspection fails for another reason, delete nothing and name the failure. See issue #2, GC.

@@ -167,14 +167,18 @@ pub fn inspect(store: &Store) -> Result<Vec<LiveProcess>> {
     Ok(inspection.live)
 }
 
-pub(crate) fn invoking_uid() -> u32 {
+pub fn invoking_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and reads the calling process identity.
     unsafe { libc::geteuid() }
 }
 
-pub(crate) struct Inspection {
+pub struct Inspection {
     pub live: Vec<LiveProcess>,
     pub denied_pids: Vec<u32>,
+}
+
+pub fn inspect_with_permissions(store: &Store) -> Result<Inspection> {
+    inspect_roots(store, &roots(store)?)
 }
 
 pub(crate) fn inspect_roots(store: &Store, roots: &[VersionRoot]) -> Result<Inspection> {

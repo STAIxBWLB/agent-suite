@@ -1,0 +1,992 @@
+use crate::Result;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+use suite_catalog::{catalog::Catalog, store::Store};
+
+#[cfg(target_os = "linux")]
+use std::fs;
+#[cfg(target_os = "macos")]
+use std::process::Command;
+
+const LAYERS: [&str; 8] = [
+    "ahub project daemons",
+    "codex app-server children of those daemons",
+    "Per-session stdio MCP servers",
+    "Per-session hub channel bridge",
+    "Resident ahub up launchers",
+    "Per-peer ahub claude|codex|jcode wrappers",
+    "asuite mcp-shim",
+    "consoles",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessRecord {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub rss_bytes: u64,
+    pub command: String,
+    pub argv: Vec<String>,
+    pub sockets_or_ports: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProcessReport {
+    pub layers: Vec<ProcessLayer>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProcessLayer {
+    pub name: String,
+    pub count: usize,
+    pub rss_bytes: u64,
+    pub processes: Vec<ProcessInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub command: String,
+    pub argv: Vec<String>,
+    pub rss_bytes: u64,
+    pub sockets_or_ports: Vec<String>,
+}
+
+pub fn process_table(store: &Store, hub_home: &Path) -> Result<ProcessReport> {
+    let inspect = || -> Result<ProcessReport> {
+        let (records, denied_pids) = collect_processes()?;
+        let catalog = Catalog::load(store.home())?;
+        let mut report =
+            process_table_from(store.home(), hub_home, &catalog, &records, &denied_pids);
+        attach_socket_endpoints(&mut report)?;
+        Ok(report)
+    };
+    inspect().map_err(|error| {
+        format!("process report unavailable: {error}. Check process and socket access, then retry `asuite ps --json` as the suite owner").into()
+    })
+}
+
+pub fn process_table_from(
+    suite_home: &Path,
+    hub_home: &Path,
+    catalog: &Catalog,
+    records: &[ProcessRecord],
+    denied_pids: &[u32],
+) -> ProcessReport {
+    let mut report = ProcessReport {
+        layers: LAYERS
+            .iter()
+            .map(|name| ProcessLayer {
+                name: (*name).into(),
+                ..ProcessLayer::default()
+            })
+            .collect(),
+        warnings: denied_pids
+            .iter()
+            .map(|pid| format!("Skipped own-UID process {pid}: permission denied"))
+            .collect(),
+    };
+
+    let hub_home = normalize(hub_home);
+    let roots = LaunchRoots {
+        packages: normalize(suite_home).join("pkgs"),
+        releases: hub_home.join("releases"),
+        console: hub_home.join("console"),
+    };
+    let tools = catalog
+        .tools
+        .iter()
+        .map(|tool| KnownTool {
+            source: tool.source.as_str(),
+            binaries: tool.binaries.iter().map(String::as_str).collect(),
+        })
+        .collect::<Vec<_>>();
+    let hub_daemons = records
+        .iter()
+        .filter(|record| is_ahub_project_daemon(&record.argv, &roots))
+        .map(|record| record.pid)
+        .collect::<BTreeSet<_>>();
+    let parents: BTreeMap<_, _> = records
+        .iter()
+        .map(|record| (record.pid, record.ppid))
+        .collect();
+    let mut hub_children = records
+        .iter()
+        .filter(|record| has_hub_ancestor(record, &parents, &hub_daemons))
+        .map(|record| record.pid)
+        .collect::<BTreeSet<_>>();
+    hub_children.retain(|pid| !hub_daemons.contains(pid));
+
+    for record in records {
+        let Some(layer) = classify(record, &roots, &tools, &hub_daemons, &hub_children) else {
+            continue;
+        };
+        let group = &mut report.layers[layer];
+        group.count += 1;
+        group.rss_bytes = group.rss_bytes.saturating_add(record.rss_bytes);
+        group.processes.push(ProcessInfo {
+            pid: record.pid,
+            ppid: record.ppid,
+            command: record.command.clone(),
+            argv: record.argv.clone(),
+            rss_bytes: record.rss_bytes,
+            sockets_or_ports: record.sockets_or_ports.clone(),
+        });
+    }
+    for layer in &mut report.layers {
+        layer.processes.sort_by_key(|process| process.pid);
+    }
+    report.warnings.sort();
+    report
+}
+
+struct KnownTool<'a> {
+    source: &'a str,
+    binaries: BTreeSet<&'a str>,
+}
+
+fn has_hub_ancestor(
+    record: &ProcessRecord,
+    parents: &BTreeMap<u32, u32>,
+    hub_daemons: &BTreeSet<u32>,
+) -> bool {
+    let mut parent = record.ppid;
+    let mut seen = BTreeSet::from([record.pid]);
+    while parent != 0 && seen.insert(parent) {
+        if hub_daemons.contains(&parent) {
+            return true;
+        }
+        parent = parents.get(&parent).copied().unwrap_or_default();
+    }
+    false
+}
+
+fn package_argument(argument: &str, source: &str) -> bool {
+    let Some((scope, name)) = source.split_once('/') else {
+        return Path::new(argument)
+            .components()
+            .any(|part| part.as_os_str() == source);
+    };
+    let mut previous_is_scope = false;
+    Path::new(argument).components().any(|part| {
+        let matches = previous_is_scope && part.as_os_str() == name;
+        previous_is_scope = part.as_os_str() == scope;
+        matches
+    })
+}
+
+struct LaunchRoots {
+    packages: PathBuf,
+    releases: PathBuf,
+    console: PathBuf,
+}
+
+fn path_basename(value: &str) -> &str {
+    Path::new(value)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(value)
+}
+
+fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
+    let (executable, args) = argv.split_first()?;
+    if matches!(
+        path_basename(executable),
+        "bun" | "node" | "nodejs" | "deno"
+    ) {
+        let mut args = args;
+        loop {
+            let (argument, remaining) = args.split_first()?;
+            match argument.as_str() {
+                "--" => {
+                    return remaining
+                        .split_first()
+                        .map(|(script, args)| (script.as_str(), args));
+                }
+                "run"
+                | "--smol"
+                | "--bun"
+                | "--no-warnings"
+                | "--enable-source-maps"
+                | "--no-enable-source-maps"
+                | "--experimental-strip-types" => args = remaining,
+                "--cwd" | "--preload" | "-r" | "--require" | "--import" | "--loader"
+                | "--env-file" | "--config" => {
+                    let (_, tail) = remaining.split_first()?;
+                    args = tail;
+                }
+                option if option.starts_with('-') => {
+                    let (name, _) = option.split_once('=')?;
+                    if !matches!(
+                        name,
+                        "--cwd"
+                            | "--preload"
+                            | "--require"
+                            | "--import"
+                            | "--loader"
+                            | "--env-file"
+                            | "--config"
+                    ) {
+                        return None;
+                    }
+                    args = remaining;
+                }
+                _ => return Some((argument.as_str(), remaining)),
+            }
+        }
+    }
+    Some((executable, args))
+}
+
+fn hub_release_script(program: &Path, root: &Path) -> bool {
+    let Ok(relative) = program.strip_prefix(root) else {
+        return false;
+    };
+    // Preserved sources can sit directly under releases or under a version.
+    let mut components = relative.iter().rev();
+    components.by_ref().take(3).eq(["main.ts", "cli", "src"])
+        && components
+            .next()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("source-") && name.len() > "source-".len())
+        && components.nth(1).is_none()
+}
+
+fn console_program(program: &str, roots: &LaunchRoots) -> bool {
+    if matches!(path_basename(program), "acon" | "agent-console") {
+        return true;
+    }
+    let path = Path::new(program);
+    if let Ok(relative) = path.strip_prefix(&roots.console) {
+        let mut components = relative.iter();
+        return components.next().is_some() && components.eq(["bin", "acon.js"]);
+    }
+    path_basename(program) == "acon.js" && package_argument(program, "@staix/agent-console")
+}
+
+fn ahub_program(program: &str, roots: &LaunchRoots) -> bool {
+    matches!(path_basename(program), "ahub" | "agent-hub")
+        || Path::new(program).starts_with(roots.packages.join("ahub"))
+        || package_argument(program, "@staix/agent-hub")
+        || hub_release_script(Path::new(program), &roots.releases)
+}
+
+fn is_ahub_project_daemon(argv: &[String], roots: &LaunchRoots) -> bool {
+    launch_target(argv).is_some_and(|(program, args)| {
+        ahub_program(program, roots)
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == "--project" && !pair[1].starts_with('-'))
+            && args.iter().any(|arg| arg == "daemon")
+    })
+}
+
+fn classify(
+    record: &ProcessRecord,
+    roots: &LaunchRoots,
+    tools: &[KnownTool<'_>],
+    hub_daemons: &BTreeSet<u32>,
+    hub_children: &BTreeSet<u32>,
+) -> Option<usize> {
+    let (program, args) = launch_target(&record.argv)?;
+    let executable = path_basename(program);
+    let has_arg = |value: &str| args.iter().any(|argument| argument == value);
+    let path = Path::new(program);
+
+    if executable == "asuite" && args.first().is_some_and(|arg| arg == "mcp-shim") {
+        return Some(6);
+    }
+    if console_program(program, roots) {
+        return Some(7);
+    }
+    if hub_daemons.contains(&record.pid) {
+        return Some(0);
+    }
+    if executable == "codex"
+        && args.first().is_some_and(|arg| arg == "app-server")
+        && hub_children.contains(&record.pid)
+    {
+        return Some(1);
+    }
+    if path.ends_with("plugins/agent-hub/server.js") {
+        return Some(3);
+    }
+    if has_arg("mcp")
+        && (path.starts_with(&roots.packages)
+            || tools.iter().any(|tool| {
+                tool.binaries.contains(executable) || package_argument(program, tool.source)
+            }))
+    {
+        return Some(2);
+    }
+    if ahub_program(program, roots) {
+        if has_arg("up") {
+            return Some(4);
+        }
+        if args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "claude" | "codex" | "jcode"))
+        {
+            return Some(5);
+        }
+    }
+    None
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => path.to_owned(),
+    }
+}
+
+fn attach_socket_endpoints(report: &mut ProcessReport) -> Result<()> {
+    let pids = report
+        .layers
+        .iter()
+        .flat_map(|layer| layer.processes.iter().map(|process| process.pid))
+        .collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    let (sockets, denied) = {
+        let names = linux_socket_names()?;
+        let mut sockets = BTreeMap::new();
+        let mut denied = Vec::new();
+        for pid in &pids {
+            match linux_process_sockets(*pid, &names) {
+                Ok(Some(found)) => {
+                    sockets.insert(*pid, found);
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    denied.push(*pid)
+                }
+                Err(error) => return Err(format!("inspect process {pid} sockets: {error}").into()),
+            }
+        }
+        (sockets, denied)
+    };
+    #[cfg(target_os = "macos")]
+    let (sockets, denied) = macos_socket_names(&pids)?;
+    for layer in &mut report.layers {
+        let mut retained = Vec::with_capacity(layer.processes.len());
+        for mut process in std::mem::take(&mut layer.processes) {
+            if denied.contains(&process.pid) {
+                layer.rss_bytes = layer.rss_bytes.saturating_sub(process.rss_bytes);
+                layer.count = layer.count.saturating_sub(1);
+                continue;
+            }
+            if let Some(names) = sockets.get(&process.pid) {
+                process.sockets_or_ports = names.clone();
+            }
+            retained.push(process);
+        }
+        layer.processes = retained;
+    }
+    report.warnings.extend(denied.iter().map(|pid| {
+        format!("Skipped own-UID process {pid}: permission denied reading socket endpoints")
+    }));
+    report.warnings.sort();
+    report.warnings.dedup();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_sockets(
+    pid: u32,
+    socket_names: &BTreeMap<String, String>,
+) -> std::io::Result<Option<Vec<String>>> {
+    let directory = Path::new("/proc").join(pid.to_string()).join("fd");
+    let mut sockets = BTreeSet::new();
+    for fd in fs::read_dir(directory)? {
+        let fd = fd?;
+        match fs::read_link(fd.path()) {
+            Ok(target) => {
+                let target = target.to_string_lossy();
+                if let Some(inode) = target
+                    .strip_prefix("socket:[")
+                    .and_then(|value| value.strip_suffix(']'))
+                    && let Some(name) = socket_names.get(inode)
+                {
+                    sockets.insert(name.clone());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(sockets.into_iter().collect()))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut records = Vec::new();
+    let mut denied = Vec::new();
+    let own_uid = suite_catalog::process::invoking_uid();
+    for entry in fs::read_dir("/proc").map_err(|error| format!("list /proc: {error}"))? {
+        let entry = entry.map_err(|error| format!("read /proc entry: {error}"))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        match linux_record(&entry.path(), pid) {
+            Ok(record) if record.uid == own_uid => records.push(record),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                let uid = fs::metadata(entry.path())
+                    .map(|metadata| metadata.uid())
+                    .ok();
+                if uid == Some(own_uid) {
+                    denied.push(pid);
+                } else {
+                    return Err(format!("inspect process {pid}: {error}").into());
+                }
+            }
+            Err(error) => return Err(format!("inspect process {pid}: {error}").into()),
+        }
+    }
+    records.sort_by_key(|record| record.pid);
+    denied.sort_unstable();
+    Ok((records, denied))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_record(path: &Path, pid: u32) -> std::io::Result<ProcessRecord> {
+    let status = fs::read_to_string(path.join("status"))?;
+    let uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|uid| uid.parse().ok())
+        .ok_or_else(|| std::io::Error::other("process status has no UID"))?;
+    let rss_bytes = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|rss| rss.parse::<u64>().ok())
+        .unwrap_or_default()
+        .saturating_mul(1024);
+    let stat = fs::read_to_string(path.join("stat"))?;
+    let close = stat
+        .rfind(')')
+        .ok_or_else(|| std::io::Error::other("malformed process stat"))?;
+    let fields = stat[close + 1..].split_whitespace().collect::<Vec<_>>();
+    let ppid = fields
+        .get(1)
+        .ok_or_else(|| std::io::Error::other("process stat has no parent PID"))?
+        .parse()
+        .map_err(std::io::Error::other)?;
+    let raw = fs::read(path.join("cmdline"))?;
+    let argv = if raw.is_empty() {
+        vec![stat[..stat.find('(').unwrap_or_default()].trim().to_owned()]
+    } else {
+        raw.split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>()
+    };
+    let command = argv.join(" ");
+    Ok(ProcessRecord {
+        pid,
+        ppid,
+        uid,
+        rss_bytes,
+        command,
+        argv,
+        sockets_or_ports: Vec::new(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_socket_names() -> Result<BTreeMap<String, String>> {
+    let mut sockets = BTreeMap::new();
+    for (file, protocol) in [
+        ("tcp", "tcp"),
+        ("tcp6", "tcp6"),
+        ("udp", "udp"),
+        ("udp6", "udp6"),
+    ] {
+        let path = Path::new("/proc/net").join(file);
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && file.ends_with('6') => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!("read socket table {}: {error}", path.display()).into());
+            }
+        };
+        for line in contents.lines().skip(1) {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 10 {
+                continue;
+            }
+            let Some((_, port)) = fields[1].rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = u16::from_str_radix(port, 16) else {
+                continue;
+            };
+            sockets.insert(fields[9].to_owned(), format!("{protocol}:{port}"));
+        }
+    }
+    let path = Path::new("/proc/net/unix");
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("read socket table {}: {error}", path.display()))?;
+    for line in contents.lines().skip(1) {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.len() >= 7 {
+            let name = fields
+                .get(7)
+                .map_or_else(|| "unix".to_owned(), |path| format!("unix:{path}"));
+            sockets.insert(fields[6].to_owned(), name);
+        }
+    }
+    Ok(sockets)
+}
+
+#[cfg(target_os = "macos")]
+fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
+    let output = Command::new("/bin/ps")
+        .args(["-axww", "-o", "pid=,ppid=,uid=,rss=,command="])
+        .output()
+        .map_err(|error| format!("run ps for process inspection: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ps process inspection failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let own_uid = suite_catalog::process::invoking_uid();
+    let mut records = Vec::new();
+    for (line_number, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
+        if let Some(record) = parse_macos_ps_row(line, line_number + 1, own_uid)? {
+            records.push(record);
+        }
+    }
+    Ok((records, Vec::new()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ps_row(line: &str, row: usize, own_uid: u32) -> Result<Option<ProcessRecord>> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    if fields.len() < 5 {
+        return Err(format!(
+            "malformed macOS ps row {row} (expected PID, PPID, UID, RSS and command)"
+        )
+        .into());
+    }
+    // Darwin ps can print an unsigned UID in signed form, such as -2 for nobody.
+    let uid = fields[2]
+        .parse::<u32>()
+        .or_else(|_| fields[2].parse::<i32>().map(|uid| uid as u32))
+        .map_err(|error| format!("invalid UID in macOS ps row {row}: {error}"))?;
+    if uid != own_uid {
+        return Ok(None);
+    }
+
+    // ponytail: macOS ps flattens argv, so this cannot recover spaces inside an operand.
+    let argv = fields[4..]
+        .iter()
+        .map(|field| (*field).to_owned())
+        .collect::<Vec<_>>();
+    let numeric = |index: usize, name: &str| {
+        fields[index]
+            .parse::<u32>()
+            .map_err(|error| format!("invalid {name} in macOS ps row {row}: {error}"))
+    };
+    Ok(Some(ProcessRecord {
+        pid: numeric(0, "PID")?,
+        ppid: numeric(1, "PPID")?,
+        uid,
+        rss_bytes: fields[3]
+            .parse::<u64>()
+            .map_err(|error| format!("invalid RSS in macOS ps row {row}: {error}"))?
+            .saturating_mul(1024),
+        command: argv.join(" "),
+        argv,
+        sockets_or_ports: Vec::new(),
+    }))
+}
+
+#[cfg(target_os = "macos")]
+type SocketEndpoints = BTreeMap<u32, Vec<String>>;
+
+#[cfg(target_os = "macos")]
+fn macos_socket_names(pids: &[u32]) -> Result<(SocketEndpoints, Vec<u32>)> {
+    let mut sockets = BTreeMap::<u32, BTreeSet<String>>::new();
+    let mut denied = BTreeSet::new();
+    for chunk in pids.chunks(128) {
+        let pid_list = chunk
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let output = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid_list, "-Fptn"])
+            .output()
+            .map_err(|error| format!("run lsof for socket inspection: {error}"))?;
+        let mut current_pid = None;
+        let mut socket_type = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(pid) = line
+                .strip_prefix('p')
+                .and_then(|value| value.parse::<u32>().ok())
+            {
+                current_pid = Some(pid);
+                socket_type = false;
+            } else if let Some(kind) = line.strip_prefix('t') {
+                socket_type = matches!(kind, "IPv4" | "IPv6" | "unix");
+            } else if let Some(name) = line.strip_prefix('n')
+                && socket_type
+                && let Some(pid) = current_pid
+            {
+                sockets.entry(pid).or_default().insert(name.to_owned());
+            }
+        }
+        if !output.status.success() && !output.stderr.is_empty() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            if !detail.contains("Permission denied") {
+                return Err(
+                    format!("lsof socket inspection for PIDs {pid_list} failed: {detail}").into(),
+                );
+            }
+            for pid in chunk {
+                let single = Command::new("/usr/sbin/lsof")
+                    .args(["-nP", "-a", "-p", &pid.to_string(), "-Fptn"])
+                    .output()
+                    .map_err(|error| format!("inspect process {pid} sockets: {error}"))?;
+                if String::from_utf8_lossy(&single.stderr).contains("Permission denied") {
+                    denied.insert(*pid);
+                } else if !single.status.success()
+                    && !single.stderr.is_empty()
+                    && single.stdout.is_empty()
+                {
+                    return Err(format!(
+                        "inspect process {pid} sockets failed: {}",
+                        String::from_utf8_lossy(&single.stderr)
+                    )
+                    .into());
+                }
+            }
+            if denied.is_empty() {
+                return Err(
+                    format!("lsof socket inspection for PIDs {pid_list} failed: {detail}").into(),
+                );
+            }
+        }
+    }
+    Ok((
+        sockets
+            .into_iter()
+            .map(|(pid, names)| (pid, names.into_iter().collect()))
+            .collect(),
+        denied.into_iter().collect(),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
+    Err("process inspection is supported on macOS and Linux".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProcessRecord, parse_macos_ps_row, process_table_from};
+    use std::path::Path;
+    use suite_catalog::catalog::Catalog;
+
+    #[test]
+    fn macos_ps_skips_nobody_and_keeps_own_uid() {
+        let rows = [
+            "12 1 -2 64 /usr/sbin/distnoted agent",
+            "42 1 501 128 asuite mcp-shim amem",
+        ];
+        let mut records = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            records.extend(parse_macos_ps_row(row, index + 1, 501).unwrap());
+        }
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].pid, 42);
+        assert_eq!(records[0].uid, 501);
+        assert_eq!(records[0].rss_bytes, 128 * 1024);
+    }
+
+    #[test]
+    fn fixture_process_table_reports_issue_one_layers_and_rss_totals() {
+        let catalog = Catalog::parse(
+            r#"version = 1
+[[tools]]
+id = "ahub"
+kind = "npm"
+source = "@staix/agent-hub"
+pin = "0.50.0"
+binaries = ["ahub"]
+[[tools]]
+id = "amem"
+kind = "npm"
+source = "@staix/agent-mem"
+pin = "0.43.0"
+binaries = ["amem"]
+"#,
+        )
+        .unwrap();
+        let records = vec![
+            fixture_record(
+                10,
+                1,
+                100,
+                &["/suite/bin/asuite", "mcp-shim", "amem"],
+                &["unix:/tmp/shim.sock"],
+            ),
+            fixture_record(
+                20,
+                1,
+                200,
+                &[
+                    "bun",
+                    "/hub/releases/0.50.0/source-abc/src/cli/main.ts",
+                    "--project",
+                    "/repo/agent-console",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(
+                21,
+                20,
+                300,
+                &["/Applications/Codex.app/Contents/MacOS/codex", "app-server"],
+                &[],
+            ),
+            fixture_record(
+                22,
+                1,
+                220,
+                &[
+                    "bun",
+                    "/hub/releases/source-def/src/cli/main.ts",
+                    "--project",
+                    "/repo",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(23, 22, 330, &["codex", "app-server"], &[]),
+            fixture_record(
+                24,
+                1,
+                770,
+                &["bun", "/hub/releases/source-def/src/cli/main.ts", "codex"],
+                &[],
+            ),
+            fixture_record(
+                30,
+                1,
+                400,
+                &[
+                    "bun",
+                    "--smol",
+                    "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js",
+                    "mcp",
+                ],
+                &["tcp:3210"],
+            ),
+            fixture_record(
+                40,
+                1,
+                500,
+                &[
+                    "bun",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/plugins/agent-hub/server.js",
+                ],
+                &[],
+            ),
+            fixture_record(
+                50,
+                1,
+                600,
+                &["bun", "/home/example/.local/bin/ahub", "up"],
+                &[],
+            ),
+            fixture_record(
+                60,
+                1,
+                700,
+                &[
+                    "bun",
+                    "--cwd",
+                    "/project",
+                    "--preload=/project/start.js",
+                    "/home/example/.local/bin/ahub",
+                    "claude",
+                ],
+                &[],
+            ),
+            fixture_record(
+                70,
+                1,
+                800,
+                &["bun", "/hub/console/current/bin/acon.js", "serve"],
+                &[],
+            ),
+            fixture_record(80, 1, 900, &["/usr/bin/unrelated", "arg"], &[]),
+            fixture_record(
+                81,
+                1,
+                910,
+                &[
+                    "/usr/bin/echo",
+                    "ahub",
+                    "--project",
+                    "/repo",
+                    "daemon",
+                    "mcp-shim",
+                ],
+                &[],
+            ),
+            fixture_record(82, 1, 920, &["/suite2/pkgs/fake/bin/fake.js", "mcp"], &[]),
+            fixture_record(
+                83,
+                1,
+                930,
+                &[
+                    "node",
+                    "/suite/pkgs/agent-console/console/main/bin/daemon.js",
+                    "--project",
+                    "/repo/agent-console",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(84, 1, 940, &["jcode", "--cwd", "/repo/agent-hub"], &[]),
+            fixture_record(85, 1, 950, &["sh", "-c", "agent-console"], &[]),
+            fixture_record(
+                86,
+                1,
+                960,
+                &[
+                    "node",
+                    "/repo/other.js",
+                    "--cwd",
+                    "/hub/console/current/bin/acon.js",
+                ],
+                &[],
+            ),
+            fixture_record(
+                87,
+                1,
+                970,
+                &[
+                    "bun",
+                    "/repo/other.js",
+                    "--project",
+                    "/hub/releases/0.50.0/source-abc/src/cli/main.ts",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(
+                88,
+                1,
+                980,
+                &[
+                    "bun",
+                    "/hub/releases/extra/0.50.0/source-def/src/cli/main.ts",
+                    "--project",
+                    "/repo",
+                    "daemon",
+                ],
+                &[],
+            ),
+        ];
+        let report = process_table_from(
+            Path::new("/suite"),
+            Path::new("/hub"),
+            &catalog,
+            &records,
+            &[99],
+        );
+        assert_eq!(
+            report
+                .layers
+                .iter()
+                .map(|layer| layer.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ahub project daemons",
+                "codex app-server children of those daemons",
+                "Per-session stdio MCP servers",
+                "Per-session hub channel bridge",
+                "Resident ahub up launchers",
+                "Per-peer ahub claude|codex|jcode wrappers",
+                "asuite mcp-shim",
+                "consoles"
+            ]
+        );
+        assert_eq!(
+            report
+                .layers
+                .iter()
+                .map(|layer| layer.count)
+                .collect::<Vec<_>>(),
+            [2, 2, 1, 1, 1, 2, 1, 1]
+        );
+        assert_eq!(
+            report
+                .layers
+                .iter()
+                .map(|layer| layer.rss_bytes)
+                .collect::<Vec<_>>(),
+            [420, 630, 400, 500, 600, 1470, 100, 800]
+        );
+        assert_eq!(
+            report.warnings,
+            ["Skipped own-UID process 99: permission denied"]
+        );
+        assert_eq!(
+            report.layers[6].processes[0].sockets_or_ports,
+            ["unix:/tmp/shim.sock"]
+        );
+        assert!(
+            !report.layers[7]
+                .processes
+                .iter()
+                .any(|process| process.pid == 83)
+        );
+        assert_eq!(
+            report.layers[2].processes[0].argv[2],
+            "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js"
+        );
+    }
+
+    fn fixture_record(
+        pid: u32,
+        ppid: u32,
+        rss_bytes: u64,
+        argv: &[&str],
+        sockets: &[&str],
+    ) -> ProcessRecord {
+        ProcessRecord {
+            pid,
+            ppid,
+            uid: 7,
+            rss_bytes,
+            command: argv.join(" "),
+            argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
+            sockets_or_ports: sockets.iter().map(|socket| (*socket).to_owned()).collect(),
+        }
+    }
+}

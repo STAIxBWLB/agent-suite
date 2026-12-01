@@ -521,19 +521,32 @@ for line in sys.stdin:
             .unwrap()
             .contains("handshake result differs")
     );
-    assert_eq!(fixture.checked(&["doctor", "--json"]), json!([]));
+    let stale_findings = || {
+        fixture.checked(&["doctor", "--json"])["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["code"] == "stale-snapshot")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(stale_findings().is_empty());
     let current = Version::new(2, 0, 0);
     suite_catalog::snapshot::mark_stale(&fixture.store, "fixture", &current, "fixture drift")
         .unwrap();
-    assert_eq!(
-        fixture.checked(&["doctor", "--json"]),
-        json!([{"tool": "fixture", "version": "2.0.0",
-                "next_step": "asuite sync --tools fixture --apply"}])
+    let stale = stale_findings();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["repair"], "asuite sync --tools fixture --apply");
+    assert!(
+        stale[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fixture 2.0.0")
     );
     fixture.checked(&[
         "sync", "--hosts", "claude", "--tools", "fixture", "--apply", "--json",
     ]);
-    assert_eq!(fixture.checked(&["doctor", "--json"]), json!([]));
+    assert!(stale_findings().is_empty());
     fs::remove_file(drift).unwrap();
 
     assert_eq!(request(&mut new, &mut new_output, call)["version"], "2.0.0");
@@ -910,6 +923,233 @@ fn update_refreshes_the_owned_console_manifest_and_leaves_mcp_unchanged() {
         serde_json::from_slice::<Value>(&fs::read(&console).unwrap()).unwrap()["module"],
         json!(module)
     );
+}
+
+#[test]
+fn supervisor_reports_running_and_console_skew_without_writes() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for version in ["1.0.0", "2.0.0"] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "consolePlugin": {"path": "plugin.js", "api": 1}})),
+            |root| fs::write(root.join("plugin.js"), version).unwrap(),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
+    let console = fixture
+        ._temp
+        .path()
+        .join("hub/console/plugins/fixture.json");
+    let old_console = fs::read(&console).unwrap();
+    let locked = fixture.store.lock().unwrap();
+    let _running =
+        suite_catalog::process::lease(&locked, "fixture", &Version::new(1, 0, 0)).unwrap();
+    drop(locked);
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    fixture.checked(&["update", "fixture", "--json"]);
+    fs::write(&console, old_console).unwrap();
+    let release = fixture._temp.path().join("hub/releases/1.0.0");
+    fs::create_dir_all(&release).unwrap();
+    fs::write(release.join("ahub"), b"fixture binary").unwrap();
+
+    let before = home_snapshot(fixture._temp.path());
+    for command in ["status", "doctor"] {
+        let report = fixture.checked(&[command, "--json"]);
+        if command == "doctor" {
+            assert_eq!(
+                report["hub_release_directory"],
+                json!({"count":1,"bytes":14})
+            );
+        } else {
+            let tool = &report["tools"][0];
+            assert_eq!(tool["installed"], json!(["1.0.0", "2.0.0"]));
+            assert_eq!(tool["current"], "2.0.0");
+            assert_eq!(tool["previous"], "1.0.0");
+            assert_eq!(tool["console"]["state"], "console-version-skew");
+        }
+        let findings = report["findings"].as_array().unwrap();
+        for finding in findings {
+            let command = finding["repair"].as_str().unwrap();
+            assert!(!command.trim().is_empty());
+            assert!(!command.contains(['<', '>']), "placeholder in {command}");
+            assert!(!command.contains("..."), "placeholder in {command}");
+            assert!(!command.contains("prune"), "hub prune command in {command}");
+            assert!(
+                !command.starts_with("kill "),
+                "unverified PID action in {command}"
+            );
+        }
+        let repair =
+            |code: &str| {
+                findings.iter().find(|finding| finding["code"] == code).unwrap_or_else(
+                || panic!("{command} failed to report {code}: {report}")
+            )["repair"].as_str().unwrap()
+            };
+        assert_eq!(
+            repair("running-version-skew"),
+            format!("ps -p {} -o pid=,uid=,command=", std::process::id())
+        );
+        assert_eq!(
+            repair("console-version-skew"),
+            "asuite sync --hosts console --tools fixture --apply"
+        );
+    }
+    let ps = fixture.checked(&["ps", "--json"]);
+    assert_eq!(ps["layers"].as_array().unwrap().len(), 8);
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+
+    fs::write(&console, b"invalid console manifest").unwrap();
+    let snapshot = home_snapshot(fixture._temp.path());
+    let doctor = fixture.checked(&["doctor", "--json"]);
+    let unreadable = doctor["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "console-manifest-unreadable")
+        .unwrap();
+    let command = unreadable["repair"].as_str().unwrap();
+    assert!(command.starts_with("ls -ld -- "));
+    assert!(command.contains(console.to_str().unwrap()));
+    assert_eq!(home_snapshot(fixture._temp.path()), snapshot);
+
+    let damaged = fixture.store.version_dir("fixture", &Version::new(1, 0, 0));
+    fs::write(damaged.join("plugin.js"), b"damaged previous version").unwrap();
+    let releases = release.parent().unwrap();
+    fs::rename(releases, releases.with_file_name("preserved-releases")).unwrap();
+    fs::write(releases, b"unexpected release inventory type").unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    let report = fixture.checked(&["doctor", "--json"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert!(findings.iter().all(|finding| {
+        !finding["repair"]
+            .as_str()
+            .unwrap()
+            .starts_with("asuite install")
+    }));
+    let integrity = findings
+        .iter()
+        .find(|finding| finding["code"] == "store-integrity")
+        .unwrap();
+    assert_eq!(
+        integrity["repair"],
+        format!("find '{}' -print", damaged.display())
+    );
+    assert!(
+        integrity["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fixture 1.0.0")
+    );
+    let inventory = findings
+        .iter()
+        .find(|finding| finding["code"] == "hub-release-inventory")
+        .unwrap();
+    assert!(
+        inventory["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a plain directory")
+    );
+    assert_eq!(
+        report["hub_release_directory"],
+        json!({"count":null,"bytes":null})
+    );
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+}
+
+#[test]
+fn supervisor_inspects_drift_once_with_a_symlinked_home() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    let receipt = receipt_path(
+        &fixture.store.home().join("receipts"),
+        &Target {
+            host: "claude".into(),
+            file: config.clone(),
+            name: "fixture".into(),
+        },
+    )
+    .unwrap();
+    let alias = fixture._temp.path().join("home-link");
+    symlink(&fixture.home, &alias).unwrap();
+    fs::write(&config, br#"{"mcpServers":{}}"#).unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    for command in ["status", "doctor"] {
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("HOME", &alias)
+            .args([command, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        let drift: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding["code"] == "host-entry-drift")
+            .collect();
+        assert_eq!(drift.len(), 1);
+        assert_eq!(
+            drift[0]["repair"],
+            format!("ls -ld -- '{}' '{}'", config.display(), receipt.display())
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding["code"] != "host-entry-unreadable")
+        );
+        if command == "status" {
+            assert_eq!(report["tools"][0]["hosts"].as_array().unwrap().len(), 1);
+        }
+    }
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+}
+
+#[test]
+fn supervisor_reports_the_install_step_for_a_host_entry_without_active_tool() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fs::write(
+        fixture.home.join(".claude.json"),
+        json!({"mcpServers":{"fixture":{"command":"/legacy/bin/fixture","args":["mcp"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    for command in ["status", "doctor"] {
+        let report = fixture.checked(&[command, "--json"]);
+        let findings = report["findings"].as_array().unwrap();
+        let missing = findings
+            .iter()
+            .find(|finding| finding["code"] == "host-tool-no-active-version")
+            .unwrap();
+        assert_eq!(missing["repair"], "asuite install fixture");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding["code"] != "host-entry-skew")
+        );
+    }
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+    fixture.checked(&["install", "fixture", "--json"]);
 }
 
 #[test]

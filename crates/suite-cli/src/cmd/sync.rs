@@ -93,15 +93,20 @@ pub(super) fn environment() -> Environment {
         .collect()
 }
 
-pub(super) fn run(context: &Context, options: Options) -> Result<()> {
-    let variables = environment();
+pub(super) fn canonical_home(variables: &Environment) -> Result<PathBuf> {
     let home = PathBuf::from(variables.get("HOME").ok_or("HOME is not set")?);
-    let home = home.canonicalize().map_err(|error| {
+    home.canonicalize().map_err(|error| {
         format!(
             "resolve HOME {}: {error}; set HOME to an existing directory",
             home.display()
         )
-    })?;
+        .into()
+    })
+}
+
+pub(super) fn run(context: &Context, options: Options) -> Result<()> {
+    let variables = environment();
+    let home = canonical_home(&variables)?;
     let environment = HostEnvironment {
         home: &home,
         variables: &variables,
@@ -472,26 +477,7 @@ pub(super) fn package_path(
     version: &Version,
     relative: &Path,
 ) -> Result<PathBuf> {
-    let resolve = |path: &Path| {
-        path.canonicalize().map_err(|error| {
-        format!("resolve {} for {} {version}: {error}; reinstall with asuite install {} --version {version} or correct its package metadata", path.display(), tool.id, tool.id)
-    })
-    };
-    let root = resolve(&context.store.version_dir(&tool.id, version))?;
-    let package = match tool.kind {
-        Kind::Npm => resolve(&root.join("node_modules").join(&tool.source))?,
-        Kind::Release => root.clone(),
-    };
-    let asset = resolve(&package.join(relative))?;
-    if !package.starts_with(&root) || !asset.starts_with(&package) {
-        return Err(format!(
-            "{} is outside the installed {} package; correct its metadata or reinstall from the catalog",
-            asset.display(),
-            tool.id
-        )
-        .into());
-    }
-    Ok(asset)
+    context.store.package_asset(tool, version, relative)
 }
 
 fn console_actions(

@@ -20,6 +20,7 @@ semver = "1"
 suite-catalog = { path = "../suite-catalog" }
 suite-hosts = { path = "../suite-hosts" }
 suite-shim = { path = "../suite-shim" }
+suite-supervisor = { path = "../suite-supervisor" }
 
 
 [dev-dependencies]

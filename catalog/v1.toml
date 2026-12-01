@@ -24,14 +24,6 @@ pin = "0.43.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
-skills = [
-  "skills/amem-ops",
-  "skills/amem-recall",
-  "skills/amem-remember",
-  "skills/amem-review",
-  "skills/amem-status",
-]
-
 [[tools]]
 id = "vmem"
 kind = "npm"

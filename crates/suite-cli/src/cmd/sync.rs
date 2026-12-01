@@ -139,7 +139,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     if hosts.contains("agy") && workspace.is_none() {
         return Err("agy uses a project config; pass --workspace <dir>".into());
     }
-    let _store_lock = if (options.apply || options.undo) && context.store.home().exists() {
+    let store_lock = if (options.apply || options.undo) && context.store.home().exists() {
         Some(context.store.lock()?)
     } else {
         None
@@ -182,7 +182,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             );
         }
     }
-    if options.apply && hosts.iter().any(|host| *host != "console") {
+    let capture = if options.apply && hosts.iter().any(|host| *host != "console") {
         let selected: BTreeMap<_, _> = placements
             .iter()
             .filter(|(_, (_, _, use_shim))| *use_shim)
@@ -190,9 +190,11 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             .collect();
         if !selected.is_empty() {
             activate::provision_launcher(&context.store.home().join("bin"), &context.executable)?;
-            mcp_shim::capture(context, &selected);
         }
-    }
+        selected
+    } else {
+        BTreeMap::new()
+    };
     let shim = context.store.home().join("bin/asuite");
     let mut actions = Vec::new();
     let mut ordered_placements: Vec<_> = placements.iter().collect();
@@ -284,6 +286,8 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
         }
     }
+    drop(store_lock);
+    mcp_shim::capture(context, &capture);
     print_actions(&actions, options.json)?;
     if (options.apply || options.undo) && actions.iter().any(|action| action.change == "refused") {
         return Err("one or more sync targets refused the requested action".into());

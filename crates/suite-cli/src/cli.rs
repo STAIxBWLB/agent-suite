@@ -299,12 +299,10 @@ fn install(
         &context.user_bin,
         adopt,
     )?;
+    let console_warnings = sync::refresh_console(context, &selection);
+    drop(locked);
     mcp_shim::capture(context, &selection);
-    show_activation(
-        &result,
-        &sync::refresh_console(context, &selection),
-        options.json,
-    )
+    show_activation(&result, &console_warnings, options.json)
 }
 
 fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {

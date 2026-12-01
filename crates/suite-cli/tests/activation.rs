@@ -428,6 +428,7 @@ for line in sys.stdin:
                 .args(["mcp-shim", "fixture"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
@@ -513,6 +514,13 @@ for line in sys.stdin:
         request(&mut old, &mut old_output, call.clone())["version"],
         "1.0.0"
     );
+    let old_marker =
+        suite_catalog::snapshot::stale_path(&fixture.store, "fixture", &Version::new(1, 0, 0));
+    assert!(
+        fs::read_to_string(old_marker)
+            .unwrap()
+            .contains("handshake result differs")
+    );
     assert_eq!(fixture.checked(&["doctor", "--json"]), json!([]));
     let current = Version::new(2, 0, 0);
     suite_catalog::snapshot::mark_stale(&fixture.store, "fixture", &current, "fixture drift")
@@ -529,10 +537,13 @@ for line in sys.stdin:
     fs::remove_file(drift).unwrap();
 
     assert_eq!(request(&mut new, &mut new_output, call)["version"], "2.0.0");
-    for mut process in [old, new] {
-        drop(process.0.stdin.take());
-        assert!(process.0.wait().unwrap().success());
-    }
+    drop(old.0.stdin.take());
+    assert!(old.0.wait().unwrap().success());
+    let stderr = std::io::read_to_string(old.0.stderr.take().unwrap()).unwrap();
+    assert!(stderr.contains("restart the session to use current fixture 2.0.0"));
+    assert!(!stderr.contains("asuite install"));
+    drop(new.0.stdin.take());
+    assert!(new.0.wait().unwrap().success());
 
     fixture.set_catalog(&tool_catalog("3.0.0"));
     fixture.checked(&["update", "fixture", "--json"]);
@@ -542,6 +553,49 @@ for line in sys.stdin:
     assert!(
         !snapshot.lazy,
         "a working-directory-dependent handshake must relay directly"
+    );
+}
+
+#[test]
+fn snapshot_capture_does_not_hold_the_store_lock() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        r#"
+touch "$CAPTURE_READY"
+while [ ! -f "$CAPTURE_RELEASE" ]; do sleep 0.01; done
+exit 0
+"#,
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    let ready = fixture.home.join("ready");
+    let release = fixture.home.join("release");
+    let mut install = Running(
+        fixture
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .args(["install", "fixture", "--json"])
+            .env("CAPTURE_READY", &ready)
+            .env("CAPTURE_RELEASE", &release)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let lock = fs::File::open(fixture.store.home().join(".lock")).unwrap();
+    let capture_started = ready.exists();
+    let store_available = lock.try_lock().is_ok();
+    drop(lock);
+    fs::write(release, b"").unwrap();
+    assert!(install.0.wait().unwrap().success());
+    assert!(capture_started, "capture backend never started");
+    assert!(
+        store_available,
+        "the capture backend held the suite store lock"
     );
 }
 

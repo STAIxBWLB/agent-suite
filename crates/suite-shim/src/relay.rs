@@ -37,6 +37,26 @@ pub fn run(
     host_input: impl Read + Send + 'static,
     host_output: impl Write,
 ) -> Result<()> {
+    run_inner(
+        spec,
+        snapshot,
+        idle_timeout,
+        on_stale,
+        host_input,
+        host_output,
+        Duration::from_secs(5),
+    )
+}
+
+fn run_inner(
+    spec: &Backend,
+    snapshot: Option<Snapshot>,
+    idle_timeout: Option<Duration>,
+    on_stale: &impl Fn(&str),
+    host_input: impl Read + Send + 'static,
+    host_output: impl Write,
+    verification_timeout: Duration,
+) -> Result<()> {
     let lazy = snapshot.as_ref().is_some_and(|snapshot| snapshot.lazy);
     let snapshot = snapshot.filter(|snapshot| snapshot.lazy);
     let mut host_reader = BufReader::new(host_input);
@@ -175,7 +195,7 @@ pub fn run(
                         metadata,
                     )?;
                     if !replay.is_empty() {
-                        verification_deadline = Some(Instant::now() + Duration::from_secs(5));
+                        verification_deadline = Some(Instant::now() + verification_timeout);
                     }
                 }
                 if method.is_some()
@@ -250,18 +270,23 @@ pub fn run(
                     })
                 });
                 if !pending.is_empty() {
-                    let status_text =
-                        status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+                    let reason = match result {
+                        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                            format!(
+                                "backend response failed: {error}; request a smaller result and retry"
+                            )
+                        }
+                        Err(error) => {
+                            format!("backend response failed: {error}; retry the request")
+                        }
+                        _ => {
+                            let status = status
+                                .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+                            format!("backend exited during request ({status}); retry the request")
+                        }
+                    };
                     for (_, id) in std::mem::take(&mut pending) {
-                        write_error(
-                            &mut stdout,
-                            id,
-                            -32000,
-                            &format!(
-                                "{} backend exited during request ({status_text})",
-                                spec.tool
-                            ),
-                        )?;
+                        write_error(&mut stdout, id, -32000, &format!("{} {reason}", spec.tool))?;
                     }
                 }
                 child = None;
@@ -616,6 +641,7 @@ mod tests {
         fs,
         os::unix::fs::PermissionsExt,
         path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
         sync::{Arc, Mutex, mpsc::Receiver},
     };
 
@@ -822,6 +848,73 @@ done
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(output.contains("fixture backend exited during request (exit status: 17)"));
         assert!(output.contains(r#""id":11,"result":{"ok":true}"#));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn verification_timeout_forwards_call_without_marking_snapshot_stale() {
+        let directory = directory("verification-timeout");
+        let body = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      sleep 0.2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26"}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let spec = backend(&directory, body);
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let output_for_thread = output.clone();
+        let stale_calls = Arc::new(AtomicUsize::new(0));
+        let stale_calls_for_thread = stale_calls.clone();
+        let thread = std::thread::spawn(move || {
+            run_inner(
+                &spec,
+                Some(snapshot()),
+                None,
+                &move |_| {
+                    stale_calls_for_thread.fetch_add(1, Ordering::SeqCst);
+                },
+                ChannelReader {
+                    receiver: input_rx,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(output_for_thread),
+                Duration::from_millis(25),
+            )
+        });
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#.to_vec())
+            .unwrap();
+        wait_for_output(&output, r#""id":10,"result":{"ok":true}"#);
+        drop(input_tx);
+        thread.join().unwrap().unwrap();
+        assert_eq!(stale_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            String::from_utf8(output.lock().unwrap().clone())
+                .unwrap()
+                .contains(r#""id":10,"result":{"ok":true}"#)
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 

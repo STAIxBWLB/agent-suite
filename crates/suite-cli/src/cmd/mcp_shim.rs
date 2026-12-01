@@ -33,7 +33,8 @@ pub(super) fn run(
     let _lease = process::lease(&locked, id, &version)?;
     drop(locked);
     let pinned = pin_started.map(|_| Instant::now());
-    let backend = snapshot::backend(store, tool, &version)?;
+    let backend =
+        snapshot::backend(store, tool, &version).map_err(|error| runtime_error(id, error))?;
     let backend_ready = pinned.map(|_| Instant::now());
     let captured = match snapshot::load(store, id, &version) {
         Ok(snapshot) => snapshot,
@@ -62,26 +63,37 @@ pub(super) fn run(
 
     let idle_timeout = tool.idle_stop.then_some(Duration::from_secs(600));
     suite_shim::run(&backend, captured, idle_timeout, |detail| {
-        let command = if activate::pointer(store, id, "current")
-            .ok()
-            .flatten()
-            .as_ref()
-            == Some(&version)
-        {
-            recapture_command(id)
-        } else {
-            format!(
-                "asuite install {id} --version {version} && {}",
-                recapture_command(id)
-            )
+        let current = activate::pointer(store, id, "current").ok().flatten();
+        let next_step = match current {
+            Some(current) if current == version => {
+                format!("recapture with `{}`", recapture_command(id))
+            }
+            Some(current) => format!("restart the session to use current {id} {current}"),
+            None => "check the active version with `asuite list` before restarting the session"
+                .to_owned(),
         };
-        eprintln!(
-            "{id} {version}: MCP snapshot differs from the backend ({detail}); to recapture this version, run `{command}`"
-        );
+        eprintln!("{id} {version}: MCP snapshot differs from the backend ({detail}); {next_step}");
         if let Err(error) = snapshot::mark_stale(store, id, &version, detail) {
             eprintln!("{id} {version}: cannot record stale MCP snapshot: {error}");
         }
     })
+    .map_err(|error| runtime_error(id, error))
+}
+
+fn runtime_error(
+    id: &str,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+    {
+        return format!(
+            "{id}: {error}; send MCP frames no larger than 8 MiB and restart the session"
+        )
+        .into();
+    }
+    format!("{id}: {error}; inspect the installed launcher or review host registration with `asuite sync --tools {id}` before applying changes").into()
 }
 
 pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {

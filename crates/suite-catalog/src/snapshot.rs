@@ -1,4 +1,10 @@
-use crate::{Result, catalog::Tool, manifest::Mcp, store::Store};
+use crate::{
+    Result,
+    catalog::Tool,
+    manifest::Mcp,
+    process,
+    store::{Store, open_lock},
+};
 use semver::Version;
 use std::{
     ffi::OsString,
@@ -102,17 +108,28 @@ pub fn load(store: &Store, tool: &str, version: &Version) -> Result<Option<Snaps
 }
 
 pub fn ensure(store: &Store, tool: &Tool, version: &Version) -> Result<()> {
+    let locked = store.lock()?;
     let receipt = store.read_receipt(&tool.id, version)?;
-    if receipt
+    let mcp = receipt
         .manifest
         .as_ref()
         .and_then(|manifest| manifest.mcp.as_ref())
-        .or(tool.mcp.as_ref())
-        .is_none()
-    {
+        .or(tool.mcp.as_ref());
+    let Some(mcp) = mcp else {
         return Ok(());
-    }
+    };
+    let _lease = process::lease(&locked, &tool.id, version)?;
+    drop(locked);
     let snapshot_file = snapshot_path(store, &tool.id, version);
+    let directory = snapshot_file
+        .parent()
+        .ok_or("snapshot path has no parent")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let capture_lock = open_lock(&snapshot_file.with_extension("capture.lock"))?;
+    capture_lock.lock()?;
     let marker = stale_path(store, &tool.id, version);
     let marker_claim = marker.with_file_name(format!(
         ".{}.{}.{}-{}.stale-capture",
@@ -131,20 +148,7 @@ pub fn ensure(store: &Store, tool: &Tool, version: &Version) -> Result<()> {
     if !had_stale_marker && matches!(load(store, &tool.id, version), Ok(Some(_))) {
         return Ok(());
     }
-    let directory = snapshot_file
-        .parent()
-        .ok_or("snapshot path has no parent")?;
     let result = (|| {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
-        let mcp = receipt
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.mcp.as_ref())
-            .or(tool.mcp.as_ref())
-            .ok_or_else(|| format!("{} {version} does not declare an MCP server", tool.id))?;
         let backend = backend_for(store, tool, version, &receipt, mcp)?;
         let snapshot = suite_shim::capture(&backend)?;
         let bytes = serde_json::to_vec(&snapshot)?;
@@ -162,11 +166,14 @@ pub fn ensure(store: &Store, tool: &Tool, version: &Version) -> Result<()> {
         Ok(())
     })();
     if had_stale_marker {
-        if result.is_ok() {
-            fs::remove_file(&marker_claim)?;
-        } else if !marker.exists() {
-            fs::rename(&marker_claim, &marker)?;
+        if result.is_err() {
+            match fs::hard_link(&marker_claim, &marker) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        fs::remove_file(&marker_claim)?;
     }
     result
 }

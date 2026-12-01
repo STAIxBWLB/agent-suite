@@ -270,27 +270,40 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         // The broad receipt scan belongs to an all-tools undo only; a named
         // --tools undo never depends on unrelated receipts.
         let walk = options.undo && options.tools == "all";
-        if walk
+        // Every undo reads the receipts to decide whether a rootless host is
+        // still visited; only an all-tools undo reports unrelated failures.
+        if options.undo
             && owned.is_none()
             && let Some(dir) = directory
         {
             let scan = scan_owned_receipts(dir).unwrap_or_else(|error| {
-                actions.push(Action::new("receipts", "*").refused(error.as_ref()));
+                if walk {
+                    actions.push(Action::new("receipts", "*").refused(error.as_ref()));
+                }
                 OwnedReceipts::default()
             });
-            for (file, error) in &scan.unattributed {
-                let mut action = Action::new("receipts", "*").refused(error.as_ref());
-                action.file = Some(file.clone());
-                actions.push(action);
+            if walk {
+                for (file, error) in &scan.unattributed {
+                    let mut action = Action::new("receipts", "*").refused(error.as_ref());
+                    action.file = Some(file.clone());
+                    actions.push(action);
+                }
             }
             owned = Some(scan);
         }
-        let owned_here = owned.as_ref().is_some_and(|scan| scan.targets_host(host));
         // An undo still visits a host whose root is gone while an owned
-        // receipt targets it (claude keeps ~/.claude.json outside ~/.claude).
-        // A named --tools undo writes nothing without a receipt, so it never
-        // needs the skip.
-        let undo_visits = options.undo && (owned_here || !walk);
+        // receipt targets it (claude keeps ~/.claude.json outside ~/.claude);
+        // a named --tools undo counts only the selected tools' receipts.
+        let owned_here = owned.as_ref().is_some_and(|scan| {
+            if walk {
+                scan.targets_host(host)
+            } else {
+                placements
+                    .values()
+                    .any(|(_, mcp, _)| scan.targets_entry(host, &mcp.server))
+            }
+        });
+        let undo_visits = options.undo && owned_here;
         let may_skip = !explicit_hosts && !undo_visits;
         if may_skip
             && let Some(root) = paths
@@ -509,27 +522,37 @@ impl OwnedReceipts {
     /// How many owned receipts in the same file were applied before this
     /// server's, following the before -> after image chain.
     fn depth(&self, host: &str, server: &str) -> usize {
-        let find = |name: &str| {
-            self.receipts
-                .iter()
-                .find(|receipt| receipt.target.host == host && receipt.target.name == name)
-        };
-        let mut depth = 0;
-        let mut seen = BTreeSet::from([server.to_owned()]);
-        let mut current = find(server);
-        while let Some(receipt) = current {
-            current = self.receipts.iter().find(|earlier| {
-                earlier.target.host == host
-                    && earlier.target.file == receipt.target.file
-                    && !seen.contains(&earlier.target.name)
-                    && earlier.after == receipt.before
-            });
-            if let Some(earlier) = current {
-                seen.insert(earlier.target.name.clone());
-                depth += 1;
-            }
-        }
-        depth
+        // A server can have receipts in a current and a legacy file; take
+        // the deepest chain so the order does not depend on read_dir.
+        self.receipts
+            .iter()
+            .filter(|receipt| receipt.target.host == host && receipt.target.name == server)
+            .map(|start| {
+                let mut depth = 0;
+                let mut seen = BTreeSet::from([server.to_owned()]);
+                let mut current = Some(start);
+                while let Some(receipt) = current {
+                    current = self.receipts.iter().find(|earlier| {
+                        earlier.target.host == host
+                            && earlier.target.file == receipt.target.file
+                            && !seen.contains(&earlier.target.name)
+                            && earlier.after == receipt.before
+                    });
+                    if let Some(earlier) = current {
+                        seen.insert(earlier.target.name.clone());
+                        depth += 1;
+                    }
+                }
+                depth
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn targets_entry(&self, host: &str, server: &str) -> bool {
+        self.receipts
+            .iter()
+            .any(|receipt| receipt.target.host == host && receipt.target.name == server)
     }
 
     fn targets_host(&self, host: &str) -> bool {
@@ -955,7 +978,7 @@ pub(super) fn refresh_console(
             let name = slot(tool, metadata.as_ref());
             file = root.join(format!("{name}.json"));
             // A foreign edit during the undo makes --undo refuse: name the
-            // receipt and its after image instead.
+            // receipt and its before image instead.
             if let Some(receipt) = console::pending_undo_conflict(&root, &directory, name)? {
                 conflict = Some(receipt);
                 return Ok(());
@@ -975,7 +998,7 @@ pub(super) fn refresh_console(
         })();
         if let Some(receipt) = &conflict {
             warnings.push(format!(
-                "{}: console refresh skipped because the manifest changed during an interrupted undo; keep a copy if the edit matters, restore the manifest from the after image in receipt {}, then run asuite sync --hosts console --tools {id} --undo",
+                "{}: console refresh skipped because the manifest changed during an interrupted undo; keep a copy if the edit matters, restore the manifest from the before image in receipt {}, then run asuite sync --hosts console --tools {id} --undo",
                 file.display(),
                 receipt.display()
             ));

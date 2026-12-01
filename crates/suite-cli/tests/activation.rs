@@ -1958,6 +1958,11 @@ fn default_sync_refuses_an_unreadable_config_root() {
     let locked = fixture.home.join("locked");
     fs::create_dir(&locked).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        // Running as root: permissions do not deny access, nothing to test.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
     let output = fixture
         .command(env!("CARGO_BIN_EXE_asuite"))
         .env("CODEX_HOME", locked.join("codex"))
@@ -2065,12 +2070,12 @@ fn status_reports_a_foreign_edit_during_a_pending_console_undo() {
     let manifest = interrupt_console_undo(&fixture, "fixture");
     let edited = "{\"tool\":\"fixture\",\"edited\":1}\n";
     fs::write(&manifest, edited).unwrap();
-    // Activation refresh names the receipt and its after image, not --undo alone.
+    // Activation refresh names the receipt and its before image, not --undo alone.
     fixture.set_catalog(&tool_catalog("2.0.0"));
     let updated = fixture.checked(&["update", "fixture", "--json"]);
     let warning = updated["console_warnings"][0].as_str().unwrap();
     assert!(
-        warning.contains("after image") && warning.contains("/receipts/entry-"),
+        warning.contains("before image") && warning.contains("/receipts/entry-"),
         "{warning}"
     );
     assert_eq!(fs::read_to_string(&manifest).unwrap(), edited);
@@ -2087,7 +2092,7 @@ fn status_reports_a_foreign_edit_during_a_pending_console_undo() {
             "{repair}"
         );
         assert!(
-            finding["detail"].as_str().unwrap().contains("after image"),
+            finding["detail"].as_str().unwrap().contains("before image"),
             "{report}"
         );
         assert!(
@@ -2129,4 +2134,85 @@ fn undo_restores_exact_bytes_after_a_server_rename_across_versions() {
         .map(|action| action["tool"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(fs::read(&config).unwrap(), original, "{order:?}");
+}
+
+#[test]
+fn undo_skips_rootless_hosts_without_receipts_for_named_and_all_tools() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fs::write(fixture.home.join(".claude.json"), b"{}\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let root = fixture.home.join(".claude");
+    if root.exists() {
+        fs::remove_dir_all(&root).unwrap();
+    }
+    for tools in ["fixture", "all"] {
+        let undo = fixture.checked(&["sync", "--tools", tools, "--undo", "--json"]);
+        for host in ["pi", "qwen", "gemini"] {
+            assert_eq!(
+                find(&undo, host, "*")["code"],
+                "host-not-installed",
+                "{tools}: {undo}"
+            );
+        }
+        assert!(!fixture.home.join(".pi").exists());
+        if tools == "fixture" {
+            assert_eq!(
+                find(&undo, "claude", "fixture")["change"],
+                "removed",
+                "{undo}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mcp_foreign_edit_during_an_interrupted_apply_names_the_receipt_and_restore_step() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    fs::write(&config, b"{}\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let target = Target {
+        host: "claude".into(),
+        file: config.clone(),
+        name: "fixture".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing receipt");
+    };
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Apply,
+        start: suite_hosts::receipt::image_digest(&stored.before).unwrap(),
+        result: suite_hosts::receipt::image_digest(&stored.after).unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    fs::write(&config, b"{\"foreign\": true}\n").unwrap();
+    let output = fixture.run(&[
+        "sync", "--hosts", "claude", "--tools", "fixture", "--undo", "--json",
+    ]);
+    assert!(!output.status.success());
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let action = find(&actions, "claude", "fixture");
+    assert_eq!(action["code"], "pending-operation", "{actions}");
+    let reason = action["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("after image") && reason.contains(path.to_str().unwrap()),
+        "{reason}"
+    );
+    assert_eq!(action["file"], config.to_str().unwrap());
 }

@@ -406,7 +406,7 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
                 ));
             }
             let backup = recovery(&path, &previous.target, pending)?;
-            if !at_result(&path, pending, &current)? {
+            if !at_result(&target.file, &path, pending, &current)? {
                 if after != previous.after {
                     return Err(refuse(
                         "pending-operation",
@@ -502,7 +502,7 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
     })
 }
 
-fn at_result(path: &Path, pending: &Pending, current: &Image) -> Result<bool> {
+fn at_result(file: &Path, path: &Path, pending: &Pending, current: &Image) -> Result<bool> {
     let actual = receipt::image_digest(current)?;
     if actual == pending.start {
         return Ok(false);
@@ -510,10 +510,17 @@ fn at_result(path: &Path, pending: &Pending, current: &Image) -> Result<bool> {
     if actual == pending.result {
         return Ok(true);
     }
+    // Another writer changed the file mid-operation. The receipt's after
+    // image is the journal's apply result and an undo's start, so restoring
+    // it lets the interrupted command finish.
     Err(refuse(
         "pending-operation",
-        path,
-        "configuration no longer matches the pending operation",
+        file,
+        format!(
+            "{} changed during an interrupted operation; keep a copy if the edit matters, restore the file from the after image in receipt {}, then rerun the command",
+            file.display(),
+            path.display()
+        ),
     ))
 }
 
@@ -618,6 +625,9 @@ pub fn undo_entry(
                 && pending.kind == Operation::Apply
             {
                 if receipt::image_digest(&current)? != pending.start {
+                    // At the apply's result the apply can be retried; any
+                    // other image is a foreign edit, refused with its recovery.
+                    at_result(&target.file, &path, pending, &current)?;
                     return Err(refuse(
                         "pending-operation",
                         &path,
@@ -650,7 +660,7 @@ pub fn undo_entry(
             Change::Removed
         };
         if let Some(pending) = &stored.pending
-            && at_result(&path, pending, &current)?
+            && at_result(&target.file, &path, pending, &current)?
         {
             receipt::write_receipt(&path, &image, None)?;
             return Ok(outcome(&target, path, change, None));

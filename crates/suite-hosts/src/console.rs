@@ -106,13 +106,28 @@ pub fn undo_at_result(root: &Path, directory: &Path, tool: &str) -> Result<bool>
 /// Another writer changed the manifest during an interrupted operation. The
 /// receipt's after image matches the journal (the result of an apply, the
 /// start of an undo), so restoring it lets the operation be finished.
-fn foreign_edit(file: &Path, receipt_path: &Path) -> Box<dyn std::error::Error + Send + Sync> {
+fn foreign_edit(
+    file: &Path,
+    receipt_path: &Path,
+    kind: &Operation,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    // The image that matches the journal's result: an apply's after image,
+    // an undo's before image (then undo only clears the receipt).
+    let (image, next) = match kind {
+        Operation::Apply => ("after", "rerun the command"),
+        Operation::Undo => ("before", "rerun asuite sync --hosts console --undo"),
+    };
     refuse(
         "pending-operation",
         file,
         format!(
-            "{} changed during an interrupted console operation; keep a copy if the edit matters, restore the manifest from the after image in receipt {}, then rerun the command",
+            "{} changed during an interrupted console {}; keep a copy if the edit matters, restore the manifest from the {image} image in receipt {}, then {next}",
             file.display(),
+            if *kind == Operation::Apply {
+                "apply"
+            } else {
+                "undo"
+            },
             receipt_path.display()
         ),
     )
@@ -120,7 +135,7 @@ fn foreign_edit(file: &Path, receipt_path: &Path) -> Box<dyn std::error::Error +
 
 /// The receipt of an interrupted undo whose manifest another writer changed
 /// (it matches neither the journal's start nor its result): `undo` refuses
-/// until the manifest is restored from that receipt's after image.
+/// until the manifest is restored from that receipt's before image.
 pub fn pending_undo_conflict(root: &Path, directory: &Path, tool: &str) -> Result<Option<PathBuf>> {
     let target = target(root, tool)?;
     let path = receipt::receipt_path(directory, &target)?;
@@ -167,7 +182,7 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
             ));
         }
         if live != pending.start && live != pending.result {
-            return Err(foreign_edit(&file, &path));
+            return Err(foreign_edit(&file, &path, &pending.kind));
         }
         if pending.kind == Operation::Apply && previous.intent == intent {
             let change = if before == previous.after {
@@ -317,7 +332,7 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
                 return Ok(change);
             }
             if digest != pending.start && digest != pending.result {
-                return Err(foreign_edit(&target.file, &path));
+                return Err(foreign_edit(&target.file, &path, &pending.kind));
             }
             // An interrupted apply left its start or result; an undo that
             // stopped after its journal left its start. Both are owned.

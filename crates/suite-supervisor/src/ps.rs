@@ -503,9 +503,12 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
                 // owner, so only own-UID PIDs are reported.
                 let owner = {
                     use std::os::unix::fs::MetadataExt;
-                    fs::metadata(entry.path())
-                        .ok()
-                        .map(|metadata| metadata.uid())
+                    match fs::metadata(entry.path()) {
+                        Ok(metadata) => Some(metadata.uid()),
+                        // The process exited between the read and the stat.
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => None,
+                    }
                 };
                 if report_denied(owner, own_uid) {
                     denied.push(pid);

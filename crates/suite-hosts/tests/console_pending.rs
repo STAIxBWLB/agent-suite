@@ -220,7 +220,7 @@ fn a_foreign_edit_during_an_interrupted_undo_is_not_reported_as_restored() {
     // The refusal names the receipt and a restore step that lets the
     // interrupted operation finish.
     assert!(error.contains(receipts.to_str().unwrap()), "{error}");
-    assert!(error.contains("after image"), "{error}");
+    assert!(error.contains("before image"), "{error}");
     assert!(console::undo(&root, &receipts, "fixture").is_err());
 }
 

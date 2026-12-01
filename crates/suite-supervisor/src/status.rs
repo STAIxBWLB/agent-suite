@@ -527,7 +527,7 @@ fn console_alignment(
         findings.push(finding(
             state,
             format!(
-                "Console manifest {} changed during an interrupted undo. Keep a copy if the edit matters, restore the manifest from the after image in receipt {}, then run asuite sync --hosts console --tools {} --undo.",
+                "Console manifest {} changed during an interrupted undo. Keep a copy if the edit matters, restore the manifest from the before image in receipt {}, then run asuite sync --hosts console --tools {} --undo.",
                 path.display(),
                 receipt.display(),
                 tool.id

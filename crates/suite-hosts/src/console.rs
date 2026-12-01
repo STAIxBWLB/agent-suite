@@ -55,7 +55,13 @@ pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Pat
     let Some(stored) = stored.filter(|receipt| receipt.owner.as_deref() == Some(OWNER)) else {
         return Ok(false);
     };
-    if undo_finished(&target, &stored)? {
+    // A slot with an interrupted undo is not refreshed implicitly: only
+    // `asuite sync --undo` finishes it, or an explicit apply plans over it.
+    if stored
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.kind == Operation::Undo)
+    {
         return Ok(false);
     }
     let manifest: serde_json::Value = serde_json::from_str(&stored.after.text("{}")?)?;
@@ -64,18 +70,19 @@ pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Pat
         .is_some_and(|module| Path::new(module).starts_with(package)))
 }
 
-/// An undo that stopped after publishing its result but before clearing the
-/// receipt: the manifest no longer belongs to asuite.
-fn undo_finished(target: &Target, stored: &Receipt) -> Result<bool> {
-    let Some(pending) = stored
-        .pending
-        .as_ref()
-        .filter(|pending| pending.kind == Operation::Undo)
-    else {
-        return Ok(false);
-    };
-    let live = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
-    Ok(receipt::image_digest(&live)? == pending.result)
+/// Whether the slot has an asuite receipt with an interrupted undo, which
+/// `undo` finishes or resumes.
+pub fn pending_undo(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (_, stored) = receipt::read_receipt(&path, &target)?;
+    Ok(stored.is_some_and(|receipt| {
+        receipt.owner.as_deref() == Some(OWNER)
+            && receipt
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.kind == Operation::Undo)
+    }))
 }
 
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
@@ -105,7 +112,7 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
             return Err(refuse(
                 "pending-operation",
                 &file,
-                "an interrupted console undo already restored this manifest; run asuite sync --hosts console --undo to finish it before applying again",
+                "an interrupted console undo already restored this manifest; finish it with asuite sync --hosts console --undo and --tools naming the package that provides this slot, then apply again",
             ));
         }
         if live != pending.start && live != pending.result {

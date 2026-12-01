@@ -336,6 +336,9 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         }
         // Only an unrestricted --tools reaches entries outside the active
         // placements; a named selection never touches other tools' entries.
+        if options.undo && options.tools == "all" && directory.is_none() {
+            actions.push(Action::new(host, "*").refused(suite_path_error(&paths).as_ref()));
+        }
         if options.undo
             && options.tools == "all"
             && let Some(dir) = directory
@@ -716,6 +719,7 @@ fn console_actions(
         action.file = Some(root.join(format!("{name}.json")));
         let result = if options.undo {
             console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))
+                .and_then(|owned| Ok(owned || console::pending_undo(&root, &directory, name)?))
                 .and_then(|owned| {
                     if owned {
                         console::undo(&root, &directory, name).map(Some)
@@ -744,7 +748,23 @@ fn console_actions(
                     as Box<dyn std::error::Error + Send + Sync>)
             } else {
                 plugin(context, tool, &current[id], metadata).and_then(|plugin| {
-                    let plan = console::plan(&root, &directory, &plugin, true)?;
+                    let plan = console::plan(&root, &directory, &plugin, true).map_err(|error| {
+                        match error.downcast_ref::<Refusal>() {
+                            // Name the exact command that finishes this slot only.
+                            Some(refusal) if refusal.code == "pending-operation"
+                                && console::pending_undo(&root, &directory, name).unwrap_or(false) =>
+                            {
+                                Box::new(Refusal {
+                                    code: refusal.code,
+                                    file: refusal.file.clone(),
+                                    reason: format!(
+                                        "an interrupted console undo already restored slot {name}; run asuite sync --hosts console --tools {id} --undo to finish it, then apply again"
+                                    ),
+                                }) as Box<dyn std::error::Error + Send + Sync>
+                            }
+                            _ => error,
+                        }
+                    })?;
                     let change = plan.change;
                     if options.apply {
                         console::apply(plan)?;
@@ -783,10 +803,15 @@ pub(super) fn refresh_console(
     let mut warnings = Vec::new();
     for (id, version) in candidates {
         let mut file = root.join(format!("{id}.json"));
+        let mut pending = false;
         let refresh = (|| -> Result<()> {
             let (tool, metadata) = plugin_metadata(context, id, version)?;
             let name = slot(tool, metadata.as_ref());
             file = root.join(format!("{name}.json"));
+            if console::pending_undo(&root, &directory, name)? {
+                pending = true;
+                return Ok(());
+            }
             if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
                 let metadata = metadata.as_ref().ok_or_else(|| {
                     format!("{id} {version} has no module for its managed console manifest")
@@ -796,6 +821,12 @@ pub(super) fn refresh_console(
             }
             Ok(())
         })();
+        if pending {
+            warnings.push(format!(
+                "{}: console refresh skipped because an interrupted undo is pending; run asuite sync --hosts console --tools {id} --undo to finish it",
+                file.display()
+            ));
+        }
         if let Err(error) = refresh {
             warnings.push(format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display()));
         }

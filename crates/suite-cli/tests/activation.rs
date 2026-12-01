@@ -1720,3 +1720,79 @@ fn undo_of_named_tools_leaves_other_owned_entries_alone() {
     fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
     assert!(entry("second").is_null());
 }
+
+#[test]
+fn sync_undo_finishes_an_interrupted_console_undo() {
+    let catalog = r#"version = 1
+[[tools]]
+id = "vmem"
+kind = "release"
+source = "example/vmem"
+pin = "1.0.0"
+binaries = ["vmem"]
+console_plugin = { path = "plugin.js", api = 1 }
+"#;
+    let fixture = Fixture::new(catalog);
+    fs::create_dir_all(fixture._temp.path().join("hub/console")).unwrap();
+    fixture.stage_with("vmem", "1.0.0", "exit 0", None, |root| {
+        fs::write(root.join("plugin.js"), "vmem").unwrap()
+    });
+    fixture.checked(&["install", "vmem", "--json"]);
+    fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
+    let manifest = fixture
+        ._temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("hub/console/plugins/vmem.json");
+    let target = Target {
+        host: "console".into(),
+        file: manifest.clone(),
+        name: "vmem".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing console receipt");
+    };
+    // The undo published its result (no manifest) and stopped before
+    // clearing the receipt.
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Undo,
+        start: suite_hosts::receipt::image_digest(&stored.after).unwrap(),
+        result: suite_hosts::receipt::image_digest(&stored.before).unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    fs::remove_file(&manifest).unwrap();
+
+    let refused = fixture.run(&["sync", "--hosts", "console", "--apply", "--json"]);
+    assert!(!refused.status.success());
+    let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let action = find(&refused, "console", "vmem");
+    assert_eq!(action["code"], "pending-operation");
+    assert!(
+        action["reason"]
+            .as_str()
+            .unwrap()
+            .contains("asuite sync --hosts console --tools vmem --undo"),
+        "{action}"
+    );
+    assert!(!manifest.exists());
+
+    let undo = fixture.checked(&[
+        "sync", "--hosts", "console", "--tools", "vmem", "--undo", "--json",
+    ]);
+    assert_eq!(find(&undo, "console", "vmem")["change"], "removed");
+    assert!(
+        !path.exists()
+            || suite_hosts::receipt::read_receipt(&path, &target)
+                .unwrap()
+                .1
+                .is_none()
+    );
+    assert!(!manifest.exists());
+
+    let apply = fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
+    assert_eq!(find(&apply, "console", "vmem")["change"], "add");
+    assert!(manifest.exists());
+}

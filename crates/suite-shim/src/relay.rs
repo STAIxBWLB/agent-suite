@@ -1059,7 +1059,18 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 wait_for_output(&output, "shared backend disconnected during request");
             } else {
                 write_response(&mut server, json!("call2"), json!({"ok":true})).unwrap();
-                wait_for_output(&output, r#""id":"call2","result""#);
+                wait_for_output(&output, r#""ok":true"#);
+                let bytes = output.lock().unwrap();
+                let response: Value = serde_json::from_slice(
+                    bytes
+                        .rsplit(|&byte| byte == b'\n')
+                        .find(|line| !line.is_empty())
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(response["id"], "call2");
+                assert_eq!(response["result"], json!({"ok":true}));
+                drop(bytes);
                 drop(input_tx);
                 assert_eq!(server.read(&mut [0]).unwrap(), 0);
                 break;

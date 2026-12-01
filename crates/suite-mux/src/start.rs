@@ -184,9 +184,12 @@ fn spawn_backend(
             command.env_remove(name);
         }
     }
-    // SAFETY: Only the async-signal-safe umask call runs after fork.
+    // SAFETY: setsid and umask are async-signal-safe after fork.
     unsafe {
         command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
             libc::umask(0o077);
             Ok(())
         });
@@ -398,6 +401,38 @@ mod tests {
     use super::*;
     use crate::SocketListener;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_backend_starts_in_its_own_process_group_and_session() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let launcher = home.path().join("backend");
+        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let child = spawn_backend(
+            &home.path().join("fixture.sock"),
+            &launcher,
+            &[],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let _guard = StartingChild(Some(child));
+
+        // SAFETY: These functions accept 0 (self) or the PID of the guarded child.
+        let (shim_pgid, shim_sid, backend_pgid, backend_sid) = unsafe {
+            (
+                libc::getpgid(0),
+                libc::getsid(0),
+                libc::getpgid(pid),
+                libc::getsid(pid),
+            )
+        };
+        assert!(shim_pgid > 0 && shim_sid > 0);
+        assert_eq!(backend_pgid, pid);
+        assert_eq!(backend_sid, pid);
+        assert_ne!(backend_pgid, shim_pgid);
+        assert_ne!(backend_sid, shim_sid);
+    }
 
     #[test]
     fn removes_only_a_refused_socket_under_the_start_lock() {

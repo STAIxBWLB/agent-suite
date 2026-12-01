@@ -472,26 +472,7 @@ pub(super) fn package_path(
     version: &Version,
     relative: &Path,
 ) -> Result<PathBuf> {
-    let resolve = |path: &Path| {
-        path.canonicalize().map_err(|error| {
-        format!("resolve {} for {} {version}: {error}; reinstall with asuite install {} --version {version} or correct its package metadata", path.display(), tool.id, tool.id)
-    })
-    };
-    let root = resolve(&context.store.version_dir(&tool.id, version))?;
-    let package = match tool.kind {
-        Kind::Npm => resolve(&root.join("node_modules").join(&tool.source))?,
-        Kind::Release => root.clone(),
-    };
-    let asset = resolve(&package.join(relative))?;
-    if !package.starts_with(&root) || !asset.starts_with(&package) {
-        return Err(format!(
-            "{} is outside the installed {} package; correct its metadata or reinstall from the catalog",
-            asset.display(),
-            tool.id
-        )
-        .into());
-    }
-    Ok(asset)
+    context.store.package_asset(tool, version, relative)
 }
 
 fn console_actions(

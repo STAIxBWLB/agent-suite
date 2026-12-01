@@ -1,7 +1,13 @@
 #[path = "cmd/blocks.rs"]
 mod blocks;
+#[path = "cmd/doctor.rs"]
+mod doctor;
 #[path = "cmd/mcp_shim.rs"]
 mod mcp_shim;
+#[path = "cmd/ps.rs"]
+mod ps;
+#[path = "cmd/status.rs"]
+mod status;
 #[path = "cmd/sync.rs"]
 mod sync;
 
@@ -88,7 +94,17 @@ enum Command {
     },
     /// Run a version-bound MCP server on stdio.
     McpShim { tool: String },
-    /// Report stale MCP handshake snapshots.
+    /// Report installed versions and host alignment.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List family processes by layer.
+    Ps {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnose store and integration health.
     Doctor {
         #[arg(long)]
         json: bool,
@@ -224,7 +240,9 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
         Command::McpShim { tool } => mcp_shim::run(&context.store, &context.catalog, &tool, None),
-        Command::Doctor { json } => mcp_shim::doctor(&context, json),
+        Command::Status { json } => status::run(&context, json),
+        Command::Ps { json } => ps::run(&context, json),
+        Command::Doctor { json } => doctor::run(&context, json),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }

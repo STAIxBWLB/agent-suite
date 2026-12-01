@@ -1,0 +1,294 @@
+use crate::{Finding, Result, finding};
+use semver::Version;
+use serde::Serialize;
+use std::{
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::Path,
+};
+use suite_catalog::{
+    catalog::Catalog,
+    process,
+    store::{RECEIPT, Store, verify_tree},
+};
+use suite_hosts::paths::HostEnvironment;
+
+#[derive(Serialize)]
+pub struct Doctor {
+    pub findings: Vec<Finding>,
+    pub retained_versions: Vec<RetainedVersion>,
+    pub hub_release_directory: HubReleaseDirectory,
+}
+
+#[derive(Serialize)]
+pub struct RetainedVersion {
+    pub tool: String,
+    pub version: Version,
+    pub running_pids: Vec<u32>,
+}
+
+#[derive(Default, Serialize)]
+pub struct HubReleaseDirectory {
+    pub count: Option<u64>,
+    pub bytes: Option<u64>,
+}
+
+pub fn doctor(
+    store: &Store,
+    catalog: &Catalog,
+    environment: &HostEnvironment<'_>,
+    hub: &Path,
+) -> Result<Doctor> {
+    let status = crate::status::status(store, catalog, environment, hub)?;
+    let mut findings = status.findings;
+    let mut retained_versions = Vec::new();
+    let roots = match process::roots(store) {
+        Ok(roots) => roots,
+        Err(error) => {
+            findings.push(finding(
+                "store-inventory",
+                format!("Could not enumerate installed package versions: {error}"),
+                format!("ls -ld -- {}", shell_quote(&store.home().join("pkgs"))),
+            ));
+            Vec::new()
+        }
+    };
+    for root in roots {
+        let id = &root.id;
+        let version = &root.version;
+        let state = status.tools.iter().find(|tool| tool.id == *id);
+        if let Some(state) = state
+            && state.current.as_ref() != Some(version)
+            && state.previous.as_ref() != Some(version)
+        {
+            retained_versions.push(RetainedVersion {
+                tool: id.clone(),
+                version: version.clone(),
+                running_pids: state
+                    .running
+                    .iter()
+                    .filter(|process| process.version == *version)
+                    .map(|process| process.pid)
+                    .collect(),
+            });
+        }
+        let receipt_path = root.path.join(RECEIPT);
+        let receipt = (|| -> Result<_> {
+            if !fs::symlink_metadata(&receipt_path)?.is_file() {
+                return Err("expected a regular install receipt".into());
+            }
+            store.read_receipt(id, version)
+        })();
+        let reinstall = format!("asuite install {id} --version {version}");
+        match receipt {
+            Ok(receipt) => {
+                if let Err(error) = verify_tree(&root.path, &receipt) {
+                    findings.push(finding(
+                        "store-integrity",
+                        format!("{id} {version} failed its recorded digest: {error}. Restore or move the damaged version directory aside after its last process exits."),
+                        &reinstall,
+                    ));
+                }
+                if let Some(tool) = catalog.get(id)
+                    && receipt.source != tool.source
+                {
+                    findings.push(finding(
+                        "receipt-source",
+                        format!("{id} {version}: receipt source {} differs from catalog source {}. Verify the intended source and restore its catalog and package before reinstalling.", receipt.source, tool.source),
+                        &reinstall,
+                    ));
+                }
+            }
+            Err(error) => findings.push(finding(
+                "receipt-health",
+                format!("{id} {version}: cannot read {}: {error}. Restore the receipt or move the damaged version directory aside once unused.", receipt_path.display()),
+                &reinstall,
+            )),
+        }
+    }
+    inspect_shared_sockets(store, catalog, &mut findings);
+    Ok(Doctor {
+        findings,
+        retained_versions,
+        hub_release_directory: measure_release_directory(&hub.join("releases")),
+    })
+}
+
+fn inspect_shared_sockets(store: &Store, catalog: &Catalog, findings: &mut Vec<Finding>) {
+    let run = store.home().join("run");
+    if !check_endpoint(&run, false, findings) {
+        return;
+    }
+    let mcp = run.join("mcp");
+    if !check_endpoint(&mcp, false, findings) {
+        return;
+    }
+    for tool in &catalog.tools {
+        let directory = mcp.join(&tool.id);
+        if !check_endpoint(&directory, false, findings) {
+            continue;
+        }
+        match fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry)
+                            if entry
+                                .file_name()
+                                .to_str()
+                                .and_then(|name| name.strip_suffix(".sock"))
+                                .is_some_and(|version| Version::parse(version).is_ok()) =>
+                        {
+                            check_endpoint(&entry.path(), true, findings);
+                        }
+                        Ok(_) => {}
+                        Err(error) => socket_read_failure(&directory, &error, findings),
+                    }
+                }
+            }
+            Err(error) => socket_read_failure(&directory, &error, findings),
+        }
+    }
+}
+
+fn check_endpoint(path: &Path, socket: bool, findings: &mut Vec<Finding>) -> bool {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            socket_read_failure(path, &error, findings);
+            return false;
+        }
+    };
+    let expected_type = if socket {
+        metadata.file_type().is_socket()
+    } else {
+        metadata.is_dir()
+    };
+    if !expected_type || metadata.uid() != process::invoking_uid() {
+        findings.push(finding(
+            "shared-socket-endpoint",
+            format!("{} has the wrong type or owner for a shared MCP endpoint. Inspect it before replacing it.", path.display()),
+            format!("ls -ld -- {}", shell_quote(path)),
+        ));
+        return false;
+    }
+    let mode = if socket { 0o600 } else { 0o700 };
+    let actual = metadata.permissions().mode() & 0o777;
+    if actual != mode {
+        findings.push(finding(
+            "shared-socket-permissions",
+            format!(
+                "{} has mode {actual:04o}, expected {mode:04o}",
+                path.display()
+            ),
+            format!("chmod {mode:o} -- {}", shell_quote(path)),
+        ));
+    }
+    true
+}
+
+fn socket_read_failure(path: &Path, error: &io::Error, findings: &mut Vec<Finding>) {
+    findings.push(finding(
+        "shared-socket-inspection-failed",
+        format!("{}: {error}", path.display()),
+        format!("ls -ld -- {}", shell_quote(path)),
+    ));
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
+}
+
+fn measure_release_directory(path: &Path) -> HubReleaseDirectory {
+    let measure = || -> io::Result<(u64, u64)> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("not a release directory")),
+            Err(error) => return Err(error),
+        }
+        let mut count = 0;
+        let mut bytes = 0_u64;
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_dir() {
+                count += 1;
+                directories.push(entry.path());
+            } else if metadata.is_file() {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let metadata = fs::symlink_metadata(entry.path())?;
+                if metadata.is_dir() {
+                    directories.push(entry.path());
+                } else if metadata.is_file() {
+                    bytes = bytes.saturating_add(metadata.len());
+                }
+            }
+        }
+        Ok((count, bytes))
+    };
+    match measure() {
+        Ok((count, bytes)) => HubReleaseDirectory {
+            count: Some(count),
+            bytes: Some(bytes),
+        },
+        Err(_) => HubReleaseDirectory::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    #[test]
+    fn release_directory_counts_top_level_directories_without_following_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let releases = temp.path().join("releases");
+        let version = releases.join("1.0.0");
+        fs::create_dir_all(&version).unwrap();
+        fs::write(version.join("ahub"), b"binary").unwrap();
+        fs::write(temp.path().join("external"), b"ignored").unwrap();
+        symlink(temp.path().join("external"), releases.join("link")).unwrap();
+        let report = measure_release_directory(&releases);
+        assert_eq!(report.count, Some(1));
+        assert_eq!(report.bytes, Some(6));
+    }
+
+    #[test]
+    fn shared_socket_diagnostics_leave_modes_and_missing_paths_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let catalog = Catalog::load(store.home()).unwrap();
+        let mut findings = Vec::new();
+        inspect_shared_sockets(&store, &catalog, &mut findings);
+        assert!(findings.is_empty());
+        let run = store.home().join("run");
+        let mcp = run.join("mcp");
+        let directory = mcp.join("amem");
+        fs::create_dir_all(&directory).unwrap();
+        for path in [&run, &mcp, &directory] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = directory.join("1.0.0.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o666)).unwrap();
+        inspect_shared_sockets(&store, &catalog, &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].repair,
+            format!("chmod 600 -- {}", shell_quote(&socket))
+        );
+        assert_eq!(
+            fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+    }
+}

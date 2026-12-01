@@ -1014,6 +1014,7 @@ dependencies = [
  "suite-catalog",
  "suite-hosts",
  "suite-shim",
+ "suite-supervisor",
  "tempfile",
  "toml",
  "unicode-segmentation",
@@ -1041,6 +1042,18 @@ version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "suite-supervisor"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "suite-catalog",
+ "suite-hosts",
  "tempfile",
 ]
 

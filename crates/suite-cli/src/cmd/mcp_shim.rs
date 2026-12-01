@@ -109,41 +109,6 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
     }
 }
 
-pub(super) fn doctor(context: &Context, json: bool) -> Result<()> {
-    #[derive(serde::Serialize)]
-    struct StaleSnapshot {
-        tool: String,
-        version: Version,
-        next_step: String,
-    }
-
-    let current = activate::current_versions(&context.store)?;
-    let mut stale = Vec::new();
-    for (id, version) in current {
-        let marker = snapshot::stale_path(&context.store, &id, &version);
-        if marker.try_exists()? {
-            stale.push(StaleSnapshot {
-                next_step: recapture_command(&id),
-                tool: id,
-                version,
-            });
-        }
-    }
-    if json {
-        return super::write_json(&stale);
-    }
-    if stale.is_empty() {
-        println!("No stale MCP snapshots.");
-    }
-    for snapshot in stale {
-        println!(
-            "{} {}: stale MCP snapshot; recapture with `{}`",
-            snapshot.tool, snapshot.version, snapshot.next_step
-        );
-    }
-    Ok(())
-}
-
 fn recapture_command(id: &str) -> String {
     format!("asuite sync --tools {id} --apply")
 }

@@ -313,6 +313,19 @@ pub fn plan_entry(
     })
 }
 
+/// Inspect the MCP value with the same codec used by sync. An image selects a receipt
+/// snapshot; otherwise the current file is read without taking a write lock.
+pub fn inspect_entry(target: &Target, image: Option<&Image>) -> Result<Option<Value>> {
+    if !TABLE.hosts.contains_key(&target.host) {
+        return Err(format!("unknown MCP host {}", target.host).into());
+    }
+    let codec = Codec::new(target, false);
+    match image {
+        Some(image) => codec.read(image),
+        None => codec.read(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?),
+    }
+}
+
 pub fn read_entry_receipt(
     paths: &HostPaths,
     host: &str,

@@ -1,0 +1,437 @@
+use crate::{Finding, Result, finding};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+use suite_catalog::{
+    activate,
+    catalog::{Catalog, Tool},
+    manifest::ConsolePlugin,
+    process::{self, LiveProcess},
+    snapshot,
+    store::{Store, file_digest},
+};
+use suite_hosts::{
+    console,
+    entry::inspect_entry,
+    hosts::{Scope, TABLE},
+    paths::{HostEnvironment, ResolveOptions, resolve_host_paths},
+    receipt::{self, Receipt, Target},
+};
+
+#[derive(Serialize)]
+pub struct Status {
+    pub tools: Vec<ToolStatus>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Serialize)]
+pub struct ToolStatus {
+    pub id: String,
+    pub installed: Vec<Version>,
+    pub current: Option<Version>,
+    pub previous: Option<Version>,
+    pub running: Vec<LiveProcess>,
+    pub hosts: Vec<Alignment>,
+    pub console: Option<Alignment>,
+}
+
+#[derive(Serialize)]
+pub struct Alignment {
+    pub target: String,
+    pub file: PathBuf,
+    pub state: &'static str,
+}
+
+pub fn status(
+    store: &Store,
+    catalog: &Catalog,
+    environment: &HostEnvironment<'_>,
+    hub: &Path,
+) -> Result<Status> {
+    let mut findings = Vec::new();
+    let live = match process::inspect_with_permissions(store) {
+        Ok(inspection) => {
+            if !inspection.denied_pids.is_empty() {
+                findings.push(finding(
+                    "process-permission-denied",
+                    format!(
+                        "Skipped permission-denied own-UID processes {:?}",
+                        inspection.denied_pids
+                    ),
+                    "asuite ps --json",
+                ));
+            }
+            inspection.live
+        }
+        Err(error) => {
+            findings.push(finding(
+                "process-inspection-failed",
+                error.to_string(),
+                "asuite ps --json",
+            ));
+            process::leases(store).unwrap_or_default()
+        }
+    };
+    let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
+    let receipts = owned_receipts(store, &mut findings)?;
+    let console_root = console::root(hub)?;
+    let mut tools = Vec::new();
+    for tool in &catalog.tools {
+        let id = tool.id.as_str();
+        let installed = activate::installed_versions(store, id).unwrap_or_else(|error| {
+            findings.push(finding(
+                "installed-versions-unreadable",
+                error.to_string(),
+                format!("asuite install {id}"),
+            ));
+            Vec::new()
+        });
+        let mut pointer = |name| {
+            activate::pointer(store, id, name).unwrap_or_else(|error| {
+                findings.push(finding(
+                    "version-pointer-invalid",
+                    format!("{id} {name}: {error}"),
+                    format!("asuite install {id}"),
+                ));
+                None
+            })
+        };
+        let current = pointer("current");
+        let previous = pointer("previous");
+        let running: Vec<_> = live
+            .iter()
+            .filter(|process| process.id == id)
+            .cloned()
+            .collect();
+        if let Some(version) = &current {
+            if snapshot::stale_path(store, id, version).try_exists()? {
+                findings.push(finding(
+                    "stale-snapshot",
+                    format!("{id} {version} has a stale MCP snapshot"),
+                    format!("asuite sync --tools {id} --apply"),
+                ));
+            }
+            for process in running.iter().filter(|process| process.version != *version) {
+                findings.push(finding(
+                    "running-version-skew",
+                    format!("{id} PID {} runs {}; current is {version}. Stop the old process when its work is complete and restart its session.", process.pid, process.version),
+                    format!("kill -TERM {}", process.pid),
+                ));
+            }
+        }
+        let manifest = current.as_ref().and_then(|version| {
+            store
+                .read_receipt(id, version)
+                .ok()
+                .and_then(|receipt| receipt.manifest)
+        });
+        let mcp = manifest
+            .as_ref()
+            .and_then(|manifest| manifest.mcp.as_ref())
+            .or(tool.mcp.as_ref());
+        let mut hosts = Vec::new();
+        if let Some(mcp) = mcp {
+            let mut targets = BTreeMap::new();
+            for (host, paths) in &host_paths.paths {
+                for file in paths {
+                    let target = Target {
+                        host: host.clone(),
+                        file: file.clone(),
+                        name: mcp.server.clone(),
+                    };
+                    targets.insert((host.clone(), file.clone()), (target, None));
+                }
+            }
+            for receipt in receipts
+                .iter()
+                .filter(|receipt| receipt.target.name == mcp.server)
+            {
+                let target = &receipt.target;
+                targets.insert(
+                    (target.host.clone(), target.file.clone()),
+                    (target.clone(), Some(receipt)),
+                );
+            }
+            for (_, (target, receipt)) in targets {
+                if let Some(alignment) =
+                    host_alignment(store, tool, &target, receipt, &mut findings)
+                {
+                    hosts.push(alignment);
+                }
+            }
+        }
+        let plugin = manifest
+            .as_ref()
+            .and_then(|manifest| manifest.console_plugin.as_ref())
+            .or(tool.console_plugin.as_ref());
+        let console = current.as_ref().zip(plugin).and_then(|(version, plugin)| {
+            let slot = plugin
+                .tool
+                .as_deref()
+                .or_else(|| {
+                    tool.console_plugin
+                        .as_ref()
+                        .and_then(|plugin| plugin.tool.as_deref())
+                })
+                .unwrap_or(id);
+            console_alignment(
+                store,
+                tool,
+                version,
+                slot,
+                plugin,
+                &console_root,
+                &mut findings,
+            )
+        });
+        tools.push(ToolStatus {
+            id: id.into(),
+            installed,
+            current,
+            previous,
+            running,
+            hosts,
+            console,
+        });
+    }
+    Ok(Status { tools, findings })
+}
+
+fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<Receipt>> {
+    let files = match fs::read_dir(store.home().join("receipts")) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut receipts = Vec::new();
+    for file in files {
+        let file = file?;
+        let name = file.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.starts_with("entry-") && name.ends_with(".json"))
+            || !file.file_type()?.is_file()
+        {
+            continue;
+        }
+        let path = file.path();
+        let read = || -> Result<Option<Receipt>> {
+            if file.metadata()?.len() > 24 * 1024 * 1024 {
+                return Err("receipt exceeds size limit".into());
+            }
+            let target: Target = serde_json::from_slice(&fs::read(&path)?)?;
+            if !TABLE.hosts.contains_key(&target.host) {
+                return Ok(None);
+            }
+            Ok(receipt::read_receipt(&path, &target)?
+                .1
+                .filter(|receipt| receipt.owner.as_deref() == Some("asuite")))
+        };
+        match read() {
+            Ok(Some(receipt)) => receipts.push(receipt),
+            Ok(None) => {}
+            Err(error) => findings.push(finding(
+                "host-receipt-invalid",
+                format!("{}: {error}", path.display()),
+                "asuite sync --json",
+            )),
+        }
+    }
+    Ok(receipts)
+}
+
+fn host_alignment(
+    store: &Store,
+    tool: &Tool,
+    target: &Target,
+    receipt: Option<&Receipt>,
+    findings: &mut Vec<Finding>,
+) -> Option<Alignment> {
+    let file = &target.file;
+    let inspect = || -> Result<Option<&'static str>> {
+        let actual = inspect_entry(target, None)?;
+        if let Some(receipt) = receipt
+            && inspect_entry(target, Some(&receipt.after))? != actual
+        {
+            return Ok(Some("host-entry-drift"));
+        }
+        let Some(actual) = actual else {
+            return Ok(None);
+        };
+        let command = actual.get("command");
+        let (executable, arguments) =
+            if let Some(argv) = command.and_then(serde_json::Value::as_array) {
+                (
+                    argv.first().and_then(serde_json::Value::as_str),
+                    argv.get(1..),
+                )
+            } else {
+                (
+                    command.and_then(serde_json::Value::as_str),
+                    actual
+                        .get("args")
+                        .and_then(serde_json::Value::as_array)
+                        .map(Vec::as_slice),
+                )
+            };
+        let arguments = arguments.and_then(|args| {
+            args.iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()
+        });
+        let bin = store.home().join("bin");
+        let stable = executable.zip(arguments).is_some_and(|(executable, args)| {
+            let executable = Path::new(executable);
+            (tool.uses_mcp_shim()
+                && executable == bin.join("asuite")
+                && args == ["mcp-shim", tool.id.as_str()])
+                || (tool
+                    .binaries
+                    .iter()
+                    .any(|binary| executable == bin.join(binary))
+                    && args == ["mcp"])
+        });
+        Ok(Some(if stable { "aligned" } else { "host-entry-skew" }))
+    };
+    let state = match inspect() {
+        Ok(state) => state?,
+        Err(error) => {
+            findings.push(finding(
+                "host-entry-unreadable",
+                format!("{}: {error}", file.display()),
+                format!("asuite sync --tools {} --json", tool.id),
+            ));
+            "unreadable"
+        }
+    };
+    if matches!(state, "host-entry-drift" | "host-entry-skew") {
+        let workspace = TABLE.hosts[&target.host]
+            .files
+            .iter()
+            .find(|file| file.scope == Scope::Project)
+            .and_then(|definition| {
+                Path::new(&definition.path)
+                    .components()
+                    .try_fold(file.as_path(), |path, _| path.parent())
+            })
+            .map_or_else(String::new, |workspace| {
+                format!(" --workspace {}", shell_quote(workspace))
+            });
+        let prerequisite = if state == "host-entry-drift" {
+            ". Restore the managed entry to its recorded value before applying the repair"
+        } else {
+            ""
+        };
+        findings.push(finding(
+            state,
+            format!(
+                "{} {} entry in {}{prerequisite}",
+                tool.id,
+                target.host,
+                file.display()
+            ),
+            format!(
+                "asuite sync --hosts {} --tools {}{workspace} --apply",
+                target.host, tool.id
+            ),
+        ));
+    }
+    Some(Alignment {
+        target: target.host.clone(),
+        file: file.clone(),
+        state,
+    })
+}
+
+#[derive(Deserialize)]
+struct InstalledPlugin {
+    api: u32,
+    tool: String,
+    module: PathBuf,
+    sha256: String,
+}
+
+fn console_alignment(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+    slot: &str,
+    declared: &ConsolePlugin,
+    root: &Path,
+    findings: &mut Vec<Finding>,
+) -> Option<Alignment> {
+    let path = root.join(format!("{slot}.json"));
+    let module_root = store.version_dir(&tool.id, version);
+    let inspect = || -> Result<Option<&'static str>> {
+        let package = store.package_dir(&tool.id);
+        let owned =
+            console::owned_by_package(root, &store.home().join("receipts"), slot, &package)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(owned.then_some("console-manifest-missing"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+            return Err("expected a regular console manifest of at most 1 MiB".into());
+        }
+        let plugin: InstalledPlugin = serde_json::from_slice(&fs::read(&path)?)?;
+        if !plugin.module.starts_with(package) {
+            return Ok(owned.then_some("console-entry-drift"));
+        }
+        if !plugin.module.starts_with(&module_root) {
+            return Ok(Some("console-version-skew"));
+        }
+        let module = plugin.module.canonicalize()?;
+        let wanted = store.package_asset(tool, version, Path::new(&declared.path))?;
+        if module != wanted || plugin.tool != slot || Some(plugin.api) != declared.api {
+            return Ok(Some("console-entry-drift"));
+        }
+        if file_digest(&module)? != plugin.sha256 {
+            return Ok(Some("console-hash-skew"));
+        }
+        Ok(Some("aligned"))
+    };
+    let state = match inspect() {
+        Ok(state) => state?,
+        Err(error) => {
+            findings.push(finding(
+                "console-manifest-unreadable",
+                format!("{}: {error}", path.display()),
+                format!("asuite sync --hosts console --tools {} --apply", tool.id),
+            ));
+            "unreadable"
+        }
+    };
+    if matches!(
+        state,
+        "console-version-skew"
+            | "console-hash-skew"
+            | "console-manifest-missing"
+            | "console-entry-drift"
+    ) {
+        findings.push(finding(
+            state,
+            format!(
+                "{} console manifest {} does not match current {version}",
+                tool.id,
+                path.display()
+            ),
+            format!("asuite sync --hosts console --tools {} --apply", tool.id),
+        ));
+    }
+    Some(Alignment {
+        target: slot.into(),
+        file: path,
+        state,
+    })
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
+}

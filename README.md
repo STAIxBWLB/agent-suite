@@ -16,7 +16,9 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite mcp-shim` | Run a version-bound MCP session on stdio. |
-| `asuite doctor` | Report stale MCP handshake snapshots. |
+| `asuite status` | Report installed and running versions and host alignment. |
+| `asuite ps` | List family processes by layer, with counts, RSS and endpoints. |
+| `asuite doctor` | Diagnose store and host health and print repair commands. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 
@@ -35,6 +37,10 @@ Install and update honor catalog pins. Set `--version` on install to select an e
 The shim binds the active tool version when the session starts. If the tool's handshake is stable, the shim answers from its versioned snapshot and starts the backend on the first request it cannot answer. Use `asuite doctor` to find stale snapshots and `asuite sync --tools <tool> --apply` to recapture an active one. Set `idle_stop = true` in a tool's catalog entry only after verifying that its calls survive backend restarts.
 
 The tool manifest can declare packaged skill directories in `skills` and a package-relative text file in `instructionBlock`. Owned skill links follow the active package through `current`. If a release removes or moves a skill, undo sync with a version that still declares it active, then activate the desired version and sync again. `asuite blocks --json` returns the tool ID and text for each active package that declares a block.
+
+## Diagnostics
+
+`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. The three commands are read-only. Review any repair command before running it.
 
 ## Release dry run
 

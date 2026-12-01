@@ -1,4 +1,8 @@
-use crate::{Result, catalog::Tool, manifest::Manifest};
+use crate::{
+    Result,
+    catalog::{Kind, Tool},
+    manifest::Manifest,
+};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,6 +76,34 @@ impl Store {
 
     pub fn version_dir(&self, id: &str, version: &Version) -> PathBuf {
         self.package_dir(id).join(version.to_string())
+    }
+
+    pub fn package_asset(
+        &self,
+        tool: &Tool,
+        version: &Version,
+        relative: &Path,
+    ) -> Result<PathBuf> {
+        let resolve = |path: &Path| {
+            path.canonicalize().map_err(|error| {
+        format!("resolve {} for {} {version}: {error}; reinstall with asuite install {} --version {version} or correct its package metadata", path.display(), tool.id, tool.id)
+    })
+        };
+        let root = resolve(&self.version_dir(&tool.id, version))?;
+        let package = match tool.kind {
+            Kind::Npm => resolve(&root.join("node_modules").join(&tool.source))?,
+            Kind::Release => root.clone(),
+        };
+        let asset = resolve(&package.join(relative))?;
+        if !package.starts_with(&root) || !asset.starts_with(&package) {
+            return Err(format!(
+            "{} is outside the installed {} package; correct its metadata or reinstall from the catalog",
+            asset.display(),
+            tool.id
+        )
+        .into());
+        }
+        Ok(asset)
     }
 
     pub fn lock(&self) -> Result<LockedStore<'_>> {

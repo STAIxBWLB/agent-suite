@@ -15,6 +15,7 @@ use std::{
 enum Event {
     Host(io::Result<Option<Vec<u8>>>),
     Backend(u64, io::Result<Option<Vec<u8>>>),
+    BackendWriteFailed(Box<dyn std::error::Error + Send + Sync>),
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ fn run_inner(
     let mut shutdown_deadline = None;
     let mut verification_deadline = None;
     let mut deferred = VecDeque::new();
+    let mut send_failure = None;
     if !lazy {
         start_backend(spec, &events_tx, &mut generation, &mut child)?;
     }
@@ -120,32 +122,41 @@ fn run_inner(
             .flatten()
             .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let event = match timeout {
-            Some(timeout) => match events_rx.recv_timeout(timeout) {
-                Ok(event) => event,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        break;
-                    }
-                    if verification_deadline.take().is_some() {
-                        eprintln!(
-                            "{} MCP handshake verification timed out; continuing without marking the snapshot stale; rerun `asuite sync --tools {} --apply` to refresh it",
-                            spec.tool, spec.tool
-                        );
-                        if let Some(running) = child.as_mut() {
-                            flush_deferred(running, &mut deferred, shutdown_deadline.is_some())?;
+        let event = if let Some(error) = send_failure.take() {
+            Event::BackendWriteFailed(error)
+        } else {
+            match timeout {
+                Some(timeout) => match events_rx.recv_timeout(timeout) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            break;
                         }
-                    } else if let Some(mut running) = child.take() {
-                        running.stop();
+                        if verification_deadline.take().is_some() {
+                            eprintln!(
+                                "{} MCP handshake verification timed out; continuing without marking the snapshot stale; no action is needed",
+                                spec.tool
+                            );
+                            if let Some(running) = child.as_mut() {
+                                send_failure = flush_deferred(
+                                    running,
+                                    &mut deferred,
+                                    shutdown_deadline.is_some(),
+                                )
+                                .err();
+                            }
+                        } else if let Some(mut running) = child.take() {
+                            running.stop();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match events_rx.recv() {
-                Ok(event) => event,
-                Err(_) => break,
-            },
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match events_rx.recv() {
+                    Ok(event) => event,
+                    Err(_) => break,
+                },
+            }
         };
         match event {
             Event::Host(Ok(Some(frame))) => {
@@ -177,6 +188,11 @@ fn run_inner(
                     continue;
                 }
 
+                if method.is_some()
+                    && let Some(id) = id.filter(valid_request_id)
+                {
+                    pending.insert(id.to_string(), id);
+                }
                 if child.is_none() {
                     let metadata = request
                         .as_ref()
@@ -186,22 +202,20 @@ fn run_inner(
                         era = Some(Era::Stateless);
                     }
                     start_backend(spec, &events_tx, &mut generation, &mut child)?;
-                    replay_handshake(
+                    if let Err(error) = replay_handshake(
                         child.as_mut().expect("backend just started"),
                         &recorded,
                         &mut replay,
                         snapshot.as_ref(),
                         era.as_ref(),
                         metadata,
-                    )?;
+                    ) {
+                        send_failure = Some(error);
+                        continue;
+                    }
                     if !replay.is_empty() {
                         verification_deadline = Some(Instant::now() + verification_timeout);
                     }
-                }
-                if method.is_some()
-                    && let Some(id) = id.filter(valid_request_id)
-                {
-                    pending.insert(id.to_string(), id);
                 }
                 if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
                     recorded.push(RecordedRequest {
@@ -212,7 +226,7 @@ fn run_inner(
                 if verification_deadline.is_some() {
                     deferred.push_back(frame);
                 } else if let Some(running) = child.as_mut() {
-                    running.send(&frame)?;
+                    send_failure = running.send(&frame).err();
                 }
             }
             Event::Host(Ok(None)) => {
@@ -225,7 +239,9 @@ fn run_inner(
                 shutdown_deadline = Some(Instant::now() + Duration::from_millis(500));
             }
             Event::Host(Err(error)) => return Err(error.into()),
-            Event::Backend(event_generation, Ok(Some(frame))) if event_generation == generation => {
+            Event::Backend(event_generation, Ok(Some(frame)))
+                if event_generation == generation && child.is_some() =>
+            {
                 started = Instant::now();
                 let response: Value = match serde_json::from_slice(trim_newline(&frame)) {
                     Ok(value) => value,
@@ -250,7 +266,9 @@ fn run_inner(
                         && verification_deadline.take().is_some()
                         && let Some(running) = child.as_mut()
                     {
-                        flush_deferred(running, &mut deferred, shutdown_deadline.is_some())?;
+                        send_failure =
+                            flush_deferred(running, &mut deferred, shutdown_deadline.is_some())
+                                .err();
                     }
                     continue;
                 }
@@ -260,9 +278,17 @@ fn run_inner(
                 stdout.write_all(&frame)?;
                 stdout.flush()?;
             }
-            Event::Backend(event_generation, result)
-                if event_generation == generation && !matches!(result, Ok(Some(_))) =>
-            {
+            Event::Backend(_, Ok(None) | Err(_)) | Event::BackendWriteFailed(_) => {
+                let (read_error, write_failure) = match event {
+                    Event::Backend(event_generation, result) if event_generation == generation => {
+                        (result.err(), None)
+                    }
+                    Event::BackendWriteFailed(error) => (None, Some(error)),
+                    _ => continue,
+                };
+                if child.is_none() {
+                    continue;
+                }
                 let status = child.as_mut().and_then(|running| {
                     running.child.try_wait().ok().flatten().or_else(|| {
                         let _ = running.child.kill();
@@ -270,19 +296,26 @@ fn run_inner(
                     })
                 });
                 if !pending.is_empty() {
-                    let reason = match result {
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    let reason = match read_error {
+                        Some(error) if error.kind() == io::ErrorKind::InvalidData => {
                             format!(
                                 "backend response failed: {error}; request a smaller result and retry"
                             )
                         }
-                        Err(error) => {
+                        Some(error) => {
                             format!("backend response failed: {error}; retry the request")
                         }
                         _ => {
                             let status = status
                                 .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-                            format!("backend exited during request ({status}); retry the request")
+                            match write_failure {
+                                Some(error) => format!(
+                                    "backend exited during request ({status}); could not write to its stdin: {error}; retry the request"
+                                ),
+                                None => format!(
+                                    "backend exited during request ({status}); retry the request"
+                                ),
+                            }
                         }
                     };
                     for (_, id) in std::mem::take(&mut pending) {
@@ -848,6 +881,74 @@ done
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(output.contains("fixture backend exited during request (exit status: 17)"));
         assert!(output.contains(r#""id":11,"result":{"ok":true}"#));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn closed_backend_stdin_fails_pending_calls_and_restarts() {
+        let directory = directory("broken-pipe");
+        let closed = directory.join("stdin-closed");
+        let spec = backend(
+            &directory,
+            &format!(
+                r#"
+if [ ! -f '{closed}' ]; then
+  IFS= read -r line
+  exec 0<&-
+  touch '{closed}'
+  exec sleep 10
+fi
+IFS= read -r line
+printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
+"#,
+                closed = closed.display(),
+            ),
+        );
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let relay_output = output.clone();
+        let worker = thread::spawn(move || {
+            run(
+                &spec,
+                None,
+                None,
+                &|_| {},
+                ChannelReader {
+                    receiver: input_rx,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(relay_output),
+            )
+        });
+        let call = |id| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call"})
+                .to_string()
+                .into_bytes()
+        };
+        input_tx.send(call(10)).unwrap();
+        wait_for(&closed);
+        input_tx.send(call(11)).unwrap();
+        wait_for_output(&output, r#""id":11,"error""#);
+        input_tx.send(call(12)).unwrap();
+        wait_for_output(&output, r#""id":12,"result""#);
+        drop(input_tx);
+        worker.join().unwrap().unwrap();
+        let bytes = output.lock().unwrap();
+        let messages: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(messages.len(), 3);
+        for (index, id) in [10, 11].into_iter().enumerate() {
+            assert_eq!(messages[index]["id"], id);
+            assert_eq!(messages[index]["error"]["code"], -32000);
+            let message = messages[index]["error"]["message"].as_str().unwrap();
+            assert!(message.contains("fixture backend exited during request"));
+            assert!(message.contains("could not write to its stdin"));
+        }
+        assert_eq!(messages[2]["result"]["ok"], true);
         fs::remove_dir_all(directory).unwrap();
     }
 

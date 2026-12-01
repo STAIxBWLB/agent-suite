@@ -36,6 +36,7 @@ pub struct Tool {
     pub console_api: Option<u32>,
     #[serde(default)]
     pub skills: Vec<String>,
+    pub instruction_block: Option<String>,
     #[serde(default)]
     pub requires: Vec<Requirement>,
 }
@@ -89,6 +90,7 @@ impl Catalog {
                 &tool.skills,
                 tool.console_plugin.as_ref(),
                 &tool.requires,
+                tool.instruction_block.as_deref(),
             )?;
         }
         Ok(catalog)

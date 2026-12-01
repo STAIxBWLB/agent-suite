@@ -1,3 +1,8 @@
+#[path = "cmd/blocks.rs"]
+mod blocks;
+#[path = "cmd/sync.rs"]
+mod sync;
+
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use semver::Version;
 use serde::Serialize;
@@ -71,6 +76,13 @@ enum Command {
     },
     /// Remove inactive versions after checking running processes.
     Gc(Options),
+    /// Preview, apply, or undo host integration.
+    Sync(sync::Options),
+    /// Print instruction blocks shipped by active tools.
+    Blocks {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -111,14 +123,18 @@ pub fn run(executable: PathBuf) -> Result<()> {
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let user_bin = absolute(home.join(".local/bin"))?;
-    let home = absolute(env::var_os("AGENT_SUITE_HOME").map_or_else(
-        || {
-            env::var_os("AGENTHUB_HOME")
-                .map_or_else(|| home.join(".agenthub"), PathBuf::from)
-                .join("suite")
-        },
-        PathBuf::from,
-    ))?;
+    let variables = sync::environment();
+    let home = suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
+        home: &home,
+        variables: &variables,
+    })?
+    .map_err(|refusal| {
+        format!(
+            "{}. {}",
+            refusal.reason,
+            suite_hosts::refusal_next_step(refusal.code)
+        )
+    })?;
     let catalog = Catalog::load(&home)?;
     let context = Context {
         executable,
@@ -160,6 +176,8 @@ pub fn run(executable: PathBuf) -> Result<()> {
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json } => list(&context, json),
         Command::Gc(options) => gc_command(&context, options),
+        Command::Sync(options) => sync::run(&context, options),
+        Command::Blocks { json } => blocks::run(&context, json),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }
@@ -234,7 +252,11 @@ fn install(
         &context.user_bin,
         adopt,
     )?;
-    show_activation(&result, options.json)
+    show_activation(
+        &result,
+        &sync::refresh_console(context, &selection),
+        options.json,
+    )
 }
 
 fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
@@ -250,15 +272,20 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         return show_plan(&selected()?, options);
     }
     let locked = context.store.lock()?;
+    let candidates = selected()?;
     let result = activate::activate(
         &locked,
         &context.catalog,
-        &selected()?,
+        &candidates,
         &context.executable,
         &context.user_bin,
         false,
     )?;
-    show_activation(&result, options.json)
+    show_activation(
+        &result,
+        &sync::refresh_console(context, &candidates),
+        options.json,
+    )
 }
 
 #[derive(Serialize)]
@@ -378,9 +405,18 @@ fn show_plan(selection: &BTreeMap<String, Version>, options: Options) -> Result<
     print_report(&report, color)
 }
 
-fn show_activation(result: &Activation, json: bool) -> Result<()> {
+fn show_activation(result: &Activation, console_warnings: &[String], json: bool) -> Result<()> {
     if json {
-        return write_json(result);
+        #[derive(Serialize)]
+        struct ActivationOutput<'a> {
+            #[serde(flatten)]
+            activation: &'a Activation,
+            console_warnings: &'a [String],
+        }
+        return write_json(&ActivationOutput {
+            activation: result,
+            console_warnings,
+        });
     }
     let (mut report, color) = report();
     report.section("Active versions", None);
@@ -403,6 +439,9 @@ fn show_activation(result: &Activation, json: bool) -> Result<()> {
         report.bullet("warn", &format!("kept existing {}", path.display()), false);
     }
     show_compatibility(&mut report, &result.compatibility);
+    for warning in console_warnings {
+        report.bullet("warn", warning, false);
+    }
     show_inspection_warning(&mut report, result.inspection_warning.as_deref());
     print_report(&report, color)
 }

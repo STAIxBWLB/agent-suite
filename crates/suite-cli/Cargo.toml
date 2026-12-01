@@ -18,6 +18,10 @@ unicode-width = "0.2"
 clap = { version = "4", features = ["derive"] }
 semver = "1"
 suite-catalog = { path = "../suite-catalog" }
+suite-hosts = { path = "../suite-hosts" }
+
 
 [dev-dependencies]
+toml = "0.9"
+
 tempfile = "3"

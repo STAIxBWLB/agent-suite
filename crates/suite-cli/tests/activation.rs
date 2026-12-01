@@ -16,6 +16,7 @@ use suite_catalog::{
     manifest::Manifest,
     store::{StagedPackage, Store},
 };
+use suite_hosts::receipt::{Target, receipt_path};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -27,11 +28,12 @@ struct Fixture {
 impl Fixture {
     fn new(catalog: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let catalog_path = temp.path().join("suite");
+        let root = temp.path().canonicalize().unwrap();
+        let catalog_path = root.join("suite");
         fs::create_dir(&catalog_path).unwrap();
         fs::set_permissions(&catalog_path, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(catalog_path.join("catalog.toml"), catalog).unwrap();
-        let home = temp.path().join("home");
+        let home = root.join("home");
         fs::create_dir(&home).unwrap();
         Self {
             _temp: temp,
@@ -51,6 +53,8 @@ impl Fixture {
     fn command(&self, path: impl AsRef<Path>) -> Command {
         let mut command = Command::new(path.as_ref());
         command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.home)
             .env("AGENT_SUITE_HOME", self.store.home())
             .env("AGENTHUB_HOME", self._temp.path().join("hub"));
@@ -75,7 +79,7 @@ impl Fixture {
     }
 
     fn stage(&self, id: &str, version: &str, body: &str, manifest: Option<Value>) {
-        self.stage_with(id, version, body, manifest, || {});
+        self.stage_with(id, version, body, manifest, |_| {});
     }
 
     fn stage_with(
@@ -84,14 +88,14 @@ impl Fixture {
         version: &str,
         body: &str,
         manifest: Option<Value>,
-        before_write: impl FnOnce(),
+        before_write: impl FnOnce(&Path),
     ) {
         let catalog = Catalog::load(self.store.home()).unwrap();
         let tool = catalog.get(id).unwrap();
         let version = Version::parse(version).unwrap();
         self.store
             .install_staged(tool, &version, |root| {
-                before_write();
+                before_write(root);
                 let path = root.join(id);
                 fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -329,7 +333,7 @@ fn launcher_runs_while_an_install_is_staging() {
         let (release_tx, release_rx) = mpsc::channel();
         let fixture = &fixture;
         let install = scope.spawn(move || {
-            fixture.stage_with("fixture", "2.0.0", "exit 0", None, || {
+            fixture.stage_with("fixture", "2.0.0", "exit 0", None, |_| {
                 ready_tx.send(()).unwrap();
                 release_rx.recv_timeout(timeout + timeout).unwrap();
             });
@@ -352,4 +356,552 @@ fn launcher_runs_while_an_install_is_staging() {
         );
         assert_eq!(output.stdout, b"current version\n");
     });
+}
+
+#[test]
+fn multi_tool_undo_restores_json_and_toml_before_images() {
+    let catalog = format!(
+        "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    for id in ["fixture", "second"] {
+        fixture.stage(
+            id,
+            "1.0.0",
+            "exit 0",
+            Some(json!({"version": "1.0.0", "mcp": {"server": id}})),
+        );
+    }
+    fixture.checked(&["install", "--all", "--json"]);
+    let files = [
+        (
+            fixture.home.join(".claude.json"),
+            b"{ \"custom\": true }\r\n".as_slice(),
+            0o640,
+        ),
+        (
+            fixture.home.join(".codex/config.toml"),
+            b"# preserve this\r\ncustom = true\r\n".as_slice(),
+            0o644,
+        ),
+    ];
+    let apply = ["sync", "--hosts", "claude,codex", "--apply", "--json"];
+    let undo = ["sync", "--hosts", "claude,codex", "--undo", "--json"];
+
+    assert_eq!(fixture.checked(&apply).as_array().unwrap().len(), 4);
+    fixture.checked(&undo);
+    for (file, bytes, mode) in &files {
+        assert!(!file.exists(), "{}", file.display());
+        fs::write(file, bytes).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    assert_eq!(fixture.checked(&apply).as_array().unwrap().len(), 4);
+    fixture.checked(&undo);
+    for (file, bytes, mode) in &files {
+        assert_eq!(fs::read(file).unwrap(), *bytes);
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            *mode
+        );
+    }
+}
+
+#[test]
+fn explicit_agy_sync_requires_a_workspace() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let output = fixture.run(&["sync", "--hosts", "agy", "--apply"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("agy uses a project config; pass --workspace <dir>")
+    );
+}
+
+#[test]
+fn host_sync_previews_and_undoes_only_its_owned_config() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0",
+            "mcp": { "server": "fixture", "tools": ["unclassified"] }
+        })),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    let original = b"{\r\n  \"custom\": true,\r\n  \"mcpServers\": {\"other\": {\"command\": \"unchanged\"}}\r\n}\r\n";
+    fs::write(&config, original).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+    let dir = fixture.store.home().join("receipts");
+
+    let toml = fixture.home.join(".codex/config.toml");
+    fs::create_dir_all(toml.parent().unwrap()).unwrap();
+    let toml_original = b"# preserved\r\n[mcp_servers.other]\r\ncommand = 'keep'\r\n";
+    fs::write(&toml, toml_original).unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    let preview = fixture.checked(&[
+        "sync",
+        "--hosts",
+        "claude,codex",
+        "--tools",
+        "fixture",
+        "--json",
+    ]);
+    assert_eq!(preview[0]["change"], "add");
+    assert_eq!(preview[1]["change"], "add");
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+    assert_eq!(preview[0]["file"], json!(config));
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!dir.exists());
+    assert!(!fixture.home.join(".claude.json.agent-hosts.lock").exists());
+
+    let apply = [
+        "sync",
+        "--hosts",
+        "claude,codex",
+        "--tools",
+        "fixture",
+        "--apply",
+        "--json",
+    ];
+    let undo = [
+        "sync",
+        "--hosts",
+        "claude,codex",
+        "--tools",
+        "fixture",
+        "--undo",
+        "--json",
+    ];
+    fixture.checked(&apply);
+    let installed = fs::read_to_string(&config).unwrap();
+    let config_value: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(
+        config_value["mcpServers"]["fixture"]["command"],
+        json!(
+            fixture
+                .store
+                .home()
+                .canonicalize()
+                .unwrap()
+                .join("bin/fixture")
+        )
+    );
+    assert_eq!(
+        config_value["mcpServers"]["fixture"]["args"],
+        json!(["mcp"])
+    );
+    let receipt = receipt_path(
+        &dir,
+        &Target {
+            host: "claude".into(),
+            file: config.canonicalize().unwrap(),
+            name: "fixture".into(),
+        },
+    )
+    .unwrap();
+    let value: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(value["owner"], "asuite");
+    fixture.checked(&undo);
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(fs::read(&toml).unwrap(), toml_original);
+    assert!(!receipt.exists());
+
+    fixture.checked(&apply);
+    let mut foreign: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    foreign["mcpServers"]["fixture"]["command"] = "foreign command".into();
+    let bytes = serde_json::to_vec(&foreign).unwrap();
+    fs::write(&config, &bytes).unwrap();
+    let refused = fixture.run(&undo);
+    assert!(!refused.status.success());
+    let result: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(result[0]["change"], "refused");
+    assert_eq!(result[0]["code"], "managed-entry-changed");
+    assert_eq!(result[0]["file"], json!(config.canonicalize().unwrap()));
+    assert_eq!(fs::read(&config).unwrap(), bytes);
+
+    fs::write(&config, original).unwrap();
+    let refused = fixture.run(&undo);
+    assert!(!refused.status.success());
+    let result: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(result[0]["code"], "managed-entry-changed");
+    let reason = result[0]["reason"].as_str().unwrap();
+    assert!(reason.contains(config.to_str().unwrap()));
+    assert!(reason.contains(receipt.to_str().unwrap()));
+    assert!(reason.contains("retry undo"));
+    assert!(receipt.is_file());
+}
+
+#[test]
+fn update_refreshes_the_owned_console_manifest_and_leaves_mcp_unchanged() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for (version, module) in [("1.0.0", "old module"), ("2.0.0", "new module")] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({
+                "version": version, "mcp": {"server": "fixture"},
+                "consolePlugin": {"path": "plugin.js", "api": 1}
+            })),
+            |root| fs::write(root.join("plugin.js"), module).unwrap(),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    let relative_hub = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env("AGENTHUB_HOME", "relative")
+        .args(["update", "fixture", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        relative_hub.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relative_hub.stderr)
+    );
+    let console = fixture
+        ._temp
+        .path()
+        .join("hub/console/plugins/fixture.json");
+    let preview = fixture.checked(&["sync", "--hosts", "console", "--json"]);
+    assert_eq!(preview[0]["change"], "add");
+    assert!(!console.exists());
+    fixture.checked(&["sync", "--hosts", "console,claude", "--apply", "--json"]);
+    assert_eq!(
+        fs::metadata(&console).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mcp = fixture.home.join(".claude.json");
+    let before = fs::read(&mcp).unwrap();
+
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    fixture.checked(&["update", "fixture", "--json"]);
+    let installed: Value = serde_json::from_slice(&fs::read(&console).unwrap()).unwrap();
+    let module = fixture
+        .store
+        .version_dir("fixture", &Version::new(2, 0, 0))
+        .join("plugin.js");
+    assert_eq!(installed["module"], json!(module));
+    assert_eq!(
+        installed["sha256"],
+        suite_catalog::store::file_digest(&module).unwrap()
+    );
+    assert_eq!(fs::read(&mcp).unwrap(), before);
+
+    fixture.checked(&["rollback", "fixture", "--json"]);
+    let installed: Value = serde_json::from_slice(&fs::read(&console).unwrap()).unwrap();
+    assert!(
+        installed["module"]
+            .as_str()
+            .unwrap()
+            .ends_with("/1.0.0/plugin.js")
+    );
+    assert_eq!(fs::read(mcp).unwrap(), before);
+    fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
+    let installed: Value = serde_json::from_slice(&fs::read(&console).unwrap()).unwrap();
+    assert_eq!(installed["module"], json!(module));
+
+    let mut foreign = installed;
+    foreign["module"] = "/foreign/plugin.js".into();
+    fs::write(&console, foreign.to_string()).unwrap();
+    let rolled_back = fixture.checked(&["rollback", "fixture", "--json"]);
+    assert_eq!(rolled_back["changes"][0]["current"], "1.0.0");
+    let warning = rolled_back["console_warnings"][0].as_str().unwrap();
+    assert!(warning.contains("fixture.json") && warning.contains("--apply"));
+    let updated = fixture.checked(&["update", "fixture", "--json"]);
+    assert_eq!(updated["changes"][0]["current"], "2.0.0");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&console).unwrap()).unwrap(),
+        foreign
+    );
+    fixture.checked(&[
+        "sync", "--hosts", "console", "--tools", "fixture", "--apply", "--json",
+    ]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&console).unwrap()).unwrap()["module"],
+        json!(module)
+    );
+}
+
+#[test]
+fn native_codex_grants_only_explicit_read_only_manifest_tools() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0",
+            "mcp": {"server": "fixture", "tools": [
+                {"name": "read_entry", "readOnly": true},
+                {"name": "write_entry", "readOnly": false},
+                {"name": "missing_flag"},
+                "string_tool",
+                {"name": "*", "readOnly": true},
+                {"name": "ambiguous", "readOnly": true},
+                {"name": "ambiguous", "readOnly": false}
+            ]}
+        })),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    let config: toml::Table = fs::read_to_string(fixture.home.join(".codex/config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let grants = config["mcp_servers"]["fixture"]["tools"]
+        .as_table()
+        .unwrap();
+    assert_eq!(grants.keys().collect::<Vec<_>>(), ["read_entry"]);
+    assert_eq!(
+        grants["read_entry"]["approval_mode"].as_str(),
+        Some("approve")
+    );
+}
+
+#[test]
+fn packaged_skill_links_follow_current_through_updates_and_gc() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "skills": ["skills/owned"]})),
+            |root| {
+                let skill = root.join("skills/owned");
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(skill.join("SKILL.md"), version).unwrap();
+            },
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "claude,codex", "--apply", "--json"]);
+    let links = [".claude/skills/owned", ".codex/skills/owned"].map(|path| fixture.home.join(path));
+    let assert_version = |version: &str| {
+        let expected = fixture
+            .store
+            .version_dir("fixture", &version.parse().unwrap())
+            .join("skills/owned");
+        for link in &links {
+            assert_eq!(link.canonicalize().unwrap(), expected);
+            assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), version);
+        }
+    };
+    assert_version("1.0.0");
+    for version in ["2.0.0", "3.0.0"] {
+        fixture.set_catalog(&tool_catalog(version));
+        fixture.checked(&["update", "--json"]);
+        assert_version(version);
+    }
+    let gc = fixture.checked(&["gc", "--json"]);
+    assert_eq!(
+        gc["removed"],
+        json!([{"id": "fixture", "version": "1.0.0"}])
+    );
+    assert_version("3.0.0");
+    fixture.checked(&["sync", "--hosts", "claude,codex", "--undo", "--json"]);
+    for link in links {
+        assert!(!link.is_symlink());
+    }
+}
+
+#[test]
+fn skill_sync_links_packaged_skills_and_preserves_unmanaged_directories() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0",
+            "skills": ["skills/owned", "skills/foreign"],
+            "instructionBlock": "instructions.md"
+        })),
+        |root| {
+            for name in ["owned", "foreign"] {
+                let skill = root.join("skills").join(name);
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(skill.join("SKILL.md"), "packaged skill\n").unwrap();
+            }
+            fs::write(
+                root.join("instructions.md"),
+                "Use fixture to inspect local records.\n",
+            )
+            .unwrap();
+        },
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let root = fixture.home.join(".claude/skills");
+    let target = root.join("owned");
+    let foreign = root.join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("SKILL.md"), "owner skill").unwrap();
+
+    let preview = fixture.checked(&["sync", "--hosts", "claude", "--json"]);
+    assert_eq!(
+        preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["tool"] == "foreign")
+            .unwrap()["code"],
+        "unmanaged-skill-target"
+    );
+    assert!(!target.exists());
+    let apply = fixture.run(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    assert!(!apply.status.success());
+    let apply: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(
+        apply
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["tool"] == "owned")
+            .unwrap()["change"],
+        "add"
+    );
+    let link = fs::read_link(&target).unwrap();
+    assert!(!link.is_absolute());
+    assert_eq!(
+        root.join(link).canonicalize().unwrap(),
+        fixture
+            .store
+            .version_dir("fixture", &Version::new(1, 0, 0))
+            .join("skills/owned")
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
+        "owner skill"
+    );
+    assert_eq!(
+        fixture.checked(&["blocks", "--json"]),
+        json!([{"tool": "fixture", "text": "Use fixture to inspect local records.\n"}])
+    );
+
+    let fresh_root = fixture.home.join(".codex/skills");
+    assert!(!fresh_root.exists());
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    assert!(fresh_root.join("owned").is_symlink());
+    fixture.checked(&["sync", "--hosts", "codex", "--undo", "--json"]);
+    assert!(!fresh_root.join("owned").exists());
+
+    fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert!(!target.exists());
+    assert_eq!(
+        fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
+        "owner skill"
+    );
+}
+
+fn home_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+    fn visit(
+        root: &Path,
+        at: &Path,
+        entries: &mut std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>,
+    ) {
+        for entry in fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            let info = fs::symlink_metadata(&path).unwrap();
+            let bytes = if info.is_dir() {
+                visit(root, &path, entries);
+                Vec::new()
+            } else if info.is_symlink() {
+                fs::read_link(&path)
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            entries.insert(
+                path.strip_prefix(root).unwrap().into(),
+                (info.permissions().mode(), bytes),
+            );
+        }
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
+#[test]
+fn default_sync_uses_the_ranked_console_provider() {
+    let catalog = r#"version = 1
+[[tools]]
+id = "vmem"
+kind = "release"
+source = "example/vmem"
+pin = "1.0.0"
+binaries = ["vmem"]
+console_plugin = { path = "plugin.js", api = 1 }
+[[tools]]
+id = "vmem-ui"
+kind = "release"
+source = "example/vmem-ui"
+pin = "1.0.0"
+binaries = ["vmem-ui"]
+console_plugin = { path = "plugin.js", api = 1, tool = "vmem", priority = 1 }
+"#;
+    let fixture = Fixture::new(catalog);
+    for id in ["vmem", "vmem-ui"] {
+        fixture.stage_with(id, "1.0.0", "exit 0", None, |root| {
+            fs::write(root.join("plugin.js"), id).unwrap()
+        });
+    }
+    fixture.checked(&["install", "vmem", "--json"]);
+    fixture.checked(&["sync", "--apply", "--json"]);
+    let path = fixture._temp.path().join("hub/console/plugins/vmem.json");
+    let module = || {
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()["module"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(module().ends_with("/vmem/1.0.0/plugin.js"));
+    fixture.checked(&["install", "vmem-ui", "--json"]);
+    let preview = fixture.checked(&["sync", "--json"]);
+    assert!(preview.as_array().unwrap().iter().any(|action| {
+        action["target"] == "console" && action["tool"] == "vmem" && action["change"] == "skipped"
+    }));
+    fixture.checked(&["sync", "--apply", "--json"]);
+    assert!(module().ends_with("/vmem-ui/1.0.0/plugin.js"));
+}
+
+#[test]
+fn blocks_identifies_missing_and_oversized_assets() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.0.0", "instructionBlock": "instructions.md"
+        })),
+        |_| {},
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let missing = fixture.run(&["blocks", "--json"]);
+    assert!(!missing.status.success());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("instructions.md") && error.contains("fixture 1.0.0"));
+    let file = fixture
+        .store
+        .version_dir("fixture", &Version::new(1, 0, 0))
+        .join("instructions.md");
+    let mut bytes = vec![b'x'; 1024 * 1024];
+    bytes.extend("한".as_bytes());
+    fs::write(&file, bytes).unwrap();
+    let large = fixture.run(&["blocks", "--json"]);
+    assert!(!large.status.success());
+    assert!(String::from_utf8_lossy(&large.stderr).contains("exceeds 1 MiB"));
 }

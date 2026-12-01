@@ -7,6 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 scripts/check-crate-edges.sh
+scripts/check-vendor.sh
 (
   cd contracts/cli-output
   find fixtures tokens -type f | LC_ALL=C sort > "$scratch/files"
@@ -23,6 +24,6 @@ export AGENT_SUITE_HOME="$scratch/agent-suite"
 mkdir -p "$HOME" "$AGENTHUB_HOME" "$AGENT_SUITE_HOME"
 cargo test --workspace --locked --offline -- --test-threads=2
 cargo run --quiet --locked --offline --bin asuite -- help |
-  awk '/^Commands:$/ { commands=1; next } commands && /^[^[:space:]]/ { exit } commands && NF { print $1 }' > "$scratch/commands"
+  awk '/^Commands:$/ { commands=1; next } commands && /^[^[:space:]]/ { commands=0; next } commands && NF { print $1 }' > "$scratch/commands"
 awk -F '`' '/^\| `asuite [^ -]/ { split($2, words, " "); print words[2] }' README.md |
   diff - "$scratch/commands"

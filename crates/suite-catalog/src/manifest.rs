@@ -13,6 +13,8 @@ pub struct Manifest {
     #[serde(alias = "console_api", rename = "consoleApi")]
     pub console_api: Option<u32>,
     pub skills: Option<Vec<String>>,
+    #[serde(alias = "instruction_block", rename = "instructionBlock")]
+    pub instruction_block: Option<String>,
     pub requires: Option<Vec<Requirement>>,
 }
 
@@ -36,7 +38,10 @@ pub enum McpTool {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConsolePlugin {
+    #[serde(default)]
+    pub priority: i32,
     pub path: String,
+    pub tool: Option<String>,
     pub api: Option<u32>,
 }
 
@@ -53,6 +58,7 @@ impl Manifest {
             manifest.skills.as_deref().unwrap_or_default(),
             manifest.console_plugin.as_ref(),
             manifest.requires.as_deref().unwrap_or_default(),
+            manifest.instruction_block.as_deref(),
         )?;
         Ok(manifest)
     }
@@ -62,11 +68,13 @@ pub(crate) fn validate_metadata(
     skills: &[String],
     plugin: Option<&ConsolePlugin>,
     requirements: &[Requirement],
+    instruction_block: Option<&str>,
 ) -> Result<()> {
     let paths = skills
         .iter()
         .map(String::as_str)
-        .chain(plugin.map(|plugin| plugin.path.as_str()));
+        .chain(plugin.map(|plugin| plugin.path.as_str()))
+        .chain(instruction_block);
     for path in paths {
         if path.is_empty()
             || path.chars().any(char::is_control)
@@ -79,6 +87,15 @@ pub(crate) fn validate_metadata(
         {
             return Err(format!("expected a relative package path, got {path:?}").into());
         }
+    }
+    if let Some(name) = plugin.and_then(|plugin| plugin.tool.as_deref())
+        && (!(2..=16).contains(&name.len())
+            || !name.as_bytes()[0].is_ascii_lowercase()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    {
+        return Err(format!("invalid console plugin tool {name:?}").into());
     }
     for requirement in requirements {
         if !valid_name(&requirement.tool) {

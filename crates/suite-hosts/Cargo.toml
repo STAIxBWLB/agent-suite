@@ -1,0 +1,17 @@
+[package]
+name = "suite-hosts"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+base64 = "0.22"
+libc = "0.2"
+sha2 = "0.10"
+tempfile = "3"
+toml = { version = "0.9", features = ["preserve_order"] }
+unicode-general-category = "1"
+uuid = { version = "1", features = ["v4"] }

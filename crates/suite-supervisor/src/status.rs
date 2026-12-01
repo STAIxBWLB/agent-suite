@@ -85,8 +85,8 @@ pub fn status(
         let installed = activate::installed_versions(store, id).unwrap_or_else(|error| {
             findings.push(finding(
                 "installed-versions-unreadable",
-                error.to_string(),
-                format!("asuite install {id}"),
+                format!("{id}: {error}"),
+                format!("ls -ld -- {}", shell_quote(&store.package_dir(id))),
             ));
             Vec::new()
         });
@@ -94,8 +94,8 @@ pub fn status(
             activate::pointer(store, id, name).unwrap_or_else(|error| {
                 findings.push(finding(
                     "version-pointer-invalid",
-                    format!("{id} {name}: {error}"),
-                    format!("asuite install {id}"),
+                    format!("{id} {name}: {error}. Inspect the pointer before restoring the intended version."),
+                    format!("ls -ld -- {}", shell_quote(&store.package_dir(id).join(name))),
                 ));
                 None
             })
@@ -118,8 +118,8 @@ pub fn status(
             for process in running.iter().filter(|process| process.version != *version) {
                 findings.push(finding(
                     "running-version-skew",
-                    format!("{id} PID {} runs {}; current is {version}. Stop the old process when its work is complete and restart its session.", process.pid, process.version),
-                    format!("kill -TERM {}", process.pid),
+                    format!("{id} PID {} was associated with {}; current is {version}. Verify the PID and command before restarting its session.", process.pid, process.version),
+                    format!("ps -p {} -o pid=,uid=,command=", process.pid),
                 ));
             }
         }

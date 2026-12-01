@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use suite_catalog::{
     catalog::Catalog,
@@ -79,14 +79,14 @@ pub fn doctor(
             }
             store.read_receipt(id, version)
         })();
-        let reinstall = format!("asuite install {id} --version {version}");
+        let inspect_version = format!("find {} -print", shell_quote(&root.path));
         match receipt {
             Ok(receipt) => {
                 if let Err(error) = verify_tree(&root.path, &receipt) {
                     findings.push(finding(
                         "store-integrity",
                         format!("{id} {version} failed its recorded digest: {error}. Restore or move the damaged version directory aside after its last process exits."),
-                        &reinstall,
+                        &inspect_version,
                     ));
                 }
                 if let Some(tool) = catalog.get(id)
@@ -95,22 +95,23 @@ pub fn doctor(
                     findings.push(finding(
                         "receipt-source",
                         format!("{id} {version}: receipt source {} differs from catalog source {}. Verify the intended source and restore its catalog and package before reinstalling.", receipt.source, tool.source),
-                        &reinstall,
+                        &inspect_version,
                     ));
                 }
             }
             Err(error) => findings.push(finding(
                 "receipt-health",
                 format!("{id} {version}: cannot read {}: {error}. Restore the receipt or move the damaged version directory aside once unused.", receipt_path.display()),
-                &reinstall,
+                &inspect_version,
             )),
         }
     }
     inspect_shared_sockets(store, catalog, &mut findings);
+    let hub_release_directory = release_directory_report(&hub.join("releases"), &mut findings);
     Ok(Doctor {
         findings,
         retained_versions,
-        hub_release_directory: measure_release_directory(&hub.join("releases")),
+        hub_release_directory,
     })
 }
 
@@ -200,46 +201,70 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
 }
 
-fn measure_release_directory(path: &Path) -> HubReleaseDirectory {
-    let measure = || -> io::Result<(u64, u64)> {
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(io::Error::other("not a release directory")),
-            Err(error) => return Err(error),
-        }
-        let mut count = 0;
-        let mut bytes = 0_u64;
-        let mut directories = Vec::new();
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.is_dir() {
-                count += 1;
-                directories.push(entry.path());
-            } else if metadata.is_file() {
-                bytes = bytes.saturating_add(metadata.len());
+fn release_directory_report(path: &Path, findings: &mut Vec<Finding>) -> HubReleaseDirectory {
+    match measure_release_directory(path) {
+        Ok(report) => report,
+        Err(error) => {
+            findings.push(finding(
+                "hub-release-inventory",
+                format!("Could not measure the hub release directory: {error}"),
+                format!("find {} -print", shell_quote(path)),
+            ));
+            HubReleaseDirectory {
+                count: None,
+                bytes: None,
             }
         }
-        while let Some(directory) = directories.pop() {
+    }
+}
+
+fn measure_release_directory(path: &Path) -> io::Result<HubReleaseDirectory> {
+    fn regular_file_bytes(
+        path: &Path,
+        bytes: &mut u64,
+        stack: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        stack.push(path.to_owned());
+        while let Some(directory) = stack.pop() {
             for entry in fs::read_dir(directory)? {
                 let entry = entry?;
                 let metadata = fs::symlink_metadata(entry.path())?;
-                if metadata.is_dir() {
-                    directories.push(entry.path());
-                } else if metadata.is_file() {
-                    bytes = bytes.saturating_add(metadata.len());
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    stack.push(entry.path());
+                } else if metadata.is_file() && !metadata.file_type().is_symlink() {
+                    *bytes = bytes.saturating_add(metadata.len());
                 }
             }
         }
-        Ok((count, bytes))
-    };
-    match measure() {
-        Ok((count, bytes)) => HubReleaseDirectory {
-            count: Some(count),
-            bytes: Some(bytes),
-        },
-        Err(_) => HubReleaseDirectory::default(),
+        Ok(())
+    }
+
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(HubReleaseDirectory {
+            count: Some(0),
+            bytes: Some(0),
+        }),
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let mut count = 0;
+            let mut bytes = 0;
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let metadata = fs::symlink_metadata(entry.path())?;
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    count += 1;
+                    let mut stack = Vec::new();
+                    regular_file_bytes(&entry.path(), &mut bytes, &mut stack)?;
+                } else if metadata.is_file() && !metadata.file_type().is_symlink() {
+                    bytes = bytes.saturating_add(metadata.len());
+                }
+            }
+            Ok(HubReleaseDirectory {
+                count: Some(count),
+                bytes: Some(bytes),
+            })
+        }
+        Ok(_) => Err(io::Error::other("release root is not a plain directory")),
+        Err(error) => Err(error),
     }
 }
 
@@ -257,9 +282,30 @@ mod tests {
         fs::write(version.join("ahub"), b"binary").unwrap();
         fs::write(temp.path().join("external"), b"ignored").unwrap();
         symlink(temp.path().join("external"), releases.join("link")).unwrap();
-        let report = measure_release_directory(&releases);
+        let report = measure_release_directory(&releases).unwrap();
         assert_eq!(report.count, Some(1));
         assert_eq!(report.bytes, Some(6));
+    }
+
+    #[test]
+    fn release_inventory_failure_is_reported_without_a_prune_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let releases = temp.path().join("releases");
+        symlink(&target, &releases).unwrap();
+        let mut findings = Vec::new();
+        let report = release_directory_report(&releases, &mut findings);
+
+        assert_eq!(report.count, None);
+        assert_eq!(report.bytes, None);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "hub-release-inventory");
+        assert_eq!(
+            findings[0].repair,
+            format!("find {} -print", super::shell_quote(&releases))
+        );
+        assert!(!findings[0].repair.contains("prune"));
     }
 
     #[test]
@@ -290,5 +336,15 @@ mod tests {
             fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o777,
             0o666
         );
+    }
+
+    #[test]
+    fn release_directory_io_failure_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let release_target = temp.path().join("outside");
+        fs::create_dir(&release_target).unwrap();
+        let releases = temp.path().join("releases");
+        symlink(release_target, &releases).unwrap();
+        assert!(measure_release_directory(&releases).is_err());
     }
 }

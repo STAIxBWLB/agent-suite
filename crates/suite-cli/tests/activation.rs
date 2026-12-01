@@ -971,11 +971,17 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
             assert_eq!(tool["console"]["state"], "console-version-skew");
         }
         let findings = report["findings"].as_array().unwrap();
-        assert!(
-            findings
-                .iter()
-                .all(|finding| !finding["repair"].as_str().unwrap().contains("prune"))
-        );
+        for finding in findings {
+            let command = finding["repair"].as_str().unwrap();
+            assert!(!command.trim().is_empty());
+            assert!(!command.contains(['<', '>']), "placeholder in {command}");
+            assert!(!command.contains("..."), "placeholder in {command}");
+            assert!(!command.contains("prune"), "hub prune command in {command}");
+            assert!(
+                !command.starts_with("kill "),
+                "unverified PID action in {command}"
+            );
+        }
         let repair =
             |code: &str| {
                 findings.iter().find(|finding| finding["code"] == code).unwrap_or_else(
@@ -984,7 +990,7 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
             };
         assert_eq!(
             repair("running-version-skew"),
-            format!("kill -TERM {}", std::process::id())
+            format!("ps -p {} -o pid=,uid=,command=", std::process::id())
         );
         assert_eq!(
             repair("console-version-skew"),
@@ -992,7 +998,51 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
         );
     }
     let ps = fixture.checked(&["ps", "--json"]);
-    assert_eq!(ps["layers"].as_array().unwrap().len(), 6);
+    assert_eq!(ps["layers"].as_array().unwrap().len(), 8);
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+
+    let damaged = fixture.store.version_dir("fixture", &Version::new(1, 0, 0));
+    fs::write(damaged.join("plugin.js"), b"damaged previous version").unwrap();
+    let releases = release.parent().unwrap();
+    fs::rename(releases, releases.with_file_name("preserved-releases")).unwrap();
+    fs::write(releases, b"unexpected release inventory type").unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    let report = fixture.checked(&["doctor", "--json"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert!(findings.iter().all(|finding| {
+        !finding["repair"]
+            .as_str()
+            .unwrap()
+            .starts_with("asuite install")
+    }));
+    let integrity = findings
+        .iter()
+        .find(|finding| finding["code"] == "store-integrity")
+        .unwrap();
+    assert_eq!(
+        integrity["repair"],
+        format!("find '{}' -print", damaged.display())
+    );
+    assert!(
+        integrity["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fixture 1.0.0")
+    );
+    let inventory = findings
+        .iter()
+        .find(|finding| finding["code"] == "hub-release-inventory")
+        .unwrap();
+    assert!(
+        inventory["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a plain directory")
+    );
+    assert_eq!(
+        report["hub_release_directory"],
+        json!({"count":null,"bytes":null})
+    );
     assert_eq!(home_snapshot(fixture._temp.path()), before);
 }
 

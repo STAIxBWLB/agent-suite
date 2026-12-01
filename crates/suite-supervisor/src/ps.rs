@@ -11,12 +11,14 @@ use std::fs;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
-const LAYERS: [&str; 6] = [
-    "shims",
-    "mcp_backends",
-    "hub_daemons",
-    "hub_children",
-    "launchers",
+const LAYERS: [&str; 8] = [
+    "ahub project daemons",
+    "codex app-server children of those daemons",
+    "Per-session stdio MCP servers",
+    "Per-session hub channel bridge",
+    "Resident ahub up launchers",
+    "Per-peer ahub claude|codex|jcode wrappers",
+    "asuite mcp-shim",
     "consoles",
 ];
 
@@ -27,6 +29,7 @@ pub struct ProcessRecord {
     pub uid: u32,
     pub rss_bytes: u64,
     pub command: String,
+    pub argv: Vec<String>,
     pub sockets_or_ports: Vec<String>,
 }
 
@@ -49,16 +52,22 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
     pub command: String,
+    pub argv: Vec<String>,
     pub rss_bytes: u64,
     pub sockets_or_ports: Vec<String>,
 }
 
 pub fn process_table(store: &Store) -> Result<ProcessReport> {
-    let (records, denied_pids) = collect_processes()?;
-    let catalog = Catalog::load(store.home())?;
-    let mut report = process_table_from(store.home(), &catalog, &records, &denied_pids);
-    attach_socket_endpoints(&mut report)?;
-    Ok(report)
+    let inspect = || -> Result<ProcessReport> {
+        let (records, denied_pids) = collect_processes()?;
+        let catalog = Catalog::load(store.home())?;
+        let mut report = process_table_from(store.home(), &catalog, &records, &denied_pids);
+        attach_socket_endpoints(&mut report)?;
+        Ok(report)
+    };
+    inspect().map_err(|error| {
+        format!("process report unavailable: {error}. Check process and socket access, then retry `asuite ps --json` as the suite owner").into()
+    })
 }
 
 pub fn process_table_from(
@@ -85,24 +94,23 @@ pub fn process_table_from(
     let tools = catalog
         .tools
         .iter()
-        .map(|tool| {
-            (
-                tool.id.as_str(),
-                tool.binaries
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<BTreeSet<_>>(),
-            )
+        .map(|tool| KnownTool {
+            source: tool.source.as_str(),
+            binaries: tool.binaries.iter().map(String::as_str).collect(),
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect::<Vec<_>>();
     let hub_daemons = records
         .iter()
-        .filter(|record| is_hub_daemon(&record.command))
+        .filter(|record| is_ahub_project_daemon(&record.argv, &suite_home))
         .map(|record| record.pid)
         .collect::<BTreeSet<_>>();
+    let parents: BTreeMap<_, _> = records
+        .iter()
+        .map(|record| (record.pid, record.ppid))
+        .collect();
     let mut hub_children = records
         .iter()
-        .filter(|record| has_hub_ancestor(record, records, &hub_daemons))
+        .filter(|record| has_hub_ancestor(record, &parents, &hub_daemons))
         .map(|record| record.pid)
         .collect::<BTreeSet<_>>();
     hub_children.retain(|pid| !hub_daemons.contains(pid));
@@ -118,6 +126,7 @@ pub fn process_table_from(
             pid: record.pid,
             ppid: record.ppid,
             command: record.command.clone(),
+            argv: record.argv.clone(),
             rss_bytes: record.rss_bytes,
             sockets_or_ports: record.sockets_or_ports.clone(),
         });
@@ -129,89 +138,147 @@ pub fn process_table_from(
     report
 }
 
-fn classify(
-    record: &ProcessRecord,
-    suite_home: &Path,
-    tools: &BTreeMap<&str, BTreeSet<&str>>,
-    hub_daemons: &BTreeSet<u32>,
-    hub_children: &BTreeSet<u32>,
-) -> Option<usize> {
-    let command = record.command.as_str();
-    let executable = command.split_whitespace().next().unwrap_or("");
-    let basename = Path::new(executable)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(executable);
-
-    if basename == "asuite" && command.contains("mcp-shim") {
-        return Some(0);
-    }
-    if Path::new(executable).starts_with(suite_home)
-        && command.split_whitespace().any(|arg| arg == "mcp")
-    {
-        return Some(1);
-    }
-    if hub_daemons.contains(&record.pid) {
-        return Some(2);
-    }
-    if is_console(command) {
-        return Some(5);
-    }
-    if hub_children.contains(&record.pid) {
-        return Some(3);
-    }
-    if Path::new(executable).starts_with(suite_home)
-        || basename == "asuite"
-        || tools.values().any(|binaries| binaries.contains(basename))
-    {
-        return Some(4);
-    }
-    None
-}
-
-fn is_hub_daemon(command: &str) -> bool {
-    let basename = command
-        .split_whitespace()
-        .next()
-        .and_then(|path| Path::new(path).file_name())
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    (basename == "ahub" || basename == "agent-hub")
-        && command.split_whitespace().any(|arg| {
-            matches!(
-                arg,
-                "mcp" | "serve" | "channel-bridge" | "daemon" | "hub-serve"
-            )
-        })
-}
-
-fn is_console(command: &str) -> bool {
-    let executable = command.split_whitespace().next().unwrap_or("");
-    let basename = Path::new(executable)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    matches!(basename, "acon" | "agent-console") || command.contains("agent-console")
+struct KnownTool<'a> {
+    source: &'a str,
+    binaries: BTreeSet<&'a str>,
 }
 
 fn has_hub_ancestor(
     record: &ProcessRecord,
-    records: &[ProcessRecord],
-    daemons: &BTreeSet<u32>,
+    parents: &BTreeMap<u32, u32>,
+    hub_daemons: &BTreeSet<u32>,
 ) -> bool {
-    let by_pid = records
-        .iter()
-        .map(|item| (item.pid, item.ppid))
-        .collect::<BTreeMap<_, _>>();
     let mut parent = record.ppid;
-    let mut visited = BTreeSet::new();
-    while parent != 0 && visited.insert(parent) {
-        if daemons.contains(&parent) {
+    let mut seen = BTreeSet::from([record.pid]);
+    while parent != 0 && seen.insert(parent) {
+        if hub_daemons.contains(&parent) {
             return true;
         }
-        parent = by_pid.get(&parent).copied().unwrap_or_default();
+        parent = parents.get(&parent).copied().unwrap_or_default();
     }
     false
+}
+
+fn is_ahub(argv: &[String], suite_home: &Path) -> bool {
+    let package = suite_home.join("pkgs/ahub");
+    argv.iter().any(|argument| {
+        matches!(path_basename(argument), "ahub" | "agent-hub")
+            || Path::new(argument).starts_with(&package)
+            || package_argument(argument, "@staix/agent-hub")
+    })
+}
+
+fn package_argument(argument: &str, source: &str) -> bool {
+    let Some((scope, name)) = source.split_once('/') else {
+        return Path::new(argument)
+            .components()
+            .any(|part| part.as_os_str() == source);
+    };
+    let mut previous_is_scope = false;
+    Path::new(argument).components().any(|part| {
+        let matches = previous_is_scope && part.as_os_str() == name;
+        previous_is_scope = part.as_os_str() == scope;
+        matches
+    })
+}
+
+fn is_ahub_project_daemon(argv: &[String], suite_home: &Path) -> bool {
+    is_ahub(argv, suite_home)
+        && argv
+            .windows(2)
+            .any(|args| args[0] == "--project" && !args[1].starts_with('-'))
+        && argv.iter().any(|argument| argument == "daemon")
+}
+
+fn path_basename(value: &str) -> &str {
+    Path::new(value)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(value)
+}
+
+fn classify(
+    record: &ProcessRecord,
+    suite_home: &Path,
+    tools: &[KnownTool],
+    hub_daemons: &BTreeSet<u32>,
+    hub_children: &BTreeSet<u32>,
+) -> Option<usize> {
+    let argv = &record.argv;
+    let executable = argv.first().map(String::as_str).unwrap_or_default();
+    let has_arg = |value: &str| argv.iter().any(|argument| argument == value);
+
+    if has_arg("mcp-shim") && path_basename(executable) == "asuite" {
+        return Some(6);
+    }
+    if is_console(argv) {
+        return Some(7);
+    }
+    if hub_daemons.contains(&record.pid) {
+        return Some(0);
+    }
+    if is_codex_app_server(argv) && hub_children.contains(&record.pid) {
+        return Some(1);
+    }
+    if has_arg("mcp")
+        && (argv
+            .iter()
+            .any(|argument| Path::new(argument).starts_with(suite_home))
+            || tools.iter().any(|tool| {
+                argv.iter().any(|argument| {
+                    tool.binaries.contains(path_basename(argument))
+                        || package_argument(argument, tool.source)
+                })
+            }))
+    {
+        return Some(2);
+    }
+    if is_channel_bridge(argv) {
+        return Some(3);
+    }
+    if is_ahub(argv, suite_home) && is_ahub_up(argv) {
+        return Some(4);
+    }
+    if is_ahub(argv, suite_home) && is_peer_wrapper(argv) {
+        return Some(5);
+    }
+    None
+}
+
+fn is_ahub_up(argv: &[String]) -> bool {
+    argv.iter().any(|argument| argument == "up")
+}
+
+fn is_peer_wrapper(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|argument| matches!(argument.as_str(), "claude" | "codex" | "jcode"))
+}
+
+fn is_channel_bridge(argv: &[String]) -> bool {
+    argv.iter().any(|argument| {
+        argument.contains("plugins/agent-hub/server.js")
+            || argument.ends_with("agent-hub/server.js")
+    })
+}
+
+fn is_codex_app_server(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|argument| basename_matches(argument, "codex"))
+        && argv.iter().any(|argument| argument == "app-server")
+}
+
+fn basename_matches(path: &str, expected: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .is_some_and(|name| name == expected)
+}
+
+fn is_console(argv: &[String]) -> bool {
+    argv.iter().any(|argument| {
+        basename_matches(argument, "acon")
+            || basename_matches(argument, "agent-console")
+            || argument.contains("agent-console")
+    })
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -250,17 +317,19 @@ fn attach_socket_endpoints(report: &mut ProcessReport) -> Result<()> {
     #[cfg(target_os = "macos")]
     let (sockets, denied) = macos_socket_names(&pids)?;
     for layer in &mut report.layers {
-        layer.processes.retain_mut(|process| {
+        let mut retained = Vec::with_capacity(layer.processes.len());
+        for mut process in std::mem::take(&mut layer.processes) {
             if denied.contains(&process.pid) {
                 layer.rss_bytes = layer.rss_bytes.saturating_sub(process.rss_bytes);
                 layer.count = layer.count.saturating_sub(1);
-                return false;
+                continue;
             }
             if let Some(names) = sockets.get(&process.pid) {
                 process.sockets_or_ports = names.clone();
             }
-            true
-        });
+            retained.push(process);
+        }
+        layer.processes = retained;
     }
     report.warnings.extend(denied.iter().map(|pid| {
         format!("Skipped own-UID process {pid}: permission denied reading socket endpoints")
@@ -361,21 +430,22 @@ fn linux_record(path: &Path, pid: u32) -> std::io::Result<ProcessRecord> {
         .parse()
         .map_err(std::io::Error::other)?;
     let raw = fs::read(path.join("cmdline"))?;
-    let command = if raw.is_empty() {
-        stat[..stat.find('(').unwrap_or_default()].trim().to_owned()
+    let argv = if raw.is_empty() {
+        vec![stat[..stat.find('(').unwrap_or_default()].trim().to_owned()]
     } else {
-        String::from_utf8_lossy(&raw)
-            .split('\0')
+        raw.split(|byte| *byte == 0)
             .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
             .collect::<Vec<_>>()
-            .join(" ")
     };
+    let command = argv.join(" ");
     Ok(ProcessRecord {
         pid,
         ppid,
         uid,
         rss_bytes,
         command,
+        argv,
         sockets_or_ports: Vec::new(),
     })
 }
@@ -431,7 +501,7 @@ fn linux_socket_names() -> Result<BTreeMap<String, String>> {
 #[cfg(target_os = "macos")]
 fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
     let output = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,uid=,rss=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,uid=,rss=,command="])
         .output()
         .map_err(|error| format!("run ps for process inspection: {error}"))?;
     if !output.status.success() {
@@ -446,14 +516,36 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
     for (line_number, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
         let fields = line.split_whitespace().collect::<Vec<_>>();
         if fields.len() < 5 {
-            return Err(format!("parse ps output row {}", line_number + 1).into());
+            return Err(format!(
+                "malformed macOS ps row {} (expected PID, PPID, UID, RSS and command)",
+                line_number + 1
+            )
+            .into());
         }
+        let argv = fields[4..]
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect::<Vec<_>>();
+        let numeric = |index: usize, name: &str| {
+            fields[index].parse::<u32>().map_err(|error| {
+                format!(
+                    "invalid {name} in macOS ps row {}: {error}",
+                    line_number + 1
+                )
+            })
+        };
         records.push(ProcessRecord {
-            pid: fields[0].parse()?,
-            ppid: fields[1].parse()?,
-            uid: fields[2].parse()?,
-            rss_bytes: fields[3].parse::<u64>()?.saturating_mul(1024),
-            command: fields[4..].join(" "),
+            pid: numeric(0, "PID")?,
+            ppid: numeric(1, "PPID")?,
+            uid: numeric(2, "UID")?,
+            rss_bytes: fields[3]
+                .parse::<u64>()
+                .map_err(|error| {
+                    format!("invalid RSS in macOS ps row {}: {error}", line_number + 1)
+                })?
+                .saturating_mul(1024),
+            command: argv.join(" "),
+            argv,
             sockets_or_ports: Vec::new(),
         });
     }
@@ -500,7 +592,9 @@ fn macos_socket_names(pids: &[u32]) -> Result<(SocketEndpoints, Vec<u32>)> {
         if !output.status.success() && !output.stderr.is_empty() {
             let detail = String::from_utf8_lossy(&output.stderr);
             if !detail.contains("Permission denied") {
-                return Err(format!("lsof socket inspection failed: {detail}").into());
+                return Err(
+                    format!("lsof socket inspection for PIDs {pid_list} failed: {detail}").into(),
+                );
             }
             for pid in chunk {
                 let single = Command::new("/usr/sbin/lsof")
@@ -521,7 +615,9 @@ fn macos_socket_names(pids: &[u32]) -> Result<(SocketEndpoints, Vec<u32>)> {
                 }
             }
             if denied.is_empty() {
-                return Err(format!("lsof socket inspection failed: {detail}").into());
+                return Err(
+                    format!("lsof socket inspection for PIDs {pid_list} failed: {detail}").into(),
+                );
             }
         }
     }
@@ -546,75 +642,106 @@ mod tests {
     use suite_catalog::catalog::Catalog;
 
     #[test]
-    fn fixture_process_table_reports_six_layers_and_rss_totals() {
+    fn fixture_process_table_reports_issue_one_layers_and_rss_totals() {
         let catalog = Catalog::parse(
             r#"version = 1
 [[tools]]
-id = "fixture"
-kind = "release"
-source = "example/fixture"
-pin = "1.0.0"
-binaries = ["fixture"]
+id = "ahub"
+kind = "npm"
+source = "@staix/agent-hub"
+pin = "0.50.0"
+binaries = ["ahub"]
+[[tools]]
+id = "amem"
+kind = "npm"
+source = "@staix/agent-mem"
+pin = "0.43.0"
+binaries = ["amem"]
 "#,
         )
         .unwrap();
         let records = vec![
-            ProcessRecord {
-                pid: 10,
-                ppid: 1,
-                uid: 7,
-                rss_bytes: 100,
-                command: "/suite/bin/asuite mcp-shim fixture".into(),
-                sockets_or_ports: vec!["unix:/tmp/shim.sock".into()],
-            },
-            ProcessRecord {
-                pid: 11,
-                ppid: 10,
-                uid: 7,
-                rss_bytes: 200,
-                command: "/suite/pkgs/fixture/1.0.0/bin/fixture mcp".into(),
-                sockets_or_ports: Vec::new(),
-            },
-            ProcessRecord {
-                pid: 20,
-                ppid: 1,
-                uid: 7,
-                rss_bytes: 300,
-                command: "/suite/bin/ahub serve".into(),
-                sockets_or_ports: vec!["127.0.0.1:8900".into()],
-            },
-            ProcessRecord {
-                pid: 21,
-                ppid: 20,
-                uid: 7,
-                rss_bytes: 400,
-                command: "node /opt/agent-hub/worker.js".into(),
-                sockets_or_ports: Vec::new(),
-            },
-            ProcessRecord {
-                pid: 30,
-                ppid: 1,
-                uid: 7,
-                rss_bytes: 500,
-                command: "/suite/bin/.asuite-launcher".into(),
-                sockets_or_ports: Vec::new(),
-            },
-            ProcessRecord {
-                pid: 40,
-                ppid: 1,
-                uid: 7,
-                rss_bytes: 600,
-                command: "/Applications/acon.app/Contents/MacOS/acon serve".into(),
-                sockets_or_ports: vec!["127.0.0.1:3210".into()],
-            },
-            ProcessRecord {
-                pid: 50,
-                ppid: 1,
-                uid: 7,
-                rss_bytes: 999,
-                command: "/usr/bin/unrelated".into(),
-                sockets_or_ports: Vec::new(),
-            },
+            fixture_record(
+                10,
+                1,
+                100,
+                &["/suite/bin/asuite", "mcp-shim", "amem"],
+                &["unix:/tmp/shim.sock"],
+            ),
+            fixture_record(
+                20,
+                1,
+                200,
+                &[
+                    "bun",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/src/cli/main.js",
+                    "--project",
+                    "/repo with space",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(
+                21,
+                20,
+                300,
+                &["/Applications/Codex.app/Contents/MacOS/codex", "app-server"],
+                &[],
+            ),
+            fixture_record(
+                30,
+                1,
+                400,
+                &[
+                    "bun",
+                    "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js",
+                    "mcp",
+                ],
+                &["tcp:3210"],
+            ),
+            fixture_record(
+                40,
+                1,
+                500,
+                &[
+                    "bun",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/plugins/agent-hub/server.js",
+                ],
+                &[],
+            ),
+            fixture_record(
+                50,
+                1,
+                600,
+                &[
+                    "bun",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/bin/ahub",
+                    "up",
+                ],
+                &[],
+            ),
+            fixture_record(
+                60,
+                1,
+                700,
+                &[
+                    "bun",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/bin/ahub",
+                    "claude",
+                ],
+                &[],
+            ),
+            fixture_record(
+                70,
+                1,
+                800,
+                &[
+                    "/Applications/AgentConsole.app/Contents/MacOS/acon",
+                    "serve",
+                ],
+                &[],
+            ),
+            fixture_record(80, 1, 900, &["/usr/bin/unrelated", "arg"], &[]),
         ];
         let report = process_table_from(Path::new("/suite"), &catalog, &records, &[99]);
         assert_eq!(
@@ -624,11 +751,13 @@ binaries = ["fixture"]
                 .map(|layer| layer.name.as_str())
                 .collect::<Vec<_>>(),
             [
-                "shims",
-                "mcp_backends",
-                "hub_daemons",
-                "hub_children",
-                "launchers",
+                "ahub project daemons",
+                "codex app-server children of those daemons",
+                "Per-session stdio MCP servers",
+                "Per-session hub channel bridge",
+                "Resident ahub up launchers",
+                "Per-peer ahub claude|codex|jcode wrappers",
+                "asuite mcp-shim",
                 "consoles"
             ]
         );
@@ -638,7 +767,7 @@ binaries = ["fixture"]
                 .iter()
                 .map(|layer| layer.count)
                 .collect::<Vec<_>>(),
-            [1; 6]
+            [1; 8]
         );
         assert_eq!(
             report
@@ -646,15 +775,41 @@ binaries = ["fixture"]
                 .iter()
                 .map(|layer| layer.rss_bytes)
                 .collect::<Vec<_>>(),
-            [100, 200, 300, 400, 500, 600]
+            [200, 300, 400, 500, 600, 700, 100, 800]
         );
         assert_eq!(
             report.warnings,
             ["Skipped own-UID process 99: permission denied"]
         );
         assert_eq!(
-            report.layers[0].processes[0].sockets_or_ports,
+            report.layers[6].processes[0].sockets_or_ports,
             ["unix:/tmp/shim.sock"]
         );
+        assert_eq!(
+            report.layers[2].processes[0].argv[1],
+            "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js"
+        );
+        assert_eq!(
+            report.layers[2].processes[0].argv[1],
+            "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js"
+        );
+    }
+
+    fn fixture_record(
+        pid: u32,
+        ppid: u32,
+        rss_bytes: u64,
+        argv: &[&str],
+        sockets: &[&str],
+    ) -> ProcessRecord {
+        ProcessRecord {
+            pid,
+            ppid,
+            uid: 7,
+            rss_bytes,
+            command: argv.join(" "),
+            argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
+            sockets_or_ports: sockets.iter().map(|socket| (*socket).to_owned()).collect(),
+        }
     }
 }

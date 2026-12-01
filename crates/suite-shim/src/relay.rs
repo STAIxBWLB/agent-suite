@@ -1,0 +1,901 @@
+use crate::{
+    Backend, Result, Snapshot,
+    backend::{self, RunningBackend},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{self, BufRead, BufReader, Read, Write},
+    process::ChildStdout,
+    sync::mpsc::{self, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+enum Event {
+    Host(io::Result<Option<Vec<u8>>>),
+    Backend(u64, io::Result<Option<Vec<u8>>>),
+}
+
+#[derive(Clone)]
+struct RecordedRequest {
+    frame: Vec<u8>,
+    expected: Option<Value>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Era {
+    Initialize(String),
+    Stateless,
+}
+
+pub fn run(
+    spec: &Backend,
+    snapshot: Option<Snapshot>,
+    idle_timeout: Option<Duration>,
+    on_stale: &impl Fn(&str),
+    host_input: impl Read + Send + 'static,
+    host_output: impl Write,
+) -> Result<()> {
+    let lazy = snapshot.as_ref().is_some_and(|snapshot| snapshot.lazy);
+    let snapshot = snapshot.filter(|snapshot| snapshot.lazy);
+    let (events_tx, events_rx) = mpsc::sync_channel(16);
+    spawn_reader(BufReader::new(host_input), events_tx.clone(), Event::Host);
+
+    let mut stdout = io::BufWriter::new(host_output);
+    let mut child: Option<RunningBackend> = None;
+    let mut generation = 0_u64;
+    let mut recorded = Vec::<RecordedRequest>::new();
+    let mut replay = VecDeque::<(Value, Option<Value>)>::new();
+    let mut pending = BTreeMap::<String, Value>::new();
+    let mut era = None;
+    let mut started = Instant::now();
+    let mut shutdown_deadline = None;
+    let mut verification_deadline = None;
+    let mut deferred = VecDeque::new();
+    if !lazy {
+        start_backend(spec, &events_tx, &mut generation, &mut child)?;
+    }
+
+    loop {
+        let idle_deadline = idle_timeout
+            .filter(|_| child.is_some() && pending.is_empty() && verification_deadline.is_none())
+            .map(|duration| started + duration);
+        let timeout = [shutdown_deadline, verification_deadline, idle_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let event = match timeout {
+            Some(timeout) => match events_rx.recv_timeout(timeout) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break;
+                    }
+                    if verification_deadline.take().is_some() {
+                        on_stale("handshake verification timed out");
+                        if let Some(running) = child.as_mut() {
+                            flush_deferred(running, &mut deferred, shutdown_deadline.is_some())?;
+                        }
+                    } else if let Some(mut running) = child.take() {
+                        running.stop();
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match events_rx.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            },
+        };
+        match event {
+            Event::Host(Ok(Some(frame))) => {
+                started = Instant::now();
+                let request = serde_json::from_slice::<Value>(trim_newline(&frame)).ok();
+                let method = request
+                    .as_ref()
+                    .and_then(|request| request.get("method"))
+                    .and_then(Value::as_str);
+                let id = request
+                    .as_ref()
+                    .and_then(|request| request.get("id"))
+                    .cloned();
+
+                if child.is_none()
+                    && let Some(snapshot) = snapshot.as_ref()
+                    && let Some(request) = request.as_ref()
+                    && let Some((result, _)) = snapshot_response(snapshot, request, &mut era)
+                {
+                    let expected = if let Some(id) = id {
+                        write_response(&mut stdout, id.clone(), result.clone())?;
+                        Some(json!({"id": id, "result": result}))
+                    } else {
+                        None
+                    };
+                    if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
+                        recorded.push(RecordedRequest { frame, expected });
+                    }
+                    continue;
+                }
+
+                if child.is_none() {
+                    let metadata = request
+                        .as_ref()
+                        .filter(|request| valid_stateless_metadata(request))
+                        .and_then(|request| request.pointer("/params/_meta"));
+                    if metadata.is_some() && !matches!(era, Some(Era::Initialize(_))) {
+                        era = Some(Era::Stateless);
+                    }
+                    start_backend(spec, &events_tx, &mut generation, &mut child)?;
+                    replay_handshake(
+                        child.as_mut().expect("backend just started"),
+                        &recorded,
+                        &mut replay,
+                        snapshot.as_ref(),
+                        era.as_ref(),
+                        metadata,
+                    )?;
+                    if !replay.is_empty() {
+                        verification_deadline = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                }
+                if method.is_some()
+                    && let Some(id) = id.filter(valid_request_id)
+                {
+                    pending.insert(id.to_string(), id);
+                }
+                if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
+                    recorded.push(RecordedRequest {
+                        frame: frame.clone(),
+                        expected: None,
+                    });
+                }
+                if verification_deadline.is_some() {
+                    deferred.push_back(frame);
+                } else if let Some(running) = child.as_mut() {
+                    running.send(&frame)?;
+                }
+            }
+            Event::Host(Ok(None)) => {
+                let Some(running) = child.as_mut() else {
+                    break;
+                };
+                if verification_deadline.is_none() {
+                    running.close_input();
+                }
+                shutdown_deadline = Some(Instant::now() + Duration::from_millis(500));
+            }
+            Event::Host(Err(error)) => return Err(error.into()),
+            Event::Backend(event_generation, Ok(Some(frame))) if event_generation == generation => {
+                started = Instant::now();
+                let response: Value = match serde_json::from_slice(trim_newline(&frame)) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        stdout.write_all(&frame)?;
+                        stdout.flush()?;
+                        continue;
+                    }
+                };
+                let response_id = response.get("id").cloned();
+                if let Some(index) = replay
+                    .iter()
+                    .position(|(id, _)| response_id.as_ref() == Some(id))
+                {
+                    let (_, expected_result) = replay.remove(index).unwrap();
+                    if expected_result.is_some()
+                        && response.get("result") != expected_result.as_ref()
+                    {
+                        on_stale("handshake result differs");
+                    }
+                    if replay.is_empty()
+                        && verification_deadline.take().is_some()
+                        && let Some(running) = child.as_mut()
+                    {
+                        flush_deferred(running, &mut deferred, shutdown_deadline.is_some())?;
+                    }
+                    continue;
+                }
+                if let Some(id) = response_id {
+                    pending.remove(&id.to_string());
+                }
+                stdout.write_all(&frame)?;
+                stdout.flush()?;
+            }
+            Event::Backend(event_generation, result)
+                if event_generation == generation && !matches!(result, Ok(Some(_))) =>
+            {
+                let status = child.as_mut().and_then(|running| {
+                    running.child.try_wait().ok().flatten().or_else(|| {
+                        let _ = running.child.kill();
+                        running.child.wait().ok()
+                    })
+                });
+                if !pending.is_empty() {
+                    let status_text =
+                        status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+                    for (_, id) in std::mem::take(&mut pending) {
+                        write_error(
+                            &mut stdout,
+                            id,
+                            -32000,
+                            &format!(
+                                "{} backend exited during request ({status_text})",
+                                spec.tool
+                            ),
+                        )?;
+                    }
+                }
+                child = None;
+                replay.clear();
+                deferred.clear();
+                verification_deadline = None;
+                if shutdown_deadline.is_some() {
+                    break;
+                }
+            }
+            Event::Backend(_, _) => {}
+        }
+    }
+    Ok(())
+}
+
+fn flush_deferred(
+    backend: &mut RunningBackend,
+    deferred: &mut VecDeque<Vec<u8>>,
+    closing: bool,
+) -> Result<()> {
+    for frame in deferred.drain(..) {
+        backend.send(&frame)?;
+    }
+    if closing {
+        backend.close_input();
+    }
+    Ok(())
+}
+
+fn snapshot_response(
+    snapshot: &Snapshot,
+    request: &Value,
+    era: &mut Option<Era>,
+) -> Option<(Value, Option<Value>)> {
+    let method = request.get("method")?.as_str()?;
+    let id = request.get("id");
+    let params = request.get("params");
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || id.is_some_and(|id| !valid_request_id(id))
+        || params.and_then(|params| params.get("cursor")).is_some()
+    {
+        return None;
+    }
+    let result = match method {
+        "initialize" if !matches!(era, Some(Era::Stateless)) && !has_stateless_version(request) => {
+            let params = params?;
+            let protocol = params.get("protocolVersion")?.as_str()?;
+            params.get("capabilities")?.as_object()?;
+            params.get("clientInfo")?.as_object()?;
+            let result = snapshot.initialize.get(protocol)?.initialize.clone();
+            *era = Some(Era::Initialize(protocol.to_owned()));
+            result
+        }
+        "notifications/initialized" if id.is_none() && matches!(era, Some(Era::Initialize(_))) => {
+            return Some((Value::Null, None));
+        }
+        "ping" if !matches!(era, Some(Era::Stateless)) && !has_stateless_version(request) => {
+            json!({})
+        }
+        "tools/list"
+            if valid_stateless_metadata(request) && !matches!(era, Some(Era::Initialize(_))) =>
+        {
+            *era = Some(Era::Stateless);
+            snapshot.stateless_tools_list.clone()?
+        }
+        "tools/list"
+            if matches!(era, Some(Era::Initialize(_))) && !has_stateless_version(request) =>
+        {
+            let Some(Era::Initialize(protocol)) = era.as_ref() else {
+                return None;
+            };
+            snapshot.initialize.get(protocol)?.tools_list.clone()
+        }
+        "server/discover"
+            if valid_stateless_metadata(request)
+                && params
+                    .and_then(Value::as_object)
+                    .is_some_and(|params| params.len() == 1)
+                && !matches!(era, Some(Era::Initialize(_))) =>
+        {
+            snapshot.server_discover.clone()?
+        }
+        "skills/list"
+            if !matches!(era, Some(Era::Initialize(_))) && valid_stateless_metadata(request) =>
+        {
+            snapshot.skills_list.clone()?
+        }
+        "skills/get"
+            if !matches!(era, Some(Era::Initialize(_))) && valid_stateless_metadata(request) =>
+        {
+            let key = params?.get("uri")?.as_str()?;
+            snapshot.skills_get.get(key)?.clone()
+        }
+        "resources/list"
+            if !matches!(era, Some(Era::Initialize(_))) && valid_stateless_metadata(request) =>
+        {
+            snapshot.resources_list.clone()?
+        }
+        "resources/templates/list"
+            if !matches!(era, Some(Era::Initialize(_))) && valid_stateless_metadata(request) =>
+        {
+            snapshot.resources_templates_list.clone()?
+        }
+        _ => return None,
+    };
+    if matches!(
+        method,
+        "skills/list" | "skills/get" | "resources/list" | "resources/templates/list"
+    ) {
+        *era = Some(Era::Stateless);
+    }
+    Some((result.clone(), Some(result))).filter(|_| id.is_some())
+}
+
+fn valid_request_id(id: &Value) -> bool {
+    id.is_string() || id.as_i64().is_some() || id.as_u64().is_some()
+}
+
+fn has_stateless_version(request: &Value) -> bool {
+    request
+        .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+        .is_some()
+}
+
+fn valid_stateless_metadata(request: &Value) -> bool {
+    let Some(metadata) = request
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    metadata
+        .get("io.modelcontextprotocol/protocolVersion")
+        .and_then(Value::as_str)
+        == Some("2026-07-28")
+        && metadata
+            .get("io.modelcontextprotocol/clientCapabilities")
+            .is_some_and(Value::is_object)
+}
+
+fn replay_handshake(
+    child: &mut RunningBackend,
+    recorded: &[RecordedRequest],
+    replay: &mut VecDeque<(Value, Option<Value>)>,
+    snapshot: Option<&Snapshot>,
+    era: Option<&Era>,
+    request_metadata: Option<&Value>,
+) -> Result<()> {
+    replay.clear();
+
+    let mut frames = recorded
+        .iter()
+        .map(|request| (request.frame.clone(), request.expected.clone()))
+        .collect::<Vec<_>>();
+    if let Some(snapshot) = snapshot {
+        match era {
+            Some(Era::Initialize(protocol)) => {
+                let initialized = recorded.iter().any(|request| {
+                    request_method(&request.frame).as_deref() == Some("notifications/initialized")
+                });
+                if !initialized
+                    && let Some(index) = frames.iter().position(|(frame, _)| {
+                        request_method(frame).as_deref() == Some("initialize")
+                    })
+                {
+                    frames.insert(
+                        index + 1,
+                        (
+                            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+                                .to_vec(),
+                            None,
+                        ),
+                    );
+                }
+                let listed = recorded
+                    .iter()
+                    .any(|request| request_method(&request.frame).as_deref() == Some("tools/list"));
+                if !listed && let Some(handshake) = snapshot.initialize.get(protocol) {
+                    frames.push((
+                        request_frame("_asuite_initialize_tools", "tools/list", json!({}))?,
+                        Some(
+                            json!({"id":"_asuite_initialize_tools", "result":handshake.tools_list}),
+                        ),
+                    ));
+                }
+            }
+            Some(Era::Stateless) => {
+                let metadata = request_metadata.cloned().or_else(|| {
+                    recorded.iter().find_map(|record| {
+                        let request: Value = serde_json::from_slice(&record.frame).ok()?;
+                        valid_stateless_metadata(&request)
+                            .then(|| request.pointer("/params/_meta").cloned())
+                            .flatten()
+                    })
+                });
+                let params =
+                    metadata.map_or_else(stateless_metadata, |metadata| json!({"_meta": metadata}));
+                let discovered = recorded.iter().any(|request| {
+                    request_method(&request.frame).as_deref() == Some("server/discover")
+                });
+                if !discovered && let Some(result) = &snapshot.server_discover {
+                    let id = json!("_asuite_discover");
+                    frames.insert(
+                        0,
+                        (
+                            request_frame(id.as_str().unwrap(), "server/discover", params.clone())?,
+                            Some(json!({"id":id, "result":result})),
+                        ),
+                    );
+                }
+                let listed = recorded
+                    .iter()
+                    .any(|request| request_method(&request.frame).as_deref() == Some("tools/list"));
+                if !listed && let Some(result) = &snapshot.stateless_tools_list {
+                    let id = json!("_asuite_stateless_tools");
+                    frames.push((
+                        request_frame(id.as_str().unwrap(), "tools/list", params)?,
+                        Some(json!({"id":id, "result":result})),
+                    ));
+                }
+            }
+            None => {}
+        }
+    }
+
+    for (frame, expected) in frames {
+        let id = serde_json::from_slice::<Value>(trim_newline(&frame))
+            .ok()
+            .and_then(|request| request.get("id").cloned());
+        if let Some(id) = id {
+            let result = expected.and_then(|expected| expected.get("result").cloned());
+            replay.push_back((id, result));
+        }
+        child.send(&frame)?;
+    }
+    Ok(())
+}
+
+fn is_handshake_method(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "notifications/initialized"
+            | "tools/list"
+            | "server/discover"
+            | "skills/list"
+            | "skills/get"
+            | "resources/list"
+            | "resources/templates/list"
+    )
+}
+
+fn request_method(frame: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(trim_newline(frame))
+        .ok()?
+        .get("method")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn request_frame(id: &str, method: &str, params: Value) -> Result<Vec<u8>> {
+    let mut bytes =
+        serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn stateless_metadata() -> Value {
+    json!({"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    }})
+}
+
+fn start_backend(
+    spec: &Backend,
+    sender: &SyncSender<Event>,
+    generation: &mut u64,
+    child: &mut Option<RunningBackend>,
+) -> Result<()> {
+    let (running, reader) = RunningBackend::start(spec)?;
+    *generation += 1;
+    let current = *generation;
+    spawn_backend_reader(reader, sender.clone(), current);
+    *child = Some(running);
+    Ok(())
+}
+
+fn spawn_reader<R: BufRead + Send + 'static>(
+    mut reader: R,
+    sender: SyncSender<Event>,
+    wrap: fn(io::Result<Option<Vec<u8>>>) -> Event,
+) {
+    thread::spawn(move || {
+        loop {
+            let frame = backend::read_frame(&mut reader);
+            let ended = matches!(frame, Ok(None) | Err(_));
+            if sender.send(wrap(frame)).is_err() || ended {
+                break;
+            }
+        }
+    });
+}
+
+fn spawn_backend_reader(
+    reader: BufReader<ChildStdout>,
+    sender: SyncSender<Event>,
+    generation: u64,
+) {
+    thread::spawn(move || {
+        let mut reader = reader;
+        loop {
+            let frame = backend::read_frame(&mut reader);
+            let ended = matches!(frame, Ok(None) | Err(_));
+            if sender.send(Event::Backend(generation, frame)).is_err() || ended {
+                break;
+            }
+        }
+    });
+}
+
+fn trim_newline(frame: &[u8]) -> &[u8] {
+    frame.strip_suffix(b"\n").unwrap_or(frame)
+}
+
+fn write_response(output: &mut impl Write, id: Value, result: Value) -> io::Result<()> {
+    serde_json::to_writer(
+        &mut *output,
+        &json!({"jsonrpc":"2.0", "id":id, "result":result}),
+    )?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+fn write_error(output: &mut impl Write, id: Value, code: i64, message: &str) -> io::Result<()> {
+    serde_json::to_writer(
+        &mut *output,
+        &json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}}),
+    )?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Snapshot;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{Arc, Mutex, mpsc::Receiver},
+    };
+
+    struct ChannelReader {
+        receiver: Receiver<Vec<u8>>,
+        current: Vec<u8>,
+        offset: usize,
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.offset == self.current.len() {
+                match self.receiver.recv() {
+                    Ok(mut next) => {
+                        next.push(b'\n');
+                        self.current = next;
+                        self.offset = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let count = buffer.len().min(self.current.len() - self.offset);
+            buffer[..count].copy_from_slice(&self.current[self.offset..self.offset + count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedOutput(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn directory(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "suite-shim-{label}-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn backend(directory: &std::path::Path, body: &str) -> Backend {
+        let script = directory.join("backend.sh");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        Backend {
+            tool: "fixture".into(),
+            program: script,
+            args: Vec::new(),
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            lazy: true,
+            initialize: BTreeMap::from([(
+                "2025-03-26".into(),
+                crate::InitializeSnapshot {
+                    initialize: json!({"protocolVersion":"2025-03-26"}),
+                    tools_list: json!({"tools":[]}),
+                },
+            )]),
+            server_discover: Some(
+                json!({"capabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}),
+            ),
+            stateless_tools_list: Some(json!({"tools":[]})),
+            skills_list: Some(json!({"skills":[{"uri":"fixture://skill"}]})),
+            skills_get: BTreeMap::from([("fixture://skill".into(), json!({"content":"skill"}))]),
+            resources_list: Some(json!({"resources":[]})),
+            resources_templates_list: Some(json!({"resourceTemplates":[]})),
+        }
+    }
+
+    fn run_input(spec: Backend, snapshot: Snapshot, frames: Vec<Vec<u8>>) -> Vec<u8> {
+        let (sender, receiver) = mpsc::channel();
+        for frame in frames {
+            sender.send(frame).unwrap();
+        }
+        drop(sender);
+        let output = Arc::new(Mutex::new(Vec::new()));
+        run(
+            &spec,
+            Some(snapshot),
+            None,
+            &|_| {},
+            ChannelReader {
+                receiver,
+                current: Vec::new(),
+                offset: 0,
+            },
+            SharedOutput(output.clone()),
+        )
+        .unwrap();
+        output.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn initialize_stateless_and_skill_handshakes_do_not_start_backend() {
+        for (label, frames) in [
+            ("initialize", vec![
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_vec(),
+            ]),
+            ("stateless", vec![
+                br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","id":3,"method":"skills/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":"fixture://skill","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec(),
+            ]),
+            ("stateless-standalone", vec![
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec(),
+            ]),
+            ("discover-then-initialize", vec![
+                br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(),
+                br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#.to_vec(),
+            ]),
+        ] {
+            let directory = directory(label);
+            let marker = directory.join("started");
+            let spec = backend(&directory, &format!("touch '{}'", marker.display()));
+            let output = run_input(spec, snapshot(), frames);
+            assert!(!marker.exists(), "backend started during {label} handshake");
+            assert!(!output.is_empty());
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn backend_exit_returns_error_then_next_call_starts_a_new_backend() {
+        let directory = directory("retry");
+        let first = directory.join("first");
+        let release = directory.join("release");
+        let body = format!(
+            r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"tools/call"'*)
+      if [ ! -f '{first}' ]; then
+        touch '{first}'
+        while [ ! -f '{release}' ]; do :; done
+        exit 17
+      fi
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      ;;
+    *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-03-26"}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[]}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            first = first.display(),
+            release = release.display()
+        );
+        let spec = backend(&directory, &body);
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let output_for_thread = output.clone();
+        let thread = std::thread::spawn(move || {
+            run(
+                &spec,
+                Some(snapshot()),
+                None,
+                &|_| {},
+                ChannelReader {
+                    receiver: input_rx,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(output_for_thread),
+            )
+        });
+        input_tx.send(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#.to_vec()).unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#.to_vec())
+            .unwrap();
+        wait_for(&first);
+        fs::write(&release, "go").unwrap();
+        wait_for_output(&output, "backend exited during request");
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{}}"#.to_vec())
+            .unwrap();
+        drop(input_tx);
+        thread.join().unwrap().unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("fixture backend exited during request (exit status: 17)"));
+        assert!(output.contains(r#""id":11,"result":{"ok":true}"#));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn idle_timeout_stops_backend_and_next_call_restarts_it() {
+        let directory = directory("idle");
+        let starts = directory.join("starts");
+        let body = format!(
+            r#"
+echo $$ >> '{starts}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-03-26"}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[]}}}}\n' "$id" ;;
+    *'"method":"tools/call"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            starts = starts.display()
+        );
+        let spec = backend(&directory, &body);
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let output_for_thread = output.clone();
+        let thread = std::thread::spawn(move || {
+            run(
+                &spec,
+                Some(snapshot()),
+                Some(Duration::from_millis(80)),
+                &|_| {},
+                ChannelReader {
+                    receiver: input_rx,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(output_for_thread),
+            )
+        });
+        input_tx.send(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#.to_vec()).unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_vec())
+            .unwrap();
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#.to_vec())
+            .unwrap();
+        wait_for_output(&output, r#""id":10,"result":{"ok":true}"#);
+        let first_pid: u32 = fs::read_to_string(&starts)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        wait_for_process_exit(first_pid);
+        input_tx
+            .send(br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{}}"#.to_vec())
+            .unwrap();
+        drop(input_tx);
+        thread.join().unwrap().unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(output.contains(r#""id":10,"result":{"ok":true}"#));
+        assert!(output.contains(r#""id":11,"result":{"ok":true}"#));
+        assert_eq!(fs::read_to_string(&starts).unwrap().lines().count(), 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn wait_for(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn wait_for_output(output: &Arc<Mutex<Vec<u8>>>, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if String::from_utf8_lossy(&output.lock().unwrap()).contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for output {needle}"
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn wait_for_process_exit(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let active = std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success());
+            if !active {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle backend process {pid} did not stop"
+            );
+            thread::yield_now();
+        }
+    }
+}

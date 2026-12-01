@@ -6,12 +6,14 @@ cargo metadata --locked --offline --no-deps --format-version 1 |
 import json
 import sys
 
-allowed = {"suite-cli": {"suite-catalog", "suite-hosts"}, "suite-catalog": set(), "suite-hosts": set()}
+allowed = {"suite-cli": {"suite-catalog", "suite-hosts", "suite-shim"}, "suite-catalog": {"suite-shim"}, "suite-hosts": set(), "suite-shim": set()}
 packages = json.load(sys.stdin)["packages"]
 for package in packages:
     source = package["name"]
     for dependency in package["dependencies"]:
         target = dependency["name"]
+        if source == "suite-shim" and target not in {"libc", "serde", "serde_json", "tempfile"}:
+            sys.exit(f"Forbidden shim dependency: {target}")
         if (target in allowed or dependency.get("path") is not None) and target not in allowed[source]:
             sys.exit(f"Forbidden workspace dependency: {source} -> {target}")
 '

@@ -124,13 +124,13 @@ pub(crate) fn optional_directory(path: &Path) -> io::Result<Vec<fs::DirEntry>> {
 }
 
 #[derive(Clone)]
-pub(crate) struct VersionRoot {
+pub struct VersionRoot {
     pub id: String,
     pub version: Version,
     pub path: std::path::PathBuf,
 }
 
-pub(crate) fn roots(store: &Store) -> Result<Vec<VersionRoot>> {
+pub fn roots(store: &Store) -> Result<Vec<VersionRoot>> {
     let mut roots = Vec::new();
     for tool in optional_directory(&store.home().join("pkgs"))? {
         let id = tool

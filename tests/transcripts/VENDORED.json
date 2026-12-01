@@ -1,0 +1,18 @@
+{
+  "repository": "STAIxBWLB/mcp-stdio",
+  "tag": "v0.6.0",
+  "commit": "fa753baa56365b7790c68d3e39a2c16c454d5be2",
+  "manifest": "SHA256SUMS",
+  "fixtureRoot": "v1",
+  "fixtures": [
+    "2026-07-28.jsonl",
+    "agent-mem-protocol.jsonl",
+    "agent-mem.jsonl",
+    "agent-research-protocol.jsonl",
+    "agent-research.jsonl",
+    "vault-mem-protocol.jsonl",
+    "vault-mem.jsonl"
+  ],
+  "license": "LICENSE",
+  "supportFiles": ["benchmark-backend.py", "replay-backend.py"]
+}

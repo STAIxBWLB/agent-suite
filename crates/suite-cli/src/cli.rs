@@ -1,5 +1,7 @@
 #[path = "cmd/blocks.rs"]
 mod blocks;
+#[path = "cmd/mcp_shim.rs"]
+mod mcp_shim;
 #[path = "cmd/sync.rs"]
 mod sync;
 
@@ -83,6 +85,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run a version-bound MCP server on stdio.
+    McpShim { tool: String },
+    /// Report stale MCP handshake snapshots.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -106,7 +115,7 @@ struct Context {
     catalog: Catalog,
 }
 
-pub fn run(executable: PathBuf) -> Result<()> {
+pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
     let cli = Cli::parse();
     let command = match cli.command {
         None | Some(Command::Help) => {
@@ -123,18 +132,22 @@ pub fn run(executable: PathBuf) -> Result<()> {
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let user_bin = absolute(home.join(".local/bin"))?;
-    let variables = sync::environment();
-    let home = suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
-        home: &home,
-        variables: &variables,
-    })?
-    .map_err(|refusal| {
-        format!(
-            "{}. {}",
-            refusal.reason,
-            suite_hosts::refusal_next_step(refusal.code)
-        )
-    })?;
+    let home = if let Some(home) = launcher_home {
+        home
+    } else {
+        let variables = sync::environment();
+        suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
+            home: &home,
+            variables: &variables,
+        })?
+        .map_err(|refusal| {
+            format!(
+                "{}. {}",
+                refusal.reason,
+                suite_hosts::refusal_next_step(refusal.code)
+            )
+        })?
+    };
     let catalog = Catalog::load(&home)?;
     let context = Context {
         executable,
@@ -178,6 +191,8 @@ pub fn run(executable: PathBuf) -> Result<()> {
         Command::Gc(options) => gc_command(&context, options),
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
+        Command::McpShim { tool } => mcp_shim::run(&context, &tool),
+        Command::Doctor { json } => mcp_shim::doctor(&context, json),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }
@@ -252,6 +267,7 @@ fn install(
         &context.user_bin,
         adopt,
     )?;
+    mcp_shim::capture(context, &selection);
     show_activation(
         &result,
         &sync::refresh_console(context, &selection),

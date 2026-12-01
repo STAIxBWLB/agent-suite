@@ -1,4 +1,4 @@
-use super::{Context, print_report, report, write_json};
+use super::{Context, mcp_shim, print_report, report, write_json};
 use clap::Args;
 use semver::Version;
 use serde::Serialize;
@@ -33,9 +33,9 @@ pub(super) struct Options {
     tools: String,
     #[arg(long, value_name = "DIR")]
     workspace: Option<PathBuf>,
-    /// Use the stable tool launcher (the default in this phase).
-    #[arg(long = "direct")]
-    _direct: bool,
+    /// Use the stable tool launcher instead of the MCP shim.
+    #[arg(long)]
+    direct: bool,
     #[arg(long, conflicts_with = "undo")]
     apply: bool,
     #[arg(long)]
@@ -178,6 +178,19 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             );
         }
     }
+    if options.apply
+        && !options.direct
+        && !placements.is_empty()
+        && hosts.iter().any(|host| *host != "console")
+    {
+        activate::provision_launcher(&context.store.home().join("bin"), &context.executable)?;
+        let selected = placements
+            .keys()
+            .map(|&id| (id.to_owned(), current[id].clone()))
+            .collect();
+        mcp_shim::capture(context, &selected);
+    }
+    let shim = context.store.home().join("bin/asuite");
     let mut actions = Vec::new();
     let mut ordered_placements: Vec<_> = placements.iter().collect();
     if options.undo {
@@ -228,7 +241,11 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                         })
                     })
             } else {
-                let entry = entry_for(host, executable, mcp);
+                let entry = if options.direct {
+                    entry_for(host, executable, &["mcp"], mcp)
+                } else {
+                    entry_for(host, &shim, &["mcp-shim", id], mcp)
+                };
                 plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {
                     if options.apply {
                         let directory = directory.ok_or_else(|| suite_path_error(&paths))?;
@@ -298,28 +315,31 @@ pub(super) fn select<'a>(
     Ok(selected)
 }
 
-fn entry_for(host: &str, executable: &Path, mcp: &Mcp) -> Value {
+fn entry_for(host: &str, executable: &Path, args: &[&str], mcp: &Mcp) -> Value {
     match host {
-        "claude" => json!({ "command": executable, "args": ["mcp"], "type": "stdio" }),
+        "claude" => json!({ "command": executable, "args": args, "type": "stdio" }),
         "opencode" => {
-            json!({ "type": "local", "command": [executable, Path::new("mcp")], "enabled": true })
+            let command: Vec<_> = std::iter::once(json!(executable))
+                .chain(args.iter().map(|arg| json!(arg)))
+                .collect();
+            json!({ "type": "local", "command": command, "enabled": true })
         }
         "codex" => {
             let grants = read_only_tools(mcp)
                 .into_iter()
                 .map(|name| (name.to_owned(), json!({"approval_mode": "approve"})))
                 .collect::<serde_json::Map<_, _>>();
-            let mut entry = json!({"command": executable, "args": ["mcp"]});
+            let mut entry = json!({"command": executable, "args": args});
             if !grants.is_empty() {
                 entry["tools"] = Value::Object(grants);
             }
             entry
         }
         "copilot" => {
-            json!({ "command": executable, "args": ["mcp"], "type": "local", "tools": ["*"] })
+            json!({ "command": executable, "args": args, "type": "local", "tools": ["*"] })
         }
-        "jcode" => json!({ "command": executable, "args": ["mcp"], "shared": false }),
-        _ => json!({ "command": executable, "args": ["mcp"] }),
+        "jcode" => json!({ "command": executable, "args": args, "shared": false }),
+        _ => json!({ "command": executable, "args": args }),
     }
 }
 

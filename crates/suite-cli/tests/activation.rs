@@ -2,7 +2,7 @@ use semver::Version;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -359,6 +359,184 @@ fn launcher_runs_while_an_install_is_staging() {
 }
 
 #[test]
+fn mcp_shim_holds_the_original_version_until_exit() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let backend = r#"
+exec python3 -u -c '
+import json
+from pathlib import Path
+import sys
+Path("backend-started").touch()
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    if method == "initialize":
+        result = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "fixture", "version": "VERSION"},
+        }
+        if Path("changed-handshake").exists():
+            result["instructions"] = "changed in this working directory"
+        if "VERSION" == "3.0.0":
+            result["instructions"] = str(Path.cwd())
+    elif method == "server/discover":
+        result = {
+            "supportedVersions": ["2026-07-28"],
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {},
+                "extensions": {"io.modelcontextprotocol/skills": {}},
+            },
+        }
+    elif method == "tools/list":
+        result = {"tools": []}
+    elif method == "skills/list":
+        result = {"skills": [{"uri": "skill://fixture/SKILL.md"}]}
+    elif method == "skills/get":
+        result = {"skill": {"uri": request["params"]["uri"]}}
+    elif method == "resources/list":
+        result = {"resources": []}
+    elif method == "resources/templates/list":
+        result = {"resourceTemplates": []}
+    elif method == "tools/call":
+        result = {"version": "VERSION"}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                          "error": {"code": -32601, "message": "unknown method"}}))
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+'
+"#;
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        fixture.stage(
+            "fixture",
+            version,
+            &backend.replace("VERSION", version),
+            Some(json!({"version": version, "mcp": {"server": "fixture"}})),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    let shim = fixture.store.home().join("bin/asuite");
+    let start = || {
+        let mut process = Running(
+            fixture
+                .command(&shim)
+                .current_dir(&fixture.home)
+                .args(["mcp-shim", "fixture"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let output = BufReader::new(process.0.stdout.take().unwrap());
+        (process, output)
+    };
+    let request = |process: &mut Running, output: &mut BufReader<_>, value: Value| {
+        writeln!(process.0.stdin.as_mut().unwrap(), "{value}").unwrap();
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+    let assert_no_backend = |process: &Running| {
+        let children = std::process::Command::new("pgrep")
+            .args(["-P", &process.0.id().to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(children.status.code(), Some(1));
+        assert!(children.stdout.is_empty());
+        assert!(!fixture.home.join("backend-started").exists());
+    };
+    let (mut stateless, mut stateless_output) = start();
+    let request_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    for (id, method) in [
+        (1, "server/discover"),
+        (2, "tools/list"),
+        (3, "skills/list"),
+        (4, "skills/get"),
+    ] {
+        let mut params = json!({"_meta": request_meta});
+        if method == "skills/get" {
+            params["uri"] = json!("skill://fixture/SKILL.md");
+        }
+        let result = request(
+            &mut stateless,
+            &mut stateless_output,
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        assert!(result.is_object(), "{method} did not return a result");
+        assert_no_backend(&stateless);
+    }
+    drop(stateless.0.stdin.take());
+    assert!(stateless.0.wait().unwrap().success());
+
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "fixture-host", "version": "1"}}
+    });
+    let call = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "fixture", "arguments": {}}
+    });
+
+    let (mut old, mut old_output) = start();
+    assert_eq!(
+        request(&mut old, &mut old_output, initialize.clone())["serverInfo"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        request(
+            &mut old,
+            &mut old_output,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        ),
+        json!({"tools": []})
+    );
+    assert_no_backend(&old);
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    fixture.checked(&["update", "fixture", "--json"]);
+    let (mut new, mut new_output) = start();
+    assert_eq!(
+        request(&mut new, &mut new_output, initialize)["serverInfo"]["version"],
+        "2.0.0"
+    );
+    assert!(!fixture.home.join("backend-started").exists());
+    let drift = fixture.home.join("changed-handshake");
+    fs::write(&drift, b"").unwrap();
+    assert_eq!(
+        request(&mut old, &mut old_output, call.clone())["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        fixture.checked(&["doctor", "--json"]),
+        json!([["fixture", "1.0.0"]])
+    );
+    fs::remove_file(drift).unwrap();
+
+    assert_eq!(request(&mut new, &mut new_output, call)["version"], "2.0.0");
+    for mut process in [old, new] {
+        drop(process.0.stdin.take());
+        assert!(process.0.wait().unwrap().success());
+    }
+
+    fixture.set_catalog(&tool_catalog("3.0.0"));
+    fixture.checked(&["update", "fixture", "--json"]);
+    let snapshot = suite_catalog::snapshot::load(&fixture.store, "fixture", &Version::new(3, 0, 0))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !snapshot.lazy,
+        "a working-directory-dependent handshake must relay directly"
+    );
+}
+
+#[test]
 fn multi_tool_undo_restores_json_and_toml_before_images() {
     let catalog = format!(
         "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
@@ -487,12 +665,12 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
                 .home()
                 .canonicalize()
                 .unwrap()
-                .join("bin/fixture")
+                .join("bin/asuite")
         )
     );
     assert_eq!(
         config_value["mcpServers"]["fixture"]["args"],
-        json!(["mcp"])
+        json!(["mcp-shim", "fixture"])
     );
     let receipt = receipt_path(
         &dir,
@@ -537,6 +715,16 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
     assert!(reason.contains(receipt.to_str().unwrap()));
     assert!(reason.contains("retry undo"));
     assert!(receipt.is_file());
+
+    // The untouched Codex placement can use the direct stable tool launcher.
+    fixture.checked(&["sync", "--hosts", "codex", "--direct", "--apply", "--json"]);
+    let codex: toml::Table = toml::from_str(&fs::read_to_string(toml).unwrap()).unwrap();
+    let direct = &codex["mcp_servers"]["fixture"];
+    assert_eq!(
+        direct["command"].as_str().unwrap(),
+        fixture.store.home().join("bin/fixture").to_str().unwrap()
+    );
+    assert_eq!(direct["args"][0].as_str(), Some("mcp"));
 }
 
 #[test]

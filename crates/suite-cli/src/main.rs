@@ -24,13 +24,23 @@ fn run() -> Result<()> {
             .parent()
             .and_then(Path::parent)
             .ok_or("cannot locate suite home for launcher")?;
-        let mut arguments = env::args_os();
+        let mut arguments = env::args_os().peekable();
         let invoked = arguments.next().ok_or("launcher name missing")?;
         let name = Path::new(&invoked)
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("invalid launcher name")?;
-        return activate::launch(&Store::new(home), name, arguments);
+        let store = Store::new(home);
+        if name == "asuite"
+            && (arguments
+                .peek()
+                .is_some_and(|argument| argument == "mcp-shim")
+                || activate::pointer(&store, name, "current")?.is_none())
+        {
+            let home = home.to_owned();
+            return cli::run(executable, Some(home));
+        }
+        return activate::launch(&store, name, arguments);
     }
-    cli::run(executable)
+    cli::run(executable, None)
 }

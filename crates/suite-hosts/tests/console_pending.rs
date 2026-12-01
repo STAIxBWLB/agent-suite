@@ -217,6 +217,10 @@ fn a_foreign_edit_during_an_interrupted_undo_is_not_reported_as_restored() {
         .to_string();
     assert!(error.contains("pending-operation"), "{error}");
     assert!(!error.contains("already restored"), "{error}");
+    // The refusal names the receipt and a restore step that lets the
+    // interrupted operation finish.
+    assert!(error.contains(receipts.to_str().unwrap()), "{error}");
+    assert!(error.contains("after image"), "{error}");
     assert!(console::undo(&root, &receipts, "fixture").is_err());
 }
 

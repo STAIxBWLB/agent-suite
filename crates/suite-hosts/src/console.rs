@@ -103,6 +103,21 @@ pub fn undo_at_result(root: &Path, directory: &Path, tool: &str) -> Result<bool>
     Ok(receipt::image_digest(&live)? == pending.result)
 }
 
+/// Another writer changed the manifest during an interrupted operation. The
+/// receipt's after image matches the journal (the result of an apply, the
+/// start of an undo), so restoring it lets the operation be finished.
+fn foreign_edit(file: &Path, receipt_path: &Path) -> Box<dyn std::error::Error + Send + Sync> {
+    refuse(
+        "pending-operation",
+        file,
+        format!(
+            "{} changed during an interrupted console operation; keep a copy if the edit matters, restore the manifest from the after image in receipt {}, then rerun the command",
+            file.display(),
+            receipt_path.display()
+        ),
+    )
+}
+
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
     let target = target(root, &plugin.tool)?;
     let path = receipt::receipt_path(directory, &target)?;
@@ -134,11 +149,7 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
             ));
         }
         if live != pending.start && live != pending.result {
-            return Err(refuse(
-                "pending-operation",
-                &file,
-                "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
-            ));
+            return Err(foreign_edit(&file, &path));
         }
         if pending.kind == Operation::Apply && previous.intent == intent {
             let change = if before == previous.after {
@@ -288,11 +299,7 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
                 return Ok(change);
             }
             if digest != pending.start && digest != pending.result {
-                return Err(refuse(
-                    "pending-operation",
-                    &target.file,
-                    "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
-                ));
+                return Err(foreign_edit(&target.file, &path));
             }
             // An interrupted apply left its start or result; an undo that
             // stopped after its journal left its start. Both are owned.

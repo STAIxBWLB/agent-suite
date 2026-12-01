@@ -176,8 +176,10 @@ pub fn status(
                     current.is_some(),
                     &target,
                     receipt,
-                    &host_paths,
-                    receipts_unreadable,
+                    HostContext {
+                        paths: &host_paths,
+                        receipts_unreadable,
+                    },
                     &mut findings,
                 ) {
                     hosts.push(alignment);
@@ -288,14 +290,18 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
     receipts
 }
 
+struct HostContext<'a> {
+    paths: &'a HostPaths,
+    receipts_unreadable: bool,
+}
+
 fn host_alignment(
     store: &Store,
     tool: &Tool,
     active: bool,
     target: &Target,
     receipt: Option<&(PathBuf, Receipt)>,
-    host_paths: &HostPaths,
-    receipts_unreadable: bool,
+    context: HostContext<'_>,
     findings: &mut Vec<Finding>,
 ) -> Option<Alignment> {
     let file = &target.file;
@@ -377,7 +383,7 @@ fn host_alignment(
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-skew" {
-        let repair = skew_repair(&tool.id, target, host_paths, receipts_unreadable);
+        let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
         findings.push(finding(
             state,
             format!("{} {} entry in {}", tool.id, target.host, file.display()),

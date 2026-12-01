@@ -214,7 +214,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     if options.undo {
         ordered_placements.reverse();
     }
-    let mut reported_invalid = BTreeSet::new();
+    let mut owned: Option<OwnedReceipts> = None;
     for host in hosts {
         if host == "console" {
             if !explicit_hosts && let Ok(hub) = hub_home(&home, &variables) {
@@ -266,7 +266,27 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 continue;
             }
         };
+        let directory = paths.suite_receipts.as_deref();
+        if options.undo
+            && owned.is_none()
+            && let Some(dir) = directory
+        {
+            let scan = scan_owned_receipts(dir).unwrap_or_else(|error| {
+                actions.push(Action::new("receipts", "*").refused(error.as_ref()));
+                OwnedReceipts::default()
+            });
+            for (file, error) in &scan.unattributed {
+                let mut action = Action::new("receipts", "*").refused(error.as_ref());
+                action.file = Some(file.clone());
+                actions.push(action);
+            }
+            owned = Some(scan);
+        }
+        let owned_here = owned.as_ref().is_some_and(|scan| scan.targets_host(host));
+        // An undo still visits a host whose root is gone while an owned
+        // receipt targets it (claude keeps ~/.claude.json outside ~/.claude).
         if !explicit_hosts
+            && !(options.undo && owned_here)
             && let Some(root) = paths
                 .roots
                 .get(host)
@@ -292,99 +312,99 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 }
             }
         }
-        let directory = paths.suite_receipts.as_deref();
-        let undo = |action: &mut Action, server: &str| -> Result<suite_hosts::entry::Change> {
-            let dir = directory.ok_or_else(|| suite_path_error(&paths))?;
-            let result = undo_entry(&paths, host, server, dir, Some(OWNER))?;
-            action.code = result.code;
-            Ok(result.change)
+        let first_file = paths
+            .paths
+            .get(host)
+            .and_then(|files| files.first())
+            .cloned();
+        let change_name = |change: suite_hosts::entry::Change| -> Result<String> {
+            Ok(serde_json::to_value(change)?
+                .as_str()
+                .ok_or("change is not a string")?
+                .to_owned())
         };
+        if options.undo {
+            // Undo in reverse apply order. Apply visits tools by ID; an entry
+            // reached only through its receipt sorts by its server name.
+            let mut entries: BTreeMap<String, (String, String)> = placements
+                .iter()
+                .map(|(&id, (_, mcp, _))| (id.to_owned(), (id.to_owned(), mcp.server.clone())))
+                .collect();
+            if options.tools == "all" {
+                match (directory, owned.as_ref()) {
+                    (None, _) => {
+                        actions.push(
+                            Action::new(host, "*").refused(suite_path_error(&paths).as_ref()),
+                        );
+                    }
+                    (Some(_), Some(scan)) => {
+                        for (file, error) in scan.invalid.get(host).into_iter().flatten() {
+                            let mut action = Action::new(host, "*").refused(error.as_ref());
+                            action.file = Some(file.clone());
+                            actions.push(action);
+                        }
+                        let known: BTreeSet<_> =
+                            entries.values().map(|(_, server)| server.clone()).collect();
+                        let files: Vec<_> = paths
+                            .paths
+                            .get(host)
+                            .into_iter()
+                            .chain(paths.legacy_paths.get(host))
+                            .flatten()
+                            .collect();
+                        for name in scan.names(host, &files) {
+                            if !known.contains(name) {
+                                entries
+                                    .entry(name.to_owned())
+                                    .or_insert_with(|| (name.to_owned(), name.to_owned()));
+                            }
+                        }
+                    }
+                    (Some(_), None) => {}
+                }
+            }
+            for (label, server) in entries.into_values().rev() {
+                let mut action = Action::new(host, &label);
+                action.file = first_file.clone();
+                let result = directory
+                    .ok_or_else(|| suite_path_error(&paths))
+                    .and_then(|dir| undo_entry(&paths, host, &server, dir, Some(OWNER)))
+                    .and_then(|result| {
+                        action.code = result.code;
+                        change_name(result.change)
+                    });
+                match result {
+                    Ok(change) => action.change = change,
+                    Err(error) => action = action.refused(error.as_ref()),
+                }
+                actions.push(action);
+            }
+        }
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
+            if options.undo {
+                break;
+            }
             let mut action = Action::new(host, id);
-            action.file = paths
-                .paths
-                .get(host)
-                .and_then(|files| files.first())
-                .cloned();
-            let result = if options.undo {
-                undo(&mut action, &mcp.server)
+            action.file = first_file.clone();
+            let entry = if *use_shim {
+                entry_for(host, &shim, &["mcp-shim", id], mcp)
             } else {
-                let entry = if *use_shim {
-                    entry_for(host, &shim, &["mcp-shim", id], mcp)
-                } else {
-                    entry_for(host, executable, &["mcp"], mcp)
-                };
+                entry_for(host, executable, &["mcp"], mcp)
+            };
+            let result =
                 plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {
                     if options.apply {
                         let directory = directory.ok_or_else(|| suite_path_error(&paths))?;
-                        Ok(apply_entry(&plan, directory, &variables)?.change)
+                        change_name(apply_entry(&plan, directory, &variables)?.change)
                     } else {
-                        Ok(plan.change)
+                        change_name(plan.change)
                     }
-                })
-            };
+                });
             match result {
-                Ok(change) => {
-                    action.change = serde_json::to_value(change)?
-                        .as_str()
-                        .ok_or("change is not a string")?
-                        .into()
-                }
+                Ok(change) => action.change = change,
                 Err(error) => action = action.refused(error.as_ref()),
             }
             actions.push(action);
-        }
-        // Only an unrestricted --tools reaches entries outside the active
-        // placements; a named selection never touches other tools' entries.
-        if options.undo && options.tools == "all" && directory.is_none() {
-            actions.push(Action::new(host, "*").refused(suite_path_error(&paths).as_ref()));
-        }
-        if options.undo
-            && options.tools == "all"
-            && let Some(dir) = directory
-        {
-            let known: BTreeSet<_> = placements
-                .values()
-                .map(|(_, mcp, _)| mcp.server.as_str())
-                .collect();
-            let files: Vec<_> = paths
-                .paths
-                .get(host)
-                .into_iter()
-                .chain(paths.legacy_paths.get(host))
-                .flatten()
-                .collect();
-            match owned_entry_names(dir, host, &files) {
-                Ok((names, invalid)) => {
-                    for (file, error) in invalid {
-                        if !reported_invalid.insert(file.clone()) {
-                            continue;
-                        }
-                        let mut action = Action::new(host, "*").refused(error.as_ref());
-                        action.file = Some(file);
-                        actions.push(action);
-                    }
-                    for name in names
-                        .iter()
-                        .rev()
-                        .filter(|name| !known.contains(name.as_str()))
-                    {
-                        let mut action = Action::new(host, name);
-                        action.file = files.first().map(|file| (*file).clone());
-                        match undo(&mut action, name).and_then(|change| {
-                            Ok(serde_json::to_value(change)?
-                                .as_str()
-                                .ok_or("change is not a string")?
-                                .to_owned())
-                        }) {
-                            Ok(change) => action.change = change,
-                            Err(error) => action = action.refused(error.as_ref()),
-                        }
-                        actions.push(action);
-                    }
-                }
-                Err(error) => actions.push(Action::new(host, "*").refused(error.as_ref())),
-            }
         }
         match skill_actions(
             context,
@@ -424,33 +444,57 @@ fn missing(path: &Path) -> Result<bool> {
     }
 }
 
-type InvalidReceipts = Vec<(PathBuf, Box<dyn std::error::Error + Send + Sync>)>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Names of MCP entries whose suite receipts `asuite` owns for `host` and one
-/// of its config `files`, so undo reaches entries of deactivated tools and of
-/// servers renamed between versions. Receipts that cannot be read or parsed
-/// are returned separately so undo refuses instead of reporting success.
-fn owned_entry_names(
-    directory: &Path,
-    host: &str,
-    files: &[&PathBuf],
-) -> Result<(Vec<String>, InvalidReceipts)> {
-    let unreadable = |error: std::io::Error| -> Box<dyn std::error::Error + Send + Sync> {
+/// The MCP entry receipts `asuite` owns, read once per run.
+#[derive(Default)]
+struct OwnedReceipts {
+    /// Owned entry targets that read_receipt accepted.
+    targets: Vec<suite_hosts::receipt::Target>,
+    /// Invalid receipts whose target names a host, by that host.
+    invalid: BTreeMap<String, Vec<(PathBuf, Error)>>,
+    /// Receipts without a readable target, reported once outside any host.
+    unattributed: Vec<(PathBuf, Error)>,
+}
+
+impl OwnedReceipts {
+    /// Owned entry names for `host` in one of its config `files`, so undo
+    /// reaches entries of deactivated tools and renamed servers.
+    fn names(&self, host: &str, files: &[&PathBuf]) -> BTreeSet<&str> {
+        self.targets
+            .iter()
+            .filter(|target| target.host == host && files.contains(&&target.file))
+            .map(|target| target.name.as_str())
+            .collect()
+    }
+
+    fn targets_host(&self, host: &str) -> bool {
+        self.targets.iter().any(|target| target.host == host) || self.invalid.contains_key(host)
+    }
+}
+
+fn invalid_receipt(path: &Path, error: impl std::fmt::Display) -> Error {
+    Box::new(Refusal {
+        code: "invalid-receipt",
+        file: path.to_owned(),
+        reason: format!("suite receipt cannot be read for undo: {error}"),
+    })
+}
+
+fn scan_owned_receipts(directory: &Path) -> Result<OwnedReceipts> {
+    let unreadable = |error: std::io::Error| -> Error {
         format!(
             "read suite receipts {}: {error}; check its permissions and retry",
             directory.display()
         )
         .into()
     };
+    let mut scan = OwnedReceipts::default();
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new()));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
         Err(error) => return Err(unreadable(error)),
     };
-    let mut names = BTreeSet::new();
-    let mut invalid = InvalidReceipts::new();
     for entry in entries {
         let path = entry.map_err(unreadable)?.path();
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -459,7 +503,7 @@ fn owned_entry_names(
         if !file_name.starts_with("entry-") || !file_name.ends_with(".json") {
             continue;
         }
-        let parsed = std::fs::symlink_metadata(&path)
+        let target = std::fs::symlink_metadata(&path)
             .map_err(|error| error.to_string())
             .and_then(|metadata| {
                 if metadata.is_file() {
@@ -470,31 +514,33 @@ fn owned_entry_names(
             })
             .and_then(|()| std::fs::read(&path).map_err(|error| error.to_string()))
             .and_then(|bytes| {
-                serde_json::from_slice::<suite_hosts::receipt::Receipt>(&bytes)
+                serde_json::from_slice::<suite_hosts::receipt::Target>(&bytes)
                     .map_err(|error| error.to_string())
             });
-        let receipt = match parsed {
-            Ok(receipt) => receipt,
+        let target = match target {
+            Ok(target) => target,
             Err(error) => {
-                invalid.push((
-                    path.clone(),
-                    Box::new(Refusal {
-                        code: "invalid-receipt",
-                        file: path,
-                        reason: format!("suite receipt cannot be read for undo: {error}"),
-                    }),
-                ));
+                scan.unattributed
+                    .push((path.clone(), invalid_receipt(&path, error)));
                 continue;
             }
         };
-        if receipt.owner.as_deref() == Some(OWNER)
-            && receipt.target.host == host
-            && files.iter().any(|known| **known == receipt.target.file)
-        {
-            names.insert(receipt.target.name);
+        if target.host == "console" {
+            continue;
+        }
+        match suite_hosts::receipt::read_receipt(&path, &target) {
+            Ok((_, Some(receipt))) if receipt.owner.as_deref() == Some(OWNER) => {
+                scan.targets.push(receipt.target);
+            }
+            Ok(_) => {}
+            Err(error) => scan
+                .invalid
+                .entry(target.host.clone())
+                .or_default()
+                .push((path.clone(), invalid_receipt(&path, error))),
         }
     }
-    Ok((names.into_iter().collect(), invalid))
+    Ok(scan)
 }
 
 fn suite_path_error(
@@ -828,7 +874,15 @@ pub(super) fn refresh_console(
             ));
         }
         if let Err(error) = refresh {
-            warnings.push(format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display()));
+            let pending = error
+                .downcast_ref::<Refusal>()
+                .is_some_and(|refusal| refusal.code == "pending-operation");
+            warnings.push(if pending {
+                // An apply would refuse too; the reason names the recovery.
+                format!("{}: {error}", file.display())
+            } else {
+                format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display())
+            });
         }
     }
     warnings

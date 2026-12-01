@@ -1713,7 +1713,8 @@ fn undo_of_named_tools_leaves_other_owned_entries_alone() {
     let output = fixture.run(&["sync", "--hosts", "claude", "--undo", "--json"]);
     assert!(!output.status.success());
     let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let action = find(&refused, "claude", "*");
+    // A receipt without a readable target is reported once, outside any host.
+    let action = find(&refused, "receipts", "*");
     assert_eq!(action["code"], "invalid-receipt");
     assert_eq!(action["file"], broken.to_str().unwrap());
     fs::remove_file(&broken).unwrap();
@@ -1795,4 +1796,217 @@ console_plugin = { path = "plugin.js", api = 1 }
     let apply = fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
     assert_eq!(find(&apply, "console", "vmem")["change"], "add");
     assert!(manifest.exists());
+}
+
+fn two_tool_fixture() -> Fixture {
+    let catalog = format!(
+        "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    for id in ["fixture", "second"] {
+        fixture.stage(
+            id,
+            "1.0.0",
+            "exit 0",
+            Some(json!({"version": "1.0.0", "mcp": {"server": id}})),
+        );
+    }
+    fixture.checked(&["install", "--all", "--json"]);
+    fixture
+}
+
+#[test]
+fn undo_with_a_deactivated_tool_in_a_shared_file_restores_exact_bytes() {
+    for deactivated in ["fixture", "second"] {
+        let fixture = two_tool_fixture();
+        let files = [
+            (
+                fixture.home.join(".claude.json"),
+                "claude",
+                b"{ \"custom\": true }\r\n".as_slice(),
+            ),
+            (
+                fixture.home.join(".codex/config.toml"),
+                "codex",
+                b"# keep\r\ncustom = true\r\n".as_slice(),
+            ),
+        ];
+        for (file, _, bytes) in &files {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        fixture.checked(&["sync", "--hosts", "claude,codex", "--apply", "--json"]);
+        fs::remove_file(fixture.store.package_dir(deactivated).join("current")).unwrap();
+        let undo = fixture.checked(&["sync", "--hosts", "claude,codex", "--undo", "--json"]);
+        for (file, host, bytes) in &files {
+            assert_eq!(
+                fs::read(file).unwrap(),
+                *bytes,
+                "{deactivated} deactivated, {host}: {undo}"
+            );
+        }
+    }
+}
+
+fn interrupt_console_undo(fixture: &Fixture, slot: &str) -> PathBuf {
+    let manifest = fixture
+        ._temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("hub/console/plugins/{slot}.json"));
+    let target = Target {
+        host: "console".into(),
+        file: manifest.clone(),
+        name: slot.into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing console receipt");
+    };
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Undo,
+        start: suite_hosts::receipt::image_digest(&stored.after).unwrap(),
+        result: suite_hosts::receipt::image_digest(&stored.before).unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    manifest
+}
+
+#[test]
+fn a_pending_console_undo_is_reported_by_refresh_status_and_doctor() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fs::create_dir_all(fixture._temp.path().join("hub/console")).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "consolePlugin": {"path": "plugin.js", "api": 1}})),
+            |root| fs::write(root.join("plugin.js"), version).unwrap(),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
+    let manifest = interrupt_console_undo(&fixture, "fixture");
+    let undo = "asuite sync --hosts console --tools fixture --undo";
+
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    let updated = fixture.checked(&["update", "fixture", "--json"]);
+    let warning = updated["console_warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("interrupted undo") && warning.contains(undo),
+        "{warning}"
+    );
+    assert!(!manifest.exists());
+
+    for command in ["status", "doctor"] {
+        let report = fixture.checked(&[command, "--json"]);
+        let findings = report["findings"].as_array().unwrap();
+        let finding = findings
+            .iter()
+            .find(|finding| finding["code"] == "console-undo-pending")
+            .unwrap_or_else(|| panic!("{command}: {report}"));
+        assert_eq!(finding["repair"], undo);
+        assert!(
+            findings.iter().all(|finding| !finding["repair"]
+                .as_str()
+                .unwrap_or("")
+                .contains("console --tools fixture --apply")),
+            "{command}: {report}"
+        );
+    }
+    fixture.checked(&[
+        "sync", "--hosts", "console", "--tools", "fixture", "--undo", "--json",
+    ]);
+    let status = fixture.checked(&["status", "--json"]);
+    assert!(
+        status["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["code"] != "console-undo-pending")
+    );
+}
+
+#[test]
+fn default_sync_refuses_an_unreadable_config_root() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let locked = fixture.home.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env("CODEX_HOME", locked.join("codex"))
+        .args(["sync", "--json"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let action = find(&actions, "codex", "*");
+    assert_eq!(action["change"], "refused", "{actions}");
+    assert!(
+        action["reason"].as_str().unwrap().contains("permission"),
+        "{action}"
+    );
+}
+
+#[test]
+fn undo_attributes_invalid_receipts_and_visits_hosts_without_a_root() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    fs::write(&config, b"{ \"custom\": true }\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let root = fixture.home.join(".claude");
+    if root.exists() {
+        fs::remove_dir_all(&root).unwrap();
+    }
+    let receipts = fixture.store.home().join("receipts");
+    let garbage = receipts.join(format!("entry-{}.json", "0".repeat(64)));
+    fs::write(&garbage, "not json").unwrap();
+    let kimi_file = fixture.home.join(".kimi-code/mcp.json");
+    let invalid = receipts.join(format!("entry-{}.json", "1".repeat(64)));
+    fs::write(
+        &invalid,
+        json!({"version": 1, "host": "kimi", "file": kimi_file, "name": "x", "owner": null})
+            .to_string(),
+    )
+    .unwrap();
+
+    let output = fixture.run(&["sync", "--undo", "--json"]);
+    assert!(!output.status.success());
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let list = actions.as_array().unwrap();
+    let garbage_reports: Vec<_> = list
+        .iter()
+        .filter(|action| action["file"] == garbage.to_str().unwrap())
+        .collect();
+    assert_eq!(garbage_reports.len(), 1, "{actions}");
+    assert_eq!(garbage_reports[0]["target"], "receipts");
+    assert_eq!(garbage_reports[0]["code"], "invalid-receipt");
+    let kimi = list
+        .iter()
+        .find(|action| action["file"] == invalid.to_str().unwrap())
+        .unwrap_or_else(|| panic!("{actions}"));
+    assert_eq!(kimi["target"], "kimi");
+    assert_eq!(kimi["code"], "invalid-receipt");
+    assert_eq!(find(&actions, "claude", "fixture")["change"], "removed");
+    assert_eq!(fs::read(&config).unwrap(), b"{ \"custom\": true }\n");
 }

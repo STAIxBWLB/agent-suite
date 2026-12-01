@@ -1,0 +1,16 @@
+[
+  {
+    "cwd": "/first",
+    "env": {
+      "FIXTURE": "first"
+    },
+    "mode": "legacy"
+  },
+  {
+    "cwd": "/second",
+    "env": {
+      "FIXTURE": "second"
+    },
+    "mode": "stateless"
+  }
+]

@@ -1037,6 +1037,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "suite-mux"
+version = "0.1.1"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "suite-shim"
 version = "0.1.2"
 dependencies = [

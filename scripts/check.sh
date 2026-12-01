@@ -10,6 +10,7 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 scripts/check-crate-edges.sh
 scripts/check-vendor.sh
 scripts/check-transcripts.sh
+scripts/check-vendor-mcp-stdio.sh
 (
   cd contracts/cli-output
   find fixtures tokens -type f | LC_ALL=C sort > "$scratch/files"

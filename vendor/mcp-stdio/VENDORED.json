@@ -1,0 +1,12 @@
+{
+  "repository": "STAIxBWLB/mcp-stdio",
+  "tag": "v1.2.0",
+  "commit": "c0383627977a31b9dac21785c0883f8a093eb996",
+  "manifest": "SHA256SUMS",
+  "manifestSha256": "32a04f0a2588ee913cdae01f672f078ded1acf1d79aa848c551fc79c621cc1cc",
+  "fixtures": [
+    "fixtures/v1/socket/hello.jsonl",
+    "fixtures/v1/socket/two-sessions.json"
+  ],
+  "license": "LICENSE"
+}

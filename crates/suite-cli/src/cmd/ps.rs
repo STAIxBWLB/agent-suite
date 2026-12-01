@@ -3,7 +3,7 @@ use suite_catalog::Result;
 
 pub(super) fn run(context: &Context, json: bool) -> Result<()> {
     let paths = Paths::new()?;
-    let result = suite_supervisor::ps::process_table(&context.store, &paths.hub)?;
+    let result = suite_supervisor::ps::process_table(&context.store, &paths.hub, &context.catalog)?;
     if json {
         return write_json(&result);
     }

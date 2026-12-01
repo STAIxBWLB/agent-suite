@@ -41,7 +41,7 @@ pub(super) fn run(
         Err(error) => {
             eprintln!(
                 "{id} {version}: cannot load the MCP snapshot: {error}; relaying directly; recapture with `{}`",
-                recapture_command(id)
+                snapshot::recapture_command(id)
             );
             None
         }
@@ -66,7 +66,7 @@ pub(super) fn run(
         let current = activate::pointer(store, id, "current").ok().flatten();
         let next_step = match current {
             Some(current) if current == version => {
-                format!("recapture with `{}`", recapture_command(id))
+                format!("recapture with `{}`", snapshot::recapture_command(id))
             }
             Some(current) => format!("restart the session to use current {id} {current}"),
             None => "check the active version with `asuite list` before restarting the session"
@@ -107,8 +107,4 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
             );
         }
     }
-}
-
-fn recapture_command(id: &str) -> String {
-    format!("asuite sync --tools {id} --apply")
 }

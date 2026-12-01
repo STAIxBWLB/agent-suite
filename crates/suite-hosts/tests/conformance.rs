@@ -185,6 +185,7 @@ fn tagged_package_cases_replay_exact_bytes_and_modes() {
                         "{id}: {error}"
                     );
                     assert_unchanged();
+                    assert_no_config_lock(&file);
                 };
                 assert_refusal(&paths, "suite-managed");
                 assert_eq!(fs::read(&suite_file).unwrap(), suite_bytes);
@@ -233,6 +234,74 @@ fn tagged_package_cases_replay_exact_bytes_and_modes() {
                 .unwrap_or_else(|err| panic!("{id}: {err}"));
             assert_snapshot(&case["afterUndo"]);
             assert!(!receipt_file.exists(), "{id}");
+        }
+    }
+}
+
+fn assert_no_config_lock(config: &Path) {
+    let mut sentinel = config.as_os_str().to_owned();
+    sentinel.push(".agent-hosts.lock");
+    assert_eq!(
+        fs::symlink_metadata(sentinel).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn undo_rejects_invalid_owner_before_receipt_lookup() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let variables = Environment::new();
+    let paths = resolve_host_paths(
+        &HostEnvironment {
+            home: &home,
+            variables: &variables,
+        },
+        &ResolveOptions::default(),
+    )
+    .unwrap();
+    let directory = home.join("caller-receipts");
+    let config = &paths.paths["copilot"][0];
+    write(config, "{}", 0o600);
+    let oversized = "a".repeat(257);
+    for receipt_exists in [false, true] {
+        if receipt_exists {
+            let plan = plan_entry(
+                &paths,
+                "copilot",
+                "managed",
+                Some(serde_json::json!({"command": "fixture"})),
+                Some("caller"),
+            )
+            .unwrap();
+            apply_entry(&plan, &directory, &variables).unwrap();
+        }
+        let target = Target {
+            host: "copilot".into(),
+            file: config.clone(),
+            name: "managed".into(),
+        };
+        let receipt = receipt_path(&directory, &target).unwrap();
+        let before_config = fs::read(config).unwrap();
+        let before_receipt = fs::read(&receipt).ok();
+        assert_eq!(before_receipt.is_some(), receipt_exists);
+        for owner in [
+            "",
+            "bad
+owner",
+            oversized.as_str(),
+        ] {
+            let error = undo_entry(&paths, "copilot", "managed", &directory, Some(owner))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.downcast_ref::<Refusal>().unwrap().code,
+                "invalid-entry"
+            );
+            assert_eq!(fs::read(config).unwrap(), before_config);
+            assert_eq!(fs::read(&receipt).ok(), before_receipt);
+            assert_eq!(directory.exists(), receipt_exists);
+            assert_no_config_lock(config);
         }
     }
 }

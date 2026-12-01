@@ -1001,6 +1001,26 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
     assert_eq!(ps["layers"].as_array().unwrap().len(), 8);
     assert_eq!(home_snapshot(fixture._temp.path()), before);
 
+    let mut wrong_tool: serde_json::Value =
+        serde_json::from_slice(&fs::read(&console).unwrap()).unwrap();
+    wrong_tool["tool"] = json!("different-tool");
+    fs::write(&console, serde_json::to_vec(&wrong_tool).unwrap()).unwrap();
+    let report = fixture.checked(&["status", "--json"]);
+    assert_eq!(
+        report["tools"][0]["console"]["state"],
+        "console-tool-slot-mismatch"
+    );
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "console-tool-slot-mismatch")
+        .unwrap();
+    assert_eq!(
+        finding["repair"],
+        format!("ls -ld -- '{}'", console.canonicalize().unwrap().display())
+    );
+
     fs::write(&console, b"invalid console manifest").unwrap();
     let snapshot = home_snapshot(fixture._temp.path());
     let doctor = fixture.checked(&["doctor", "--json"]);
@@ -1426,4 +1446,70 @@ fn blocks_identifies_missing_and_oversized_assets() {
     let large = fixture.run(&["blocks", "--json"]);
     assert!(!large.status.success());
     assert!(String::from_utf8_lossy(&large.stderr).contains("exceeds 1 MiB"));
+}
+
+#[test]
+fn supervisor_reports_unreadable_receipt_directory_without_aborting() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let receipts = fixture.store.home().join("receipts");
+    fs::write(&receipts, "not a directory").unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    for command in ["status", "doctor"] {
+        let report = fixture.checked(&[command, "--json"]);
+        let finding = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "host-receipts-unreadable")
+            .unwrap();
+        assert_eq!(
+            finding["repair"],
+            format!("ls -ld -- '{}'", receipts.display())
+        );
+    }
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+}
+
+#[test]
+fn supervisor_user_scope_repair_does_not_add_workspace() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}
+",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--json"]);
+    let variables = suite_hosts::paths::Environment::new();
+    let paths = suite_hosts::paths::resolve_host_paths(
+        &suite_hosts::paths::HostEnvironment {
+            home: &fixture.home,
+            variables: &variables,
+        },
+        &suite_hosts::paths::ResolveOptions::default(),
+    )
+    .unwrap();
+    let target = &paths.paths["kimi"][0];
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(
+        target,
+        br#"{"mcpServers":{"fixture":{"command":"old","args":["mcp"]}}}"#,
+    )
+    .unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    let repair = status["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "host-entry-skew")
+        .unwrap();
+    assert_eq!(
+        repair["repair"],
+        "asuite sync --hosts kimi --tools fixture --apply"
+    );
+    fixture.checked(&[
+        "sync", "--hosts", "kimi", "--tools", "fixture", "--apply", "--json",
+    ]);
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(status["tools"][0]["hosts"][0]["state"], "aligned");
 }

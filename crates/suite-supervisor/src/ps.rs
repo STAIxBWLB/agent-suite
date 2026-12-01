@@ -57,13 +57,12 @@ pub struct ProcessInfo {
     pub sockets_or_ports: Vec<String>,
 }
 
-pub fn process_table(store: &Store, hub_home: &Path) -> Result<ProcessReport> {
+pub fn process_table(store: &Store, hub_home: &Path, catalog: &Catalog) -> Result<ProcessReport> {
     let inspect = || -> Result<ProcessReport> {
         let (records, denied_pids) = collect_processes()?;
-        let catalog = Catalog::load(store.home())?;
         let mut report =
-            process_table_from(store.home(), hub_home, &catalog, &records, &denied_pids);
-        attach_socket_endpoints(&mut report)?;
+            process_table_from(store.home(), hub_home, catalog, &records, &denied_pids);
+        attach_socket_endpoints(&mut report);
         Ok(report)
     };
     inspect().map_err(|error| {
@@ -88,7 +87,7 @@ pub fn process_table_from(
             .collect(),
         warnings: denied_pids
             .iter()
-            .map(|pid| format!("Skipped own-UID process {pid}: permission denied"))
+            .map(|pid| format!("Skipped process {pid}: permission denied"))
             .collect(),
     };
 
@@ -208,34 +207,14 @@ fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
                         .split_first()
                         .map(|(script, args)| (script.as_str(), args));
                 }
-                "run"
-                | "--smol"
-                | "--bun"
-                | "--no-warnings"
-                | "--enable-source-maps"
-                | "--no-enable-source-maps"
-                | "--experimental-strip-types" => args = remaining,
+                "run" => args = remaining,
                 "--cwd" | "--preload" | "-r" | "--require" | "--import" | "--loader"
                 | "--env-file" | "--config" => {
                     let (_, tail) = remaining.split_first()?;
                     args = tail;
                 }
-                option if option.starts_with('-') => {
-                    let (name, _) = option.split_once('=')?;
-                    if !matches!(
-                        name,
-                        "--cwd"
-                            | "--preload"
-                            | "--require"
-                            | "--import"
-                            | "--loader"
-                            | "--env-file"
-                            | "--config"
-                    ) {
-                        return None;
-                    }
-                    args = remaining;
-                }
+                "-e" | "--eval" | "-p" | "--print" => return None,
+                option if option.starts_with('-') => args = remaining,
                 _ => return Some((argument.as_str(), remaining)),
             }
         }
@@ -243,8 +222,18 @@ fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
     Some((executable, args))
 }
 
+fn strip_launch_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let found = path.strip_prefix(root).ok();
+    #[cfg(target_os = "macos")]
+    let found = found.or_else(|| {
+        let alias = suite_catalog::process::macos_private_path_alias(root)?;
+        path.strip_prefix(alias).ok()
+    });
+    found
+}
+
 fn hub_release_script(program: &Path, root: &Path) -> bool {
-    let Ok(relative) = program.strip_prefix(root) else {
+    let Some(relative) = strip_launch_root(program, root) else {
         return false;
     };
     // Preserved sources can sit directly under releases or under a version.
@@ -262,7 +251,7 @@ fn console_program(program: &str, roots: &LaunchRoots) -> bool {
         return true;
     }
     let path = Path::new(program);
-    if let Ok(relative) = path.strip_prefix(&roots.console) {
+    if let Some(relative) = strip_launch_root(path, &roots.console) {
         let mut components = relative.iter();
         return components.next().is_some() && components.eq(["bin", "acon.js"]);
     }
@@ -271,18 +260,36 @@ fn console_program(program: &str, roots: &LaunchRoots) -> bool {
 
 fn ahub_program(program: &str, roots: &LaunchRoots) -> bool {
     matches!(path_basename(program), "ahub" | "agent-hub")
-        || Path::new(program).starts_with(roots.packages.join("ahub"))
+        || strip_launch_root(Path::new(program), &roots.packages.join("ahub")).is_some()
         || package_argument(program, "@staix/agent-hub")
         || hub_release_script(Path::new(program), &roots.releases)
 }
 
+fn ahub_subcommand(mut args: &[String]) -> Option<&str> {
+    loop {
+        let (argument, remaining) = args.split_first()?;
+        match argument.as_str() {
+            "--project" => {
+                let (project, tail) = remaining.split_first()?;
+                if project.starts_with("--") {
+                    return None;
+                }
+                args = tail;
+            }
+            "--live-test" => args = remaining,
+            command => return Some(command),
+        }
+    }
+}
+
 fn is_ahub_project_daemon(argv: &[String], roots: &LaunchRoots) -> bool {
     launch_target(argv).is_some_and(|(program, args)| {
-        ahub_program(program, roots)
+        let normalized = normalize_program(program);
+        (ahub_program(program, roots) || ahub_program(&normalized, roots))
             && args
                 .windows(2)
                 .any(|pair| pair[0] == "--project" && !pair[1].starts_with('-'))
-            && args.iter().any(|arg| arg == "daemon")
+            && ahub_subcommand(args) == Some("daemon")
     })
 }
 
@@ -296,12 +303,13 @@ fn classify(
     let (program, args) = launch_target(&record.argv)?;
     let executable = path_basename(program);
     let has_arg = |value: &str| args.iter().any(|argument| argument == value);
-    let path = Path::new(program);
+    let normalized = normalize_program(program);
+    let path = Path::new(normalized.as_ref());
 
     if executable == "asuite" && args.first().is_some_and(|arg| arg == "mcp-shim") {
         return Some(6);
     }
-    if console_program(program, roots) {
+    if console_program(program, roots) || console_program(&normalized, roots) {
         return Some(7);
     }
     if hub_daemons.contains(&record.pid) {
@@ -317,25 +325,33 @@ fn classify(
         return Some(3);
     }
     if has_arg("mcp")
-        && (path.starts_with(&roots.packages)
+        && (strip_launch_root(Path::new(program), &roots.packages).is_some()
+            || strip_launch_root(path, &roots.packages).is_some()
             || tools.iter().any(|tool| {
                 tool.binaries.contains(executable) || package_argument(program, tool.source)
             }))
     {
         return Some(2);
     }
-    if ahub_program(program, roots) {
-        if has_arg("up") {
-            return Some(4);
-        }
-        if args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "claude" | "codex" | "jcode"))
-        {
-            return Some(5);
-        }
+    if ahub_program(program, roots) || ahub_program(&normalized, roots) {
+        return match ahub_subcommand(args) {
+            Some("up") => Some(4),
+            Some("claude" | "codex" | "jcode") => Some(5),
+            _ => None,
+        };
     }
     None
+}
+
+fn normalize_program(program: &str) -> std::borrow::Cow<'_, str> {
+    let path = Path::new(program);
+    if path.is_absolute()
+        && let Ok(canonical) = path.canonicalize()
+        && let Ok(canonical) = canonical.into_os_string().into_string()
+    {
+        return canonical.into();
+    }
+    program.into()
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -345,62 +361,74 @@ fn normalize(path: &Path) -> PathBuf {
     }
 }
 
-fn attach_socket_endpoints(report: &mut ProcessReport) -> Result<()> {
+fn attach_socket_endpoints(report: &mut ProcessReport) {
     let pids = report
         .layers
         .iter()
         .flat_map(|layer| layer.processes.iter().map(|process| process.pid))
         .collect::<Vec<_>>();
     #[cfg(target_os = "linux")]
-    let (sockets, denied) = {
-        let names = linux_socket_names()?;
-        let mut sockets = BTreeMap::new();
-        let mut denied = Vec::new();
-        for pid in &pids {
-            match linux_process_sockets(*pid, &names) {
-                Ok(Some(found)) => {
-                    sockets.insert(*pid, found);
-                }
-                Ok(None) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    denied.push(*pid)
-                }
-                Err(error) => return Err(format!("inspect process {pid} sockets: {error}").into()),
-            }
-        }
-        (sockets, denied)
+    let endpoints = {
+        let names = linux_socket_names();
+        pids.iter()
+            .map(|pid| {
+                let result = match &names {
+                    Ok(names) => {
+                        linux_process_sockets(*pid, names).map_err(|error| error.to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                (*pid, result)
+            })
+            .collect::<BTreeMap<_, _>>()
     };
     #[cfg(target_os = "macos")]
-    let (sockets, denied) = macos_socket_names(&pids)?;
-    for layer in &mut report.layers {
-        let mut retained = Vec::with_capacity(layer.processes.len());
-        for mut process in std::mem::take(&mut layer.processes) {
-            if denied.contains(&process.pid) {
-                layer.rss_bytes = layer.rss_bytes.saturating_sub(process.rss_bytes);
-                layer.count = layer.count.saturating_sub(1);
-                continue;
+    let endpoints = {
+        let result = macos_socket_names(&pids);
+        pids.iter()
+            .map(|pid| {
+                let endpoints = match &result {
+                    Ok((_, denied)) if denied.contains(pid) => Err("permission denied".to_owned()),
+                    Ok((sockets, _)) => Ok(sockets.get(pid).cloned().unwrap_or_default()),
+                    Err(error) => Err(error.to_string()),
+                };
+                (*pid, endpoints)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    apply_socket_endpoints(report, endpoints);
+}
+
+fn apply_socket_endpoints(
+    report: &mut ProcessReport,
+    endpoints: BTreeMap<u32, std::result::Result<Vec<String>, String>>,
+) {
+    for process in report
+        .layers
+        .iter_mut()
+        .flat_map(|layer| &mut layer.processes)
+    {
+        match endpoints.get(&process.pid) {
+            Some(Ok(names)) => process.sockets_or_ports.clone_from(names),
+            Some(Err(error)) => {
+                process.sockets_or_ports = vec!["unknown".into()];
+                report.warnings.push(format!(
+                    "Process {}: socket endpoints unknown: {error}",
+                    process.pid
+                ));
             }
-            if let Some(names) = sockets.get(&process.pid) {
-                process.sockets_or_ports = names.clone();
-            }
-            retained.push(process);
+            None => {}
         }
-        layer.processes = retained;
     }
-    report.warnings.extend(denied.iter().map(|pid| {
-        format!("Skipped own-UID process {pid}: permission denied reading socket endpoints")
-    }));
     report.warnings.sort();
     report.warnings.dedup();
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn linux_process_sockets(
     pid: u32,
     socket_names: &BTreeMap<String, String>,
-) -> std::io::Result<Option<Vec<String>>> {
+) -> std::io::Result<Vec<String>> {
     let directory = Path::new("/proc").join(pid.to_string()).join("fd");
     let mut sockets = BTreeSet::new();
     for fd in fs::read_dir(directory)? {
@@ -420,13 +448,11 @@ fn linux_process_sockets(
             Err(error) => return Err(error),
         }
     }
-    Ok(Some(sockets.into_iter().collect()))
+    Ok(sockets.into_iter().collect())
 }
 
 #[cfg(target_os = "linux")]
 fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
-    use std::os::unix::fs::MetadataExt;
-
     let mut records = Vec::new();
     let mut denied = Vec::new();
     let own_uid = suite_catalog::process::invoking_uid();
@@ -443,14 +469,7 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                let uid = fs::metadata(entry.path())
-                    .map(|metadata| metadata.uid())
-                    .ok();
-                if uid == Some(own_uid) {
-                    denied.push(pid);
-                } else {
-                    return Err(format!("inspect process {pid}: {error}").into());
-                }
+                denied.push(pid);
             }
             Err(error) => return Err(format!("inspect process {pid}: {error}").into()),
         }
@@ -477,8 +496,12 @@ fn linux_record(path: &Path, pid: u32) -> std::io::Result<ProcessRecord> {
         .unwrap_or_default()
         .saturating_mul(1024);
     let stat = fs::read_to_string(path.join("stat"))?;
+    let open = stat
+        .find('(')
+        .ok_or_else(|| std::io::Error::other("malformed process stat"))?;
     let close = stat
         .rfind(')')
+        .filter(|close| *close > open)
         .ok_or_else(|| std::io::Error::other("malformed process stat"))?;
     let fields = stat[close + 1..].split_whitespace().collect::<Vec<_>>();
     let ppid = fields
@@ -488,7 +511,7 @@ fn linux_record(path: &Path, pid: u32) -> std::io::Result<ProcessRecord> {
         .map_err(std::io::Error::other)?;
     let raw = fs::read(path.join("cmdline"))?;
     let argv = if raw.is_empty() {
-        vec![stat[..stat.find('(').unwrap_or_default()].trim().to_owned()]
+        vec![stat[open + 1..close].to_owned()]
     } else {
         raw.split(|byte| *byte == 0)
             .filter(|part| !part.is_empty())
@@ -704,7 +727,7 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessRecord, parse_macos_ps_row, process_table_from};
+    use super::{ProcessRecord, apply_socket_endpoints, parse_macos_ps_row, process_table_from};
     use std::path::Path;
     use suite_catalog::catalog::Catalog;
 
@@ -722,6 +745,106 @@ mod tests {
         assert_eq!(records[0].pid, 42);
         assert_eq!(records[0].uid, 501);
         assert_eq!(records[0].rss_bytes, 128 * 1024);
+    }
+
+    #[test]
+    fn macos_ps_validates_only_own_process_fields_and_accepts_both_uid_spellings() {
+        let signed = "bad 1 -2 bad nobody";
+        let unsigned = "bad 1 4294967294 bad nobody";
+        for row in [signed, unsigned] {
+            assert!(parse_macos_ps_row(row, 1, 501).unwrap().is_none());
+            assert!(
+                parse_macos_ps_row(row, 1, u32::MAX - 1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid PID")
+            );
+        }
+        let own = parse_macos_ps_row("12 1 501 bad own", 1, 501).unwrap_err();
+        assert!(own.to_string().contains("invalid RSS"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_linux_cmdline_falls_back_to_stat_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("status"),
+            "Uid: 501
+VmRSS: 2 kB
+",
+        )
+        .unwrap();
+        std::fs::write(root.join("stat"), "42 (name with ) spaces) S 1").unwrap();
+        std::fs::write(root.join("cmdline"), "").unwrap();
+        assert_eq!(
+            super::linux_record(root, 42).unwrap().argv,
+            ["name with ) spaces"]
+        );
+    }
+
+    #[test]
+    fn launch_classification_normalizes_symlinks_and_uses_command_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let hub = temp.path().join("hub");
+        let script = hub.join("releases/source-abc/src/cli/main.ts");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&hub, &alias).unwrap();
+        let aliased = alias.join("releases/source-abc/src/cli/main.ts");
+        let program = aliased.to_str().unwrap();
+        let records = [
+            fixture_record(
+                10,
+                1,
+                100,
+                &[
+                    "node",
+                    "--inspect",
+                    "--max-old-space-size=4096",
+                    program,
+                    "--project",
+                    "/repo",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(11, 10, 200, &["codex", "app-server"], &[]),
+            fixture_record(
+                12,
+                1,
+                300,
+                &["bun", "--hot", program, "--project", "/repo", "up"],
+                &[],
+            ),
+            fixture_record(13, 1, 400, &["bun", program, "--live-test", "claude"], &[]),
+            fixture_record(14, 1, 500, &["ahub", "send", "--to", "codex"], &[]),
+            fixture_record(15, 1, 600, &["ahub", "send", "--text", "up"], &[]),
+        ];
+        let catalog = Catalog::parse(
+            "version = 1
+[[tools]]
+id = 'ahub'
+kind = 'npm'
+source = '@staix/agent-hub'
+pin = '0.50.0'
+binaries = ['ahub']",
+        )
+        .unwrap();
+        let mut report = process_table_from(Path::new("/suite"), &hub, &catalog, &records, &[]);
+        apply_socket_endpoints(&mut report, [(10, Err("permission denied".into()))].into());
+        for (layer, pid, rss) in [(0, 10, 100), (1, 11, 200), (4, 12, 300), (5, 13, 400)] {
+            let layer = &report.layers[layer];
+            assert_eq!(
+                (layer.count, layer.rss_bytes, layer.processes[0].pid),
+                (1, rss, pid)
+            );
+        }
+        assert_eq!(report.layers[0].processes[0].sockets_or_ports, ["unknown"]);
+        assert_eq!(report.layers[0].processes[0].argv[3], program);
+        assert!(report.warnings[0].contains("socket endpoints unknown"));
     }
 
     #[test]
@@ -952,10 +1075,7 @@ binaries = ["amem"]
                 .collect::<Vec<_>>(),
             [420, 630, 400, 500, 600, 1470, 100, 800]
         );
-        assert_eq!(
-            report.warnings,
-            ["Skipped own-UID process 99: permission denied"]
-        );
+        assert_eq!(report.warnings, ["Skipped process 99: permission denied"]);
         assert_eq!(
             report.layers[6].processes[0].sockets_or_ports,
             ["unix:/tmp/shim.sock"]

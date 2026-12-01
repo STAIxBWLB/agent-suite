@@ -156,9 +156,9 @@ pub fn status(
             }
             for receipt in receipts
                 .iter()
-                .filter(|receipt| receipt.target.name == mcp.server)
+                .filter(|(_, receipt)| receipt.target.name == mcp.server)
             {
-                let target = &receipt.target;
+                let target = &receipt.1.target;
                 targets.insert(
                     (target.host.clone(), target.file.clone()),
                     (target.clone(), Some(receipt)),
@@ -214,7 +214,7 @@ pub fn status(
     Ok(Status { tools, findings })
 }
 
-fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<Receipt>> {
+fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<(PathBuf, Receipt)>> {
     let files = match fs::read_dir(store.home().join("receipts")) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -245,7 +245,7 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<Rece
                 .filter(|receipt| receipt.owner.as_deref() == Some("asuite")))
         };
         match read() {
-            Ok(Some(receipt)) => receipts.push(receipt),
+            Ok(Some(receipt)) => receipts.push((path, receipt)),
             Ok(None) => {}
             Err(error) => findings.push(finding(
                 "host-receipt-invalid",
@@ -262,7 +262,7 @@ fn host_alignment(
     tool: &Tool,
     active: bool,
     target: &Target,
-    receipt: Option<&Receipt>,
+    receipt: Option<&(PathBuf, Receipt)>,
     findings: &mut Vec<Finding>,
 ) -> Option<Alignment> {
     let file = &target.file;
@@ -271,7 +271,7 @@ fn host_alignment(
         if !active {
             return Ok(actual.is_some().then_some("host-tool-no-active-version"));
         }
-        if let Some(receipt) = receipt
+        if let Some((_, receipt)) = receipt
             && inspect_entry(target, Some(&receipt.after))? != actual
         {
             return Ok(Some("host-entry-drift"));
@@ -335,7 +335,15 @@ fn host_alignment(
             ),
             format!("asuite install {}", tool.id),
         ));
-    } else if matches!(state, "host-entry-drift" | "host-entry-skew") {
+    } else if state == "host-entry-drift"
+        && let Some((receipt_path, _)) = receipt
+    {
+        findings.push(finding(
+            state,
+            format!("{} {} entry in {} differs from its receipt. Compare the files and reconcile the managed entry before syncing again.", tool.id, target.host, file.display()),
+            format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
+        ));
+    } else if state == "host-entry-skew" {
         let workspace = TABLE.hosts[&target.host]
             .files
             .iter()
@@ -348,19 +356,9 @@ fn host_alignment(
             .map_or_else(String::new, |workspace| {
                 format!(" --workspace {}", shell_quote(workspace))
             });
-        let prerequisite = if state == "host-entry-drift" {
-            ". Restore the managed entry to its recorded value before applying the repair"
-        } else {
-            ""
-        };
         findings.push(finding(
             state,
-            format!(
-                "{} {} entry in {}{prerequisite}",
-                tool.id,
-                target.host,
-                file.display()
-            ),
+            format!("{} {} entry in {}", tool.id, target.host, file.display()),
             format!(
                 "asuite sync --hosts {} --tools {}{workspace} --apply",
                 target.host, tool.id

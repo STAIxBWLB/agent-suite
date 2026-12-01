@@ -578,6 +578,7 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
             )
             .into());
         }
+        // ponytail: macOS ps flattens argv, so this cannot recover spaces inside an operand.
         let argv = fields[4..]
             .iter()
             .map(|field| (*field).to_owned())

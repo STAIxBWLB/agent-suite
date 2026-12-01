@@ -1,8 +1,5 @@
 use super::{Context, doctor, print_report, report, sync, write_json};
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use suite_catalog::Result;
 use suite_hosts::paths::{Environment, HostEnvironment};
 
@@ -14,8 +11,8 @@ pub(super) struct Paths {
 
 impl Paths {
     pub fn new() -> Result<Self> {
-        let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
         let variables = sync::environment();
+        let home = sync::canonical_home(&variables)?;
         let hub = variables
             .get("AGENTHUB_HOME")
             .map(|value| value.trim())

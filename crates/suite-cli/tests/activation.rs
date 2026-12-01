@@ -1061,6 +1061,65 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
 }
 
 #[test]
+fn supervisor_inspects_drift_once_with_a_symlinked_home() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    let receipt = receipt_path(
+        &fixture.store.home().join("receipts"),
+        &Target {
+            host: "claude".into(),
+            file: config.clone(),
+            name: "fixture".into(),
+        },
+    )
+    .unwrap();
+    let alias = fixture._temp.path().join("home-link");
+    symlink(&fixture.home, &alias).unwrap();
+    fs::write(&config, br#"{"mcpServers":{}}"#).unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    for command in ["status", "doctor"] {
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("HOME", &alias)
+            .args([command, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        let drift: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding["code"] == "host-entry-drift")
+            .collect();
+        assert_eq!(drift.len(), 1);
+        assert_eq!(
+            drift[0]["repair"],
+            format!("ls -ld -- '{}' '{}'", config.display(), receipt.display())
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding["code"] != "host-entry-unreadable")
+        );
+        if command == "status" {
+            assert_eq!(report["tools"][0]["hosts"].as_array().unwrap().len(), 1);
+        }
+    }
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+}
+
+#[test]
 fn supervisor_reports_the_install_step_for_a_host_entry_without_active_tool() {
     let catalog = format!(
         "{}mcp = {{ server = \"fixture\" }}\n",

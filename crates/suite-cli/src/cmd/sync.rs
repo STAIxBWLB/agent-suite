@@ -93,15 +93,20 @@ pub(super) fn environment() -> Environment {
         .collect()
 }
 
-pub(super) fn run(context: &Context, options: Options) -> Result<()> {
-    let variables = environment();
+pub(super) fn canonical_home(variables: &Environment) -> Result<PathBuf> {
     let home = PathBuf::from(variables.get("HOME").ok_or("HOME is not set")?);
-    let home = home.canonicalize().map_err(|error| {
+    home.canonicalize().map_err(|error| {
         format!(
             "resolve HOME {}: {error}; set HOME to an existing directory",
             home.display()
         )
-    })?;
+        .into()
+    })
+}
+
+pub(super) fn run(context: &Context, options: Options) -> Result<()> {
+    let variables = environment();
+    let home = canonical_home(&variables)?;
     let environment = HostEnvironment {
         home: &home,
         variables: &variables,

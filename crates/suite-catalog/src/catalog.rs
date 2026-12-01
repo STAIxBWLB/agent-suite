@@ -36,9 +36,24 @@ pub struct Tool {
     pub console_api: Option<u32>,
     #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub idle_stop: bool,
+    #[serde(default = "shim_enabled")]
+    pub shim: bool,
     pub instruction_block: Option<String>,
     #[serde(default)]
     pub requires: Vec<Requirement>,
+}
+
+impl Tool {
+    pub fn uses_mcp_shim(&self) -> bool {
+        // Existing catalog overrides can predate the bundled channel-bridge opt-out.
+        self.shim && self.id != "ahub"
+    }
+}
+
+const fn shim_enabled() -> bool {
+    true
 }
 
 impl Catalog {
@@ -86,6 +101,13 @@ impl Catalog {
             {
                 return Err(format!("invalid or duplicate binary in {}", tool.id).into());
             }
+            if tool.id != "asuite" && tool.binaries.iter().any(|name| name == "asuite") {
+                return Err(format!(
+                    "binary asuite is reserved for the suite launcher, not {}",
+                    tool.id
+                )
+                .into());
+            }
             crate::manifest::validate_metadata(
                 &tool.skills,
                 tool.console_plugin.as_ref(),
@@ -122,9 +144,21 @@ mod tests {
     #[test]
     fn default_catalog_has_unique_tools_and_binaries() {
         let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+        assert!(!catalog.get("ahub").unwrap().shim);
+        assert!(catalog.get("amem").unwrap().shim);
         assert_eq!(catalog.get("ahub").unwrap().kind, Kind::Npm);
         assert_eq!(catalog.get("ahwp").unwrap().kind, Kind::Release);
         assert_eq!(catalog.get("acon").unwrap().console_api, Some(1));
+        assert!(!catalog.get("ahub").unwrap().idle_stop);
+        let with_idle_stop =
+            DEFAULT_CATALOG.replace("id = \"ahub\"", "id = \"ahub\"\nidle_stop = true");
+        assert!(
+            Catalog::parse(&with_idle_stop)
+                .unwrap()
+                .get("ahub")
+                .unwrap()
+                .idle_stop
+        );
     }
 
     #[test]
@@ -135,5 +169,9 @@ mod tests {
         ] {
             assert!(Catalog::parse(&input).is_err());
         }
+        assert!(Catalog::parse(
+            "version = 1\n[[tools]]\nid = \"other\"\nkind = \"release\"\nsource = \"org/tool\"\nbinaries = [\"asuite\"]\n"
+        )
+        .is_err());
     }
 }

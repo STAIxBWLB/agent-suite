@@ -1,0 +1,53 @@
+name: MCP shim benchmark
+on:
+  pull_request:
+    paths:
+      - .github/workflows/mcp-shim-bench.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/suite-shim/**
+      - crates/suite-cli/src/**
+      - crates/suite-cli/examples/shim-bench-fixture.rs
+      - crates/suite-catalog/src/**
+      - scripts/bench-mcp-shim.py
+      - tests/transcripts/benchmark-backend.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: cargo fetch --locked
+      - run: cargo build --release --locked --offline -p suite-cli --bin asuite --example shim-bench-fixture
+      - name: Measure the installed shim in an isolated suite home
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          export HOME="$scratch/home" AGENT_SUITE_HOME="$scratch/suite" AGENTHUB_HOME="$scratch/hub"
+          mkdir -p "$HOME" "$AGENTHUB_HOME"
+          target/release/examples/shim-bench-fixture "$AGENT_SUITE_HOME"
+          target/release/asuite install bench
+          export ASUITE_BENCH_BACKEND_MARKER="$scratch/backend-started"
+          python3 scripts/bench-mcp-shim.py target/release/asuite bench --output mcp-shim-benchmark.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mcp-shim-${{ matrix.platform }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: mcp-shim-benchmark.json

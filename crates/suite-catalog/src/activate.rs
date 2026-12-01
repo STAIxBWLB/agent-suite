@@ -132,7 +132,6 @@ pub fn activate(
         Err(error) => (process::leases(store)?, Some(error.to_string())),
     };
     let bin = store.home().join("bin");
-    fs::create_dir_all(&bin)?;
     provision_launcher(&bin, executable)?;
     let mut preserved_links = Vec::new();
     for id in candidates.keys() {
@@ -239,13 +238,15 @@ fn write_pointer(directory: &Path, name: &str, version: Option<&Version>) -> Res
     Ok(())
 }
 
-fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
+pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
+    fs::create_dir_all(bin)?;
     let destination = bin.join(LAUNCHER);
+    let mut installed = false;
     match fs::symlink_metadata(&destination) {
         Ok(metadata)
             if metadata.is_file() && file_digest(&destination)? == file_digest(executable)? =>
         {
-            return Ok(());
+            installed = true;
         }
         Ok(metadata) if !metadata.is_file() => {
             return Err(format!("unsafe launcher file {}", destination.display()).into());
@@ -254,13 +255,18 @@ fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let temporary = Builder::new().prefix(".launcher-").tempfile_in(bin)?;
-    fs::copy(executable, temporary.path())?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(destination)?;
+    if !installed {
+        let temporary = Builder::new().prefix(".launcher-").tempfile_in(bin)?;
+        fs::copy(executable, temporary.path())?;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(destination)?;
+    }
+    if !link(&bin.join("asuite"), Path::new(LAUNCHER), false)? {
+        return Err(format!("foreign suite launcher {}", bin.join("asuite").display()).into());
+    }
     Ok(())
 }
 

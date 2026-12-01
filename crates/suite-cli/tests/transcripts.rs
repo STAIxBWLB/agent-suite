@@ -1,0 +1,437 @@
+use semver::Version;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+use suite_catalog::{
+    catalog::Catalog,
+    manifest::Manifest,
+    store::{StagedPackage, Store},
+};
+use tempfile::TempDir;
+
+const VERSION: &str = "1.0.0";
+const FIXTURES: &str = "../../tests/transcripts/v1";
+
+struct InstalledFixture {
+    _temp: TempDir,
+    home: PathBuf,
+    suite: PathBuf,
+    id: String,
+}
+
+impl InstalledFixture {
+    fn new(
+        id: &str,
+        server_name: &str,
+        initialize: Value,
+        tools: Value,
+        server_discover: Value,
+        stateless_tools: Value,
+    ) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let suite = temp.path().join("suite");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&suite).unwrap();
+        fs::set_permissions(&suite, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            suite.join("catalog.toml"),
+            format!(
+                "version = 1\n\n[[tools]]\nid = \"{id}\"\nkind = \"release\"\nsource = \"fixture/{id}\"\npin = \"{VERSION}\"\nbinaries = [\"{id}\"]\nmcp = {{ server = \"{id}\" }}\n"
+            ),
+        )
+        .unwrap();
+
+        let store = Store::new(&suite);
+        let catalog = Catalog::load(&suite).unwrap();
+        let tool = catalog.get(id).unwrap();
+        let version = Version::parse(VERSION).unwrap();
+        let backend = include_str!("../../../tests/transcripts/replay-backend.py");
+        let default_config = json!({
+            "initialize": initialize,
+            "tools": tools,
+            "serverDiscover": server_discover,
+            "statelessTools": stateless_tools,
+            "serverInfo": { "name": server_name, "version": "fixture" },
+            "expected": []
+        });
+        let manifest = Manifest::parse(
+            &serde_json::to_vec(&json!({
+                "version": VERSION,
+                "mcp": { "server": id, "tools": [] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        store
+            .install_staged(tool, &version, |root| {
+                let program = root.join("server.py");
+                fs::write(&program, backend)?;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+                fs::write(
+                    root.join("server.json"),
+                    serde_json::to_vec(&default_config)?,
+                )?;
+                Ok(StagedPackage {
+                    binaries: [(id.to_owned(), PathBuf::from("server.py"))].into(),
+                    manifest: Some(manifest),
+                    ..StagedPackage::default()
+                })
+            })
+            .unwrap();
+
+        let install = Command::new(env!("CARGO_BIN_EXE_asuite"))
+            .args(["install", id])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &home)
+            .env("AGENT_SUITE_HOME", &suite)
+            .env("AGENTHUB_HOME", temp.path().join("hub"))
+            .output()
+            .unwrap();
+        assert!(
+            install.status.success(),
+            "install fixture {id}: {}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        let snapshot = suite
+            .join("snapshots")
+            .join(id)
+            .join(format!("{VERSION}.json"));
+        let captured: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+        assert_eq!(captured["lazy"], true, "{id} fixture snapshot");
+
+        Self {
+            _temp: temp,
+            home,
+            suite,
+            id: id.into(),
+        }
+    }
+
+    fn run_shim(&self, input: &[u8], expected_count: usize, case_file: &Path) -> Output {
+        self.run_process(
+            env!("CARGO_BIN_EXE_asuite"),
+            &["mcp-shim", &self.id],
+            input,
+            expected_count,
+            Some(case_file),
+        )
+    }
+
+    fn run_direct(&self, input: &[u8], expected_count: usize, case_file: &Path) -> Output {
+        let backend = self
+            .suite
+            .join("pkgs")
+            .join(&self.id)
+            .join(VERSION)
+            .join("server.py");
+        self.run_process(
+            backend.to_str().unwrap(),
+            &["mcp"],
+            input,
+            expected_count,
+            Some(case_file),
+        )
+    }
+
+    fn run_process(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+        expected_count: usize,
+        case_file: Option<&Path>,
+    ) -> Output {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &self.home)
+            .env("AGENT_SUITE_HOME", &self.suite)
+            .env("AGENTHUB_HOME", self._temp.path().join("hub"));
+        if let Some(case_file) = case_file {
+            command.env("ASUITE_TRANSCRIPT_CASE_CONFIG", case_file);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(bytes) = line else { break };
+                if bytes.is_empty() {
+                    continue;
+                }
+                let mut line = String::from_utf8_lossy(&bytes).into_owned();
+                line.push('\n');
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input).unwrap();
+        stdin.flush().unwrap();
+        let mut lines = Vec::new();
+        if !input.ends_with(b"\n") {
+            drop(stdin);
+            return collect_after_eof(child, reader, receiver, lines);
+        }
+        for _ in 0..expected_count {
+            lines.push(
+                receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("timed out waiting for MCP transcript response"),
+            );
+        }
+        drop(stdin);
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        lines.extend(receiver.try_iter());
+        let stdout_text = lines.concat();
+        let mut stderr = String::new();
+        if let Some(mut stream) = child.stderr.take() {
+            stream.read_to_string(&mut stderr).unwrap();
+        }
+        Output {
+            status,
+            stdout: stdout_text.into_bytes(),
+            stderr: stderr.into_bytes(),
+        }
+    }
+}
+
+fn collect_after_eof(
+    mut child: std::process::Child,
+    reader: thread::JoinHandle<()>,
+    receiver: mpsc::Receiver<String>,
+    mut lines: Vec<String>,
+) -> Output {
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    lines.extend(receiver.try_iter());
+    let stdout = lines.concat();
+    let mut stderr = String::new();
+    if let Some(mut stream) = child.stderr.take() {
+        stream.read_to_string(&mut stderr).unwrap();
+    }
+    Output {
+        status,
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+    }
+}
+
+fn rows(file: &str) -> Vec<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(FIXTURES)
+        .join(file);
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn transcript_bytes(input: &Value) -> Vec<u8> {
+    match input {
+        Value::String(input) => input.as_bytes().to_vec(),
+        Value::Array(bytes) => bytes
+            .iter()
+            .map(|byte| byte.as_u64().expect("fixture input byte") as u8)
+            .collect(),
+        Value::Object(repetition) => {
+            let repeated = repetition["repeat"].as_str().unwrap();
+            let count = repetition["count"].as_u64().unwrap() as usize;
+            let suffix = repetition["suffix"].as_str().unwrap();
+            (repeated.repeat(count) + suffix).into_bytes()
+        }
+        _ => panic!("unsupported transcript input: {input}"),
+    }
+}
+
+fn messages(stream: &str) -> Vec<Value> {
+    stream
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn expected_stream(case: &Value) -> &str {
+    case.get("packageOutput")
+        .and_then(Value::as_str)
+        .or_else(|| case.get("output").and_then(Value::as_str))
+        .unwrap()
+}
+
+fn case_config(case: &Value) -> Value {
+    let expected = messages(expected_stream(case));
+    json!({ "expected": expected })
+}
+
+fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Value) {
+    let config_path = temp.path().join(format!("case-{index}.json"));
+    fs::write(
+        &config_path,
+        serde_json::to_vec(&case_config(case)).unwrap(),
+    )
+    .unwrap();
+    let input = transcript_bytes(&case["input"]);
+    let expected_count = messages(expected_stream(case)).len();
+    let direct = fixture.run_direct(&input, expected_count, &config_path);
+    assert!(
+        direct.status.success(),
+        "{} direct backend: {}",
+        case["id"].as_str().unwrap(),
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert_eq!(
+        messages(String::from_utf8_lossy(&direct.stdout).as_ref()),
+        messages(expected_stream(case)),
+        "{} direct backend",
+        case["id"].as_str().unwrap()
+    );
+    let output = fixture.run_shim(&input, expected_count, &config_path);
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        case["id"].as_str().unwrap(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        messages(&actual) == messages(expected_stream(case)),
+        "{} shim output differs from the recorded responses",
+        case["id"].as_str().unwrap()
+    );
+}
+
+fn family_fixture(
+    tool: &str,
+    package_file: &str,
+    tools_override: Option<&Value>,
+) -> InstalledFixture {
+    let package_cases = rows(package_file);
+    let default = package_cases
+        .iter()
+        .find(|case| case["id"].as_str().unwrap().ends_with("invalid-arguments"))
+        .unwrap();
+    let initialize = messages(expected_stream(default))
+        .into_iter()
+        .find_map(|message| message.get("result").cloned())
+        .unwrap();
+    let tools = tools_override.unwrap_or(&default["tools"]).clone();
+    let server_name = match tool {
+        "amem" => "amem",
+        "vmem" => "vault-mem",
+        "ares" => "agent-research",
+        _ => unreachable!(),
+    };
+    let stateless = stateless_defaults();
+    InstalledFixture::new(
+        tool,
+        server_name,
+        initialize,
+        tools,
+        stateless.0,
+        stateless.1,
+    )
+}
+
+fn stateless_defaults() -> (Value, Value) {
+    let discovery = rows("2026-07-28.jsonl")
+        .into_iter()
+        .find(|case| case["id"] == "2026-07-28-discover-then-initialize")
+        .unwrap();
+    let discovery = messages(expected_stream(&discovery))
+        .into_iter()
+        .find_map(|message| {
+            message
+                .get("result")
+                .filter(|result| result.get("supportedVersions").is_some())
+                .cloned()
+        })
+        .unwrap();
+    let list = rows("2026-07-28.jsonl")
+        .into_iter()
+        .find(|case| case["id"] == "2026-07-28-list-cache")
+        .unwrap();
+    let list = messages(expected_stream(&list))
+        .into_iter()
+        .find_map(|message| message.get("result").cloned())
+        .unwrap();
+    (discovery, list)
+}
+
+fn exercise_files(fixture: &InstalledFixture, files: &[&str]) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut index = 0;
+    for file in files {
+        for case in rows(file) {
+            run_case(fixture, &temp, index, &case);
+            index += 1;
+        }
+    }
+}
+
+#[test]
+fn family_mcp_transcripts_match_through_the_shim() {
+    for (tool, protocol_file, package_file) in [
+        ("amem", "agent-mem-protocol.jsonl", "agent-mem.jsonl"),
+        ("vmem", "vault-mem-protocol.jsonl", "vault-mem.jsonl"),
+        (
+            "ares",
+            "agent-research-protocol.jsonl",
+            "agent-research.jsonl",
+        ),
+    ] {
+        let fixture = family_fixture(tool, package_file, None);
+        exercise_files(&fixture, &[protocol_file]);
+        let temp = tempfile::tempdir().unwrap();
+        let cases = rows(package_file);
+        let default_tools = &cases
+            .iter()
+            .find(|case| case["id"].as_str().unwrap().ends_with("invalid-arguments"))
+            .unwrap()["tools"];
+        for (index, case) in cases.iter().enumerate() {
+            let custom = case
+                .get("tools")
+                .filter(|tools| *tools != default_tools)
+                .map(|tools| family_fixture(tool, package_file, Some(tools)));
+            run_case(custom.as_ref().unwrap_or(&fixture), &temp, index, case);
+        }
+    }
+}
+
+#[test]
+fn stateless_mcp_transcripts_match_through_the_shim() {
+    let (discovery, stateless_tools) = stateless_defaults();
+    let fixture = InstalledFixture::new(
+        "fixture",
+        "fixture",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "fixture", "version": "1"}
+        }),
+        stateless_tools["tools"].clone(),
+        discovery,
+        stateless_tools,
+    );
+    exercise_files(&fixture, &["2026-07-28.jsonl"]);
+}

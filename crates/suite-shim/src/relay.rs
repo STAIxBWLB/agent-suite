@@ -447,7 +447,7 @@ fn snapshot_response(
     ) {
         *era = Some(Era::Stateless);
     }
-    Some((result.clone(), Some(result))).filter(|_| id.is_some())
+    id.is_some().then_some((result.clone(), Some(result)))
 }
 
 fn valid_request_id(id: &Value) -> bool {

@@ -85,6 +85,13 @@ impl Action {
         }
         self
     }
+
+    fn skipped(mut self, code: &'static str, reason: String) -> Self {
+        self.change = "skipped".into();
+        self.code = Some(code);
+        self.reason = Some(reason);
+        self
+    }
 }
 
 pub(super) fn environment() -> Environment {
@@ -123,6 +130,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             })
         })
         .transpose()?;
+    let explicit_hosts = options.hosts != "all";
     let hosts = select(
         &options.hosts,
         TABLE
@@ -206,8 +214,33 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     if options.undo {
         ordered_placements.reverse();
     }
+    let mut reported_invalid = BTreeSet::new();
     for host in hosts {
         if host == "console" {
+            if !explicit_hosts && let Ok(hub) = hub_home(&home, &variables) {
+                // The console's own directory, not the hub home: the default
+                // suite home lives under the hub home, so that always exists.
+                let root = hub.join("console");
+                match missing(&root) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let mut action = Action::new(host, "*").skipped(
+                            "host-not-installed",
+                            format!(
+                                "{} does not exist; name console in --hosts to create it",
+                                root.display()
+                            ),
+                        );
+                        action.file = Some(root);
+                        actions.push(action);
+                        continue;
+                    }
+                    Err(error) => {
+                        actions.push(Action::new(host, "*").refused(error.as_ref()));
+                        continue;
+                    }
+                }
+            }
             match console_actions(context, &variables, &tools, &current, &options) {
                 Ok(results) => actions.extend(results),
                 Err(error) => actions.push(Action::new("console", "*").refused(error.as_ref())),
@@ -233,7 +266,39 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 continue;
             }
         };
+        if !explicit_hosts
+            && let Some(root) = paths
+                .roots
+                .get(host)
+                .and_then(|roots| roots.current.first())
+        {
+            match missing(root) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let mut action = Action::new(host, "*").skipped(
+                        "host-not-installed",
+                        format!(
+                            "config root {} does not exist; name {host} in --hosts to create it",
+                            root.display()
+                        ),
+                    );
+                    action.file = Some(root.clone());
+                    actions.push(action);
+                    continue;
+                }
+                Err(error) => {
+                    actions.push(Action::new(host, "*").refused(error.as_ref()));
+                    continue;
+                }
+            }
+        }
         let directory = paths.suite_receipts.as_deref();
+        let undo = |action: &mut Action, server: &str| -> Result<suite_hosts::entry::Change> {
+            let dir = directory.ok_or_else(|| suite_path_error(&paths))?;
+            let result = undo_entry(&paths, host, server, dir, Some(OWNER))?;
+            action.code = result.code;
+            Ok(result.change)
+        };
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             let mut action = Action::new(host, id);
             action.file = paths
@@ -242,14 +307,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 .and_then(|files| files.first())
                 .cloned();
             let result = if options.undo {
-                directory
-                    .ok_or_else(|| suite_path_error(&paths))
-                    .and_then(|dir| {
-                        undo_entry(&paths, host, &mcp.server, dir, Some(OWNER)).map(|result| {
-                            action.code = result.code;
-                            result.change
-                        })
-                    })
+                undo(&mut action, &mcp.server)
             } else {
                 let entry = if *use_shim {
                     entry_for(host, &shim, &["mcp-shim", id], mcp)
@@ -276,6 +334,58 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
             actions.push(action);
         }
+        // Only an unrestricted --tools reaches entries outside the active
+        // placements; a named selection never touches other tools' entries.
+        if options.undo && options.tools == "all" && directory.is_none() {
+            actions.push(Action::new(host, "*").refused(suite_path_error(&paths).as_ref()));
+        }
+        if options.undo
+            && options.tools == "all"
+            && let Some(dir) = directory
+        {
+            let known: BTreeSet<_> = placements
+                .values()
+                .map(|(_, mcp, _)| mcp.server.as_str())
+                .collect();
+            let files: Vec<_> = paths
+                .paths
+                .get(host)
+                .into_iter()
+                .chain(paths.legacy_paths.get(host))
+                .flatten()
+                .collect();
+            match owned_entry_names(dir, host, &files) {
+                Ok((names, invalid)) => {
+                    for (file, error) in invalid {
+                        if !reported_invalid.insert(file.clone()) {
+                            continue;
+                        }
+                        let mut action = Action::new(host, "*").refused(error.as_ref());
+                        action.file = Some(file);
+                        actions.push(action);
+                    }
+                    for name in names
+                        .iter()
+                        .rev()
+                        .filter(|name| !known.contains(name.as_str()))
+                    {
+                        let mut action = Action::new(host, name);
+                        action.file = files.first().map(|file| (*file).clone());
+                        match undo(&mut action, name).and_then(|change| {
+                            Ok(serde_json::to_value(change)?
+                                .as_str()
+                                .ok_or("change is not a string")?
+                                .to_owned())
+                        }) {
+                            Ok(change) => action.change = change,
+                            Err(error) => action = action.refused(error.as_ref()),
+                        }
+                        actions.push(action);
+                    }
+                }
+                Err(error) => actions.push(Action::new(host, "*").refused(error.as_ref())),
+            }
+        }
         match skill_actions(
             context,
             &environment,
@@ -298,6 +408,93 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         return Err("one or more sync targets refused the requested action".into());
     }
     Ok(())
+}
+
+/// Whether `path` is absent. Only `NotFound` counts; any other error (for
+/// example permission denied) is returned so the host is refused, not skipped.
+fn missing(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!(
+            "inspect {}: {error}; check its permissions and retry",
+            path.display()
+        )
+        .into()),
+    }
+}
+
+type InvalidReceipts = Vec<(PathBuf, Box<dyn std::error::Error + Send + Sync>)>;
+
+/// Names of MCP entries whose suite receipts `asuite` owns for `host` and one
+/// of its config `files`, so undo reaches entries of deactivated tools and of
+/// servers renamed between versions. Receipts that cannot be read or parsed
+/// are returned separately so undo refuses instead of reporting success.
+fn owned_entry_names(
+    directory: &Path,
+    host: &str,
+    files: &[&PathBuf],
+) -> Result<(Vec<String>, InvalidReceipts)> {
+    let unreadable = |error: std::io::Error| -> Box<dyn std::error::Error + Send + Sync> {
+        format!(
+            "read suite receipts {}: {error}; check its permissions and retry",
+            directory.display()
+        )
+        .into()
+    };
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(error) => return Err(unreadable(error)),
+    };
+    let mut names = BTreeSet::new();
+    let mut invalid = InvalidReceipts::new();
+    for entry in entries {
+        let path = entry.map_err(unreadable)?.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !file_name.starts_with("entry-") || !file_name.ends_with(".json") {
+            continue;
+        }
+        let parsed = std::fs::symlink_metadata(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|metadata| {
+                if metadata.is_file() {
+                    Ok(())
+                } else {
+                    Err("not a regular file".to_owned())
+                }
+            })
+            .and_then(|()| std::fs::read(&path).map_err(|error| error.to_string()))
+            .and_then(|bytes| {
+                serde_json::from_slice::<suite_hosts::receipt::Receipt>(&bytes)
+                    .map_err(|error| error.to_string())
+            });
+        let receipt = match parsed {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                invalid.push((
+                    path.clone(),
+                    Box::new(Refusal {
+                        code: "invalid-receipt",
+                        file: path,
+                        reason: format!("suite receipt cannot be read for undo: {error}"),
+                    }),
+                ));
+                continue;
+            }
+        };
+        if receipt.owner.as_deref() == Some(OWNER)
+            && receipt.target.host == host
+            && files.iter().any(|known| **known == receipt.target.file)
+        {
+            names.insert(receipt.target.name);
+        }
+    }
+    Ok((names.into_iter().collect(), invalid))
 }
 
 fn suite_path_error(
@@ -522,6 +719,7 @@ fn console_actions(
         action.file = Some(root.join(format!("{name}.json")));
         let result = if options.undo {
             console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))
+                .and_then(|owned| Ok(owned || console::pending_undo(&root, &directory, name)?))
                 .and_then(|owned| {
                     if owned {
                         console::undo(&root, &directory, name).map(Some)
@@ -550,7 +748,23 @@ fn console_actions(
                     as Box<dyn std::error::Error + Send + Sync>)
             } else {
                 plugin(context, tool, &current[id], metadata).and_then(|plugin| {
-                    let plan = console::plan(&root, &directory, &plugin, true)?;
+                    let plan = console::plan(&root, &directory, &plugin, true).map_err(|error| {
+                        match error.downcast_ref::<Refusal>() {
+                            // Name the exact command that finishes this slot only.
+                            Some(refusal) if refusal.code == "pending-operation"
+                                && console::undo_at_result(&root, &directory, name).unwrap_or(false) =>
+                            {
+                                Box::new(Refusal {
+                                    code: refusal.code,
+                                    file: refusal.file.clone(),
+                                    reason: format!(
+                                        "an interrupted console undo already restored slot {name}; run asuite sync --hosts console --tools {id} --undo to finish it, then apply again"
+                                    ),
+                                }) as Box<dyn std::error::Error + Send + Sync>
+                            }
+                            _ => error,
+                        }
+                    })?;
                     let change = plan.change;
                     if options.apply {
                         console::apply(plan)?;
@@ -589,10 +803,15 @@ pub(super) fn refresh_console(
     let mut warnings = Vec::new();
     for (id, version) in candidates {
         let mut file = root.join(format!("{id}.json"));
+        let mut pending = false;
         let refresh = (|| -> Result<()> {
             let (tool, metadata) = plugin_metadata(context, id, version)?;
             let name = slot(tool, metadata.as_ref());
             file = root.join(format!("{name}.json"));
+            if console::pending_undo(&root, &directory, name)? {
+                pending = true;
+                return Ok(());
+            }
             if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
                 let metadata = metadata.as_ref().ok_or_else(|| {
                     format!("{id} {version} has no module for its managed console manifest")
@@ -602,6 +821,12 @@ pub(super) fn refresh_console(
             }
             Ok(())
         })();
+        if pending {
+            warnings.push(format!(
+                "{}: console refresh skipped because an interrupted undo is pending; run asuite sync --hosts console --tools {id} --undo to finish it",
+                file.display()
+            ));
+        }
         if let Err(error) = refresh {
             warnings.push(format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display()));
         }
@@ -656,6 +881,9 @@ fn skill_actions(
     }
     for (name, providers) in placements {
         let mut action = Action::new(&format!("skill:{host}"), &name);
+        // Only a refusal from planning is a hand-over; one from apply (for
+        // example a recovery race) stays a refusal so its journal is seen.
+        let mut planning_refused = false;
         let result = (|| {
             if providers.len() != 1 {
                 return Err(Box::new(Refusal {
@@ -697,7 +925,9 @@ fn skill_actions(
                 Kind::Release => current,
             }
             .join(asset);
-            let plan = skills::plan_link(&target, &stable, &source)?;
+            let plan = skills::plan_link(&target, &stable, &source).inspect_err(|_| {
+                planning_refused = true;
+            })?;
             if options.apply {
                 skills::apply(&plan)
             } else {
@@ -706,7 +936,14 @@ fn skill_actions(
         })();
         match result {
             Ok(change) => action.change = change.into(),
-            Err(error) => action = action.refused(error.as_ref()),
+            Err(error) => match error.downcast_ref::<Refusal>() {
+                // AC7: the directory is never changed; hand-over is the owner's undo.
+                Some(refusal) if planning_refused && refusal.code == "skill-tool-marker" => {
+                    action.file = Some(refusal.file.clone());
+                    action = action.skipped(refusal.code, refusal.reason.clone());
+                }
+                _ => action = action.refused(error.as_ref()),
+            },
         }
         actions.push(action);
     }

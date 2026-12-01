@@ -55,10 +55,52 @@ pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Pat
     let Some(stored) = stored.filter(|receipt| receipt.owner.as_deref() == Some(OWNER)) else {
         return Ok(false);
     };
+    // A slot with an interrupted undo is not refreshed implicitly: only
+    // `asuite sync --undo` finishes it, or an explicit apply plans over it.
+    if stored
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.kind == Operation::Undo)
+    {
+        return Ok(false);
+    }
     let manifest: serde_json::Value = serde_json::from_str(&stored.after.text("{}")?)?;
     Ok(manifest["module"]
         .as_str()
         .is_some_and(|module| Path::new(module).starts_with(package)))
+}
+
+/// Whether the slot has an asuite receipt with an interrupted undo, which
+/// `undo` finishes or resumes.
+pub fn pending_undo(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (_, stored) = receipt::read_receipt(&path, &target)?;
+    Ok(stored.is_some_and(|receipt| {
+        receipt.owner.as_deref() == Some(OWNER)
+            && receipt
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.kind == Operation::Undo)
+    }))
+}
+
+/// Whether an interrupted undo of the slot already published its result:
+/// the live manifest matches the journal's result, so only clearing the
+/// receipt remains.
+pub fn undo_at_result(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (_, stored) = receipt::read_receipt(&path, &target)?;
+    let Some(pending) = stored
+        .filter(|receipt| receipt.owner.as_deref() == Some(OWNER))
+        .and_then(|receipt| receipt.pending)
+        .filter(|pending| pending.kind == Operation::Undo)
+    else {
+        return Ok(false);
+    };
+    let live = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+    Ok(receipt::image_digest(&live)? == pending.result)
 }
 
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
@@ -83,34 +125,45 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
         && let Some(pending) = &previous.pending
     {
         let live = receipt::image_digest(&before)?;
-        if pending.kind != Operation::Apply
-            || previous.intent != intent
-            || (live != pending.start && live != pending.result)
-        {
+        if pending.kind == Operation::Undo && live == pending.result {
+            // Never re-add what the user undid; finishing the undo clears it.
             return Err(refuse(
                 "pending-operation",
                 &file,
-                "retry the interrupted console operation",
+                "an interrupted console undo already restored this manifest; finish it with asuite sync --hosts console --undo and --tools naming the package that provides this slot, then apply again",
             ));
         }
-        let change = if before == previous.after {
-            "unchanged"
-        } else if before.bytes.is_none() {
-            "add"
-        } else {
-            "replace"
-        };
-        return Ok(Plan {
-            file,
-            change,
-            path,
-            prior_receipt,
-            before,
-            after: previous.after.clone(),
-            receipt: previous.clone(),
-        });
+        if live != pending.start && live != pending.result {
+            return Err(refuse(
+                "pending-operation",
+                &file,
+                "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
+            ));
+        }
+        if pending.kind == Operation::Apply && previous.intent == intent {
+            let change = if before == previous.after {
+                "unchanged"
+            } else if before.bytes.is_none() {
+                "add"
+            } else {
+                "replace"
+            };
+            return Ok(Plan {
+                file,
+                change,
+                path,
+                prior_receipt,
+                before,
+                after: previous.after.clone(),
+                receipt: previous.clone(),
+            });
+        }
+        // The interrupted operation left either its start or its result in
+        // place, both owned by asuite: plan the current intent over it and
+        // keep the original before image.
     }
     if let Some(previous) = &previous
+        && previous.pending.is_none()
         && !repair_drift
         && before != previous.after
     {
@@ -228,20 +281,24 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
             "restored"
         };
         let digest = receipt::image_digest(&current)?;
+        let mut interrupted_apply = false;
         if let Some(pending) = &stored.pending {
             if pending.kind == Operation::Undo && digest == pending.result {
                 receipt::write_receipt(&path, &image, None)?;
                 return Ok(change);
             }
-            if pending.kind != Operation::Undo || digest != pending.start {
+            if digest != pending.start && digest != pending.result {
                 return Err(refuse(
                     "pending-operation",
                     &target.file,
-                    "retry the interrupted console operation",
+                    "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
                 ));
             }
+            // An interrupted apply left its start or result; an undo that
+            // stopped after its journal left its start. Both are owned.
+            interrupted_apply = pending.kind == Operation::Apply || digest == pending.start;
         }
-        if current != stored.after {
+        if !interrupted_apply && current != stored.after {
             return Err(refuse(
                 "managed-entry-changed",
                 &target.file,

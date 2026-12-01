@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../vendor/agent-hosts"
+# Optional argument: a copy of vendor/agent-hosts to verify (tamper test).
+cd "${1:-$(dirname "$0")/../vendor/agent-hosts}"
 
 python3 - <<'PY'
 from hashlib import sha256

@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import platform
-import resource
 import selectors
 import statistics
 import subprocess
@@ -22,6 +21,20 @@ def linux_peak_rss_bytes(pid: int) -> int:
         if line.startswith("VmHWM:"):
             return int(line.split()[1]) * 1024
     raise RuntimeError(f"kernel did not report peak RSS for process {pid}")
+
+
+def macos_shim_peak_rss_bytes(process: subprocess.Popen, timeout: float) -> int:
+    # Interleaved controls also exit before the shim. Read the shim's own rusage.
+    deadline = time.monotonic() + timeout
+    while True:
+        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+        if pid:
+            process.returncode = os.waitstatus_to_exitcode(status)
+            return int(usage.ru_maxrss)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(0.001, remaining))
 
 
 def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int]:
@@ -64,10 +77,12 @@ def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int]:
             raise RuntimeError(f"{tool} returned an unexpected initialize response: {message!r}")
         rss = linux_peak_rss_bytes(process.pid) if platform.system() == "Linux" else None
         process.stdin.close()
-        if process.wait(timeout=timeout) != 0:
-            raise RuntimeError(f"{tool} shim exited with status {process.returncode}")
         if rss is None:
-            rss = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+            rss = macos_shim_peak_rss_bytes(process, timeout)
+        else:
+            process.wait(timeout=timeout)
+        if process.returncode != 0:
+            raise RuntimeError(f"{tool} shim exited with status {process.returncode}")
         return elapsed_ms, rss
     finally:
         selector.close()
@@ -77,7 +92,6 @@ def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int]:
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
-
 
 
 def summarize(samples: list[float]) -> dict[str, object]:
@@ -94,10 +108,70 @@ def summarize(samples: list[float]) -> dict[str, object]:
     }
 
 
+def gate(
+    shim: list[float], control: list[float], rss: list[int], iterations: int
+) -> dict[str, object]:
+    overhead = [elapsed - baseline for elapsed, baseline in zip(shim, control)]
+    complete = iterations > 0 and len(shim) == len(control) == len(rss) == iterations
+    latency_budget = 10
+    overhead_budget = 2
+    rss_budget = 8 * 1024 * 1024
+    peak_rss = max(rss, default=0)
+    return {
+        "initialize_latency_ms": {
+            **summarize(shim),
+            "samples": [round(value, 3) for value in shim],
+            "budget": latency_budget,
+            "passed": complete and statistics.median(shim) < latency_budget,
+        },
+        "version_startup_control_ms": {
+            **summarize(control),
+            "samples": [round(value, 3) for value in control],
+        },
+        "shim_overhead_ms": {
+            **summarize(overhead),
+            "samples": [round(value, 3) for value in overhead],
+            "budget": overhead_budget,
+            "passed": complete and statistics.median(overhead) < overhead_budget,
+        },
+        "peak_rss_bytes": {
+            "maximum": peak_rss,
+            "budget": rss_budget,
+            "passed": bool(rss) and peak_rss < rss_budget,
+        },
+    }
+
+
+def self_check() -> int:
+    # The slow-runner medians differ by 3 ms, but the median paired difference is 0.5 ms.
+    slow_shim = [3.5] * 8 + [7.0] * 3 + [8.5] * 8 + [12.5]
+    slow_control = [3.0] * 8 + [4.0] * 3 + [8.0] * 8 + [12.0]
+    cases = [
+        ("slow runner", slow_shim, slow_control, (True, True, True)),
+        ("overhead regression", [7.0] * 20, [4.0] * 20, (True, False, True)),
+        ("absolute regression", [11.0] * 20, [10.5] * 20, (False, True, True)),
+        ("incomplete run", [7.0] * 19, [6.5] * 20, (False, False, True)),
+    ]
+    failures = 0
+    for name, shim, control, expected in cases:
+        result = gate(shim, control, [4 * 1024 * 1024] * len(shim), 20)
+        actual = (
+            result["initialize_latency_ms"]["passed"],
+            result["shim_overhead_ms"]["passed"],
+            result["peak_rss_bytes"]["passed"],
+        )
+        if actual == expected:
+            print(f"{name}: OK")
+        else:
+            print(f"{name}: expected {expected}, got {actual}", file=sys.stderr)
+            failures += 1
+    return int(failures > 0)
+
+
 def measure_version_baseline(launcher: Path, timeout: float) -> float:
     started = time.perf_counter_ns()
     process = subprocess.Popen(
-        [str(launcher), "version"],
+        [str(launcher), "--version"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -178,14 +252,21 @@ def profile_startup(launcher: Path, tool: str, timeout: float) -> dict[str, int]
             if stream is not None and not stream.closed:
                 stream.close()
 
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="built asuite executable")
-    parser.add_argument("tool", help="installed tool id with a captured snapshot")
+    parser.add_argument("binary", type=Path, nargs="?", help="built asuite executable")
+    parser.add_argument("tool", nargs="?", help="installed tool id with a captured snapshot")
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--timeout", type=float, default=5.0)
     parser.add_argument("--output", type=Path, help="write the JSON report to this path")
+    parser.add_argument("--self-check", action="store_true", help="check the benchmark gate without a binary")
     args = parser.parse_args()
+
+    if args.self_check:
+        return self_check()
+    if args.binary is None or args.tool is None:
+        parser.error("binary and tool are required for a benchmark run")
 
     if args.iterations < 1:
         parser.error("--iterations must be positive")
@@ -219,6 +300,9 @@ def main() -> int:
     if platform.system() not in {"Darwin", "Linux"}:
         parser.error("the benchmark supports macOS and Linux")
 
+    latencies = []
+    baseline_latencies = []
+    rss_samples = []
     report = {
         "launcher": "bin/asuite",
         "tool": args.tool,
@@ -226,28 +310,14 @@ def main() -> int:
         "backend_spawns": 0,
         "platform": platform.platform(),
         "iterations_requested": args.iterations,
-        "version_startup_control_ms": {
-            **summarize([]),
-            "samples": [],
-            "measured_after_shim_rss_samples": True,
-        },
-        "initialize_latency_ms": {
-            **summarize([]),
-            "samples": [],
-            "budget": 10,
-            "passed": False,
-        },
-        "median_shim_over_control_ms": None,
         "startup_profile_us": {},
-        "peak_rss_bytes": {
-            "source": "VmHWM after initialize"
-            if platform.system() == "Linux"
-            else "child rusage at exit",
-            "maximum": 0,
-            "budget": 8 * 1024 * 1024,
-            "passed": False,
-        },
     }
+
+    def update_gate() -> None:
+        report.update(gate(latencies, baseline_latencies, rss_samples, args.iterations))
+        report["peak_rss_bytes"]["source"] = (
+            "VmHWM after initialize" if platform.system() == "Linux" else "child rusage at exit"
+        )
 
     def write_report(*, emit: bool = False) -> None:
         rendered = json.dumps(report, indent=2) + "\n"
@@ -256,55 +326,34 @@ def main() -> int:
         if args.output:
             args.output.write_text(rendered)
 
-    latencies = []
-    peak_rss = 0
     for iteration in range(args.iterations):
         try:
+            baseline_latencies.append(measure_version_baseline(launcher, args.timeout))
             elapsed, rss = measure(launcher, args.tool, args.timeout)
             if marker.exists():
                 raise RuntimeError(f"backend started during a handshake-only benchmark: {marker}")
             latencies.append(elapsed)
-            peak_rss = max(peak_rss, rss)
+            rss_samples.append(rss)
             report["last_completed_iteration"] = iteration + 1
-            report["initialize_latency_ms"].update(summarize(latencies))
-            report["initialize_latency_ms"]["samples"] = [round(value, 3) for value in latencies]
-            report["initialize_latency_ms"]["passed"] = (
-                len(latencies) == args.iterations and max(latencies) < 10
-            )
-            report["peak_rss_bytes"]["maximum"] = peak_rss
-            report["peak_rss_bytes"]["passed"] = peak_rss < 8 * 1024 * 1024
+            update_gate()
             write_report()
         except Exception as error:
-            report_error = f"{type(error).__name__}: {error}"
-            report["error"] = report_error
+            update_gate()
+            report["error"] = f"{type(error).__name__}: {error}"
             write_report()
-            print(report_error, file=sys.stderr)
+            print(report["error"], file=sys.stderr)
             return 1
-
-    baseline_latencies = []
-    try:
-        for _ in range(args.iterations):
-            baseline_latencies.append(measure_version_baseline(launcher, args.timeout))
-        report["version_startup_control_ms"] = {
-            **summarize(baseline_latencies),
-            "samples": [round(value, 3) for value in baseline_latencies],
-            "measured_after_shim_rss_samples": True,
-        }
-        report["median_shim_over_control_ms"] = round(
-            statistics.median(latencies) - statistics.median(baseline_latencies), 3
-        )
-    except Exception as error:
-        report["control_error"] = f"{type(error).__name__}: {error}"
-        write_report(emit=True)
-        print(report["control_error"], file=sys.stderr)
-        return 1
 
     try:
         report["startup_profile_us"] = profile_startup(launcher, args.tool, args.timeout)
     except Exception as error:
         report["profile_error"] = f"{type(error).__name__}: {error}"
     write_report(emit=True)
-    return 0 if report["initialize_latency_ms"]["passed"] and report["peak_rss_bytes"]["passed"] else 1
+    passed = all(
+        report[metric]["passed"]
+        for metric in ("initialize_latency_ms", "shim_overhead_ms", "peak_rss_bytes")
+    )
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

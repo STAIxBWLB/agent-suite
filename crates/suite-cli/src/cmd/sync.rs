@@ -131,6 +131,9 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         )
         .into());
     }
+    if hosts.contains("agy") && workspace.is_none() {
+        return Err("agy uses a project config; pass --workspace <dir>".into());
+    }
     let _store_lock = if (options.apply || options.undo) && context.store.home().exists() {
         Some(context.store.lock()?)
     } else {

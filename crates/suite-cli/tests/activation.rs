@@ -358,6 +358,17 @@ fn launcher_runs_while_an_install_is_staging() {
 }
 
 #[test]
+fn explicit_agy_sync_requires_a_workspace() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let output = fixture.run(&["sync", "--hosts", "agy", "--apply"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("agy uses a project config; pass --workspace <dir>")
+    );
+}
+
+#[test]
 fn host_sync_previews_and_undoes_only_its_owned_config() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage(

@@ -199,19 +199,46 @@ fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
         path_basename(executable),
         "bun" | "node" | "nodejs" | "deno"
     ) {
-        let args = if args
-            .first()
-            .is_some_and(|arg| matches!(arg.as_str(), "run" | "--"))
-        {
-            &args[1..]
-        } else {
-            args
-        };
-        let (script, args) = args.split_first()?;
-        if !script.starts_with('-') && Path::new(script).extension().is_some() {
-            return Some((script, args));
+        let mut args = args;
+        loop {
+            let (argument, remaining) = args.split_first()?;
+            match argument.as_str() {
+                "--" => {
+                    return remaining
+                        .split_first()
+                        .map(|(script, args)| (script.as_str(), args));
+                }
+                "run"
+                | "--smol"
+                | "--bun"
+                | "--no-warnings"
+                | "--enable-source-maps"
+                | "--no-enable-source-maps"
+                | "--experimental-strip-types" => args = remaining,
+                "--cwd" | "--preload" | "-r" | "--require" | "--import" | "--loader"
+                | "--env-file" | "--config" => {
+                    let (_, tail) = remaining.split_first()?;
+                    args = tail;
+                }
+                option if option.starts_with('-') => {
+                    let (name, _) = option.split_once('=')?;
+                    if !matches!(
+                        name,
+                        "--cwd"
+                            | "--preload"
+                            | "--require"
+                            | "--import"
+                            | "--loader"
+                            | "--env-file"
+                            | "--config"
+                    ) {
+                        return None;
+                    }
+                    args = remaining;
+                }
+                _ => return Some((argument.as_str(), remaining)),
+            }
         }
-        return None;
     }
     Some((executable, args))
 }
@@ -723,6 +750,7 @@ binaries = ["amem"]
                 400,
                 &[
                     "bun",
+                    "--smol",
                     "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js",
                     "mcp",
                 ],
@@ -742,11 +770,7 @@ binaries = ["amem"]
                 50,
                 1,
                 600,
-                &[
-                    "bun",
-                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/src/cli/main.js",
-                    "up",
-                ],
+                &["bun", "/home/example/.local/bin/ahub", "up"],
                 &[],
             ),
             fixture_record(
@@ -755,7 +779,10 @@ binaries = ["amem"]
                 700,
                 &[
                     "bun",
-                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/src/cli/main.js",
+                    "--cwd",
+                    "/project",
+                    "--preload=/project/start.js",
+                    "/home/example/.local/bin/ahub",
                     "claude",
                 ],
                 &[],
@@ -879,7 +906,7 @@ binaries = ["amem"]
                 .any(|process| process.pid == 83)
         );
         assert_eq!(
-            report.layers[2].processes[0].argv[1],
+            report.layers[2].processes[0].argv[2],
             "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js"
         );
     }

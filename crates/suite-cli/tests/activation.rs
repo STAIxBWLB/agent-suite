@@ -1001,6 +1001,20 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
     assert_eq!(ps["layers"].as_array().unwrap().len(), 8);
     assert_eq!(home_snapshot(fixture._temp.path()), before);
 
+    fs::write(&console, b"invalid console manifest").unwrap();
+    let snapshot = home_snapshot(fixture._temp.path());
+    let doctor = fixture.checked(&["doctor", "--json"]);
+    let unreadable = doctor["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "console-manifest-unreadable")
+        .unwrap();
+    let command = unreadable["repair"].as_str().unwrap();
+    assert!(command.starts_with("ls -ld -- "));
+    assert!(command.contains(console.to_str().unwrap()));
+    assert_eq!(home_snapshot(fixture._temp.path()), snapshot);
+
     let damaged = fixture.store.version_dir("fixture", &Version::new(1, 0, 0));
     fs::write(damaged.join("plugin.js"), b"damaged previous version").unwrap();
     let releases = release.parent().unwrap();

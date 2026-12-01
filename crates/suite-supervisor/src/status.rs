@@ -430,7 +430,11 @@ fn console_alignment(
             findings.push(finding(
                 "console-manifest-unreadable",
                 format!("{}: {error}", path.display()),
-                format!("asuite sync --hosts console --tools {} --apply", tool.id),
+                format!(
+                    "ls -ld -- {} {}",
+                    shell_quote(&path),
+                    shell_quote(&module_root)
+                ),
             ));
             "unreadable"
         }

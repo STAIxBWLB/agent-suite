@@ -99,3 +99,9 @@ id = "asuite"
 kind = "release"
 source = "STAIxBWLB/agent-suite"
 binaries = ["asuite"]
+
+[[tools]]
+id = "askill"
+kind = "npm"
+source = "@staix/agent-skills"
+binaries = ["askill"]

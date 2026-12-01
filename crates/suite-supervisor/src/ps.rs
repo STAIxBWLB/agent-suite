@@ -569,47 +569,56 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
         )
         .into());
     }
+    let own_uid = suite_catalog::process::invoking_uid();
     let mut records = Vec::new();
     for (line_number, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() < 5 {
-            return Err(format!(
-                "malformed macOS ps row {} (expected PID, PPID, UID, RSS and command)",
-                line_number + 1
-            )
-            .into());
+        if let Some(record) = parse_macos_ps_row(line, line_number + 1, own_uid)? {
+            records.push(record);
         }
-        // ponytail: macOS ps flattens argv, so this cannot recover spaces inside an operand.
-        let argv = fields[4..]
-            .iter()
-            .map(|field| (*field).to_owned())
-            .collect::<Vec<_>>();
-        let numeric = |index: usize, name: &str| {
-            fields[index].parse::<u32>().map_err(|error| {
-                format!(
-                    "invalid {name} in macOS ps row {}: {error}",
-                    line_number + 1
-                )
-            })
-        };
-        records.push(ProcessRecord {
-            pid: numeric(0, "PID")?,
-            ppid: numeric(1, "PPID")?,
-            uid: numeric(2, "UID")?,
-            rss_bytes: fields[3]
-                .parse::<u64>()
-                .map_err(|error| {
-                    format!("invalid RSS in macOS ps row {}: {error}", line_number + 1)
-                })?
-                .saturating_mul(1024),
-            command: argv.join(" "),
-            argv,
-            sockets_or_ports: Vec::new(),
-        });
     }
-    let own_uid = suite_catalog::process::invoking_uid();
-    records.retain(|record| record.uid == own_uid);
     Ok((records, Vec::new()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ps_row(line: &str, row: usize, own_uid: u32) -> Result<Option<ProcessRecord>> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    if fields.len() < 5 {
+        return Err(format!(
+            "malformed macOS ps row {row} (expected PID, PPID, UID, RSS and command)"
+        )
+        .into());
+    }
+    // Darwin ps can print an unsigned UID in signed form, such as -2 for nobody.
+    let uid = fields[2]
+        .parse::<u32>()
+        .or_else(|_| fields[2].parse::<i32>().map(|uid| uid as u32))
+        .map_err(|error| format!("invalid UID in macOS ps row {row}: {error}"))?;
+    if uid != own_uid {
+        return Ok(None);
+    }
+
+    // ponytail: macOS ps flattens argv, so this cannot recover spaces inside an operand.
+    let argv = fields[4..]
+        .iter()
+        .map(|field| (*field).to_owned())
+        .collect::<Vec<_>>();
+    let numeric = |index: usize, name: &str| {
+        fields[index]
+            .parse::<u32>()
+            .map_err(|error| format!("invalid {name} in macOS ps row {row}: {error}"))
+    };
+    Ok(Some(ProcessRecord {
+        pid: numeric(0, "PID")?,
+        ppid: numeric(1, "PPID")?,
+        uid,
+        rss_bytes: fields[3]
+            .parse::<u64>()
+            .map_err(|error| format!("invalid RSS in macOS ps row {row}: {error}"))?
+            .saturating_mul(1024),
+        command: argv.join(" "),
+        argv,
+        sockets_or_ports: Vec::new(),
+    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -695,9 +704,25 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessRecord, process_table_from};
+    use super::{ProcessRecord, parse_macos_ps_row, process_table_from};
     use std::path::Path;
     use suite_catalog::catalog::Catalog;
+
+    #[test]
+    fn macos_ps_skips_nobody_and_keeps_own_uid() {
+        let rows = [
+            "12 1 -2 64 /usr/sbin/distnoted agent",
+            "42 1 501 128 asuite mcp-shim amem",
+        ];
+        let mut records = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            records.extend(parse_macos_ps_row(row, index + 1, 501).unwrap());
+        }
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].pid, 42);
+        assert_eq!(records[0].uid, 501);
+        assert_eq!(records[0].rss_bytes, 128 * 1024);
+    }
 
     #[test]
     fn fixture_process_table_reports_issue_one_layers_and_rss_totals() {

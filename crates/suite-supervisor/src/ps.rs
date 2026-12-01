@@ -247,13 +247,14 @@ fn hub_release_script(program: &Path, root: &Path) -> bool {
     let Ok(relative) = program.strip_prefix(root) else {
         return false;
     };
-    let mut components = relative.iter();
-    components.next().is_some()
+    // Preserved sources can sit directly under releases or under a version.
+    let mut components = relative.iter().rev();
+    components.by_ref().take(3).eq(["main.ts", "cli", "src"])
         && components
             .next()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("source-") && name.len() > "source-".len())
-        && components.eq(["src", "cli", "main.ts"])
+        && components.nth(1).is_none()
 }
 
 fn console_program(program: &str, roots: &LaunchRoots) -> bool {
@@ -746,6 +747,27 @@ binaries = ["amem"]
                 &[],
             ),
             fixture_record(
+                22,
+                1,
+                220,
+                &[
+                    "bun",
+                    "/hub/releases/source-def/src/cli/main.ts",
+                    "--project",
+                    "/repo",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(23, 22, 330, &["codex", "app-server"], &[]),
+            fixture_record(
+                24,
+                1,
+                770,
+                &["bun", "/hub/releases/source-def/src/cli/main.ts", "codex"],
+                &[],
+            ),
+            fixture_record(
                 30,
                 1,
                 400,
@@ -851,6 +873,19 @@ binaries = ["amem"]
                 ],
                 &[],
             ),
+            fixture_record(
+                88,
+                1,
+                980,
+                &[
+                    "bun",
+                    "/hub/releases/extra/0.50.0/source-def/src/cli/main.ts",
+                    "--project",
+                    "/repo",
+                    "daemon",
+                ],
+                &[],
+            ),
         ];
         let report = process_table_from(
             Path::new("/suite"),
@@ -882,7 +917,7 @@ binaries = ["amem"]
                 .iter()
                 .map(|layer| layer.count)
                 .collect::<Vec<_>>(),
-            [1; 8]
+            [2, 2, 1, 1, 1, 2, 1, 1]
         );
         assert_eq!(
             report
@@ -890,7 +925,7 @@ binaries = ["amem"]
                 .iter()
                 .map(|layer| layer.rss_bytes)
                 .collect::<Vec<_>>(),
-            [200, 300, 400, 500, 600, 700, 100, 800]
+            [420, 630, 400, 500, 600, 1470, 100, 800]
         );
         assert_eq!(
             report.warnings,

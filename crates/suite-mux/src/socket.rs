@@ -20,13 +20,15 @@ impl SocketListener {
     ///
     /// The suite home must already exist. An occupied socket path is refused.
     pub fn bind(suite_home: &Path, tool: &str, version: &str) -> io::Result<Self> {
-        for value in [tool, version] {
+        for (field, value) in [("tool", tool), ("version", version)] {
             if !matches!(Path::new(value).components().next(), Some(Component::Normal(part)) if part == value)
                 || value.as_bytes().contains(&0)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "tool and version must be single path components",
+                    format!(
+                        "invalid socket {field} {value:?}: expected one path component; check the tool ID and version in the catalog or the tool manifest"
+                    ),
                 ));
             }
         }
@@ -217,6 +219,20 @@ mod tests {
     #[test]
     fn bind_errors_keep_the_kind_and_explain_the_remedy() {
         let home = suite_home();
+        let invalid = SocketListener::bind(home.path(), "fixture", "1.0/beta")
+            .err()
+            .unwrap();
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            invalid
+                .to_string()
+                .contains(r#"invalid socket version "1.0/beta""#)
+        );
+        assert!(
+            invalid
+                .to_string()
+                .contains("check the tool ID and version")
+        );
         let missing = home.path().join("missing");
         let error = SocketListener::bind(&missing, "fixture", "1.0.0")
             .err()

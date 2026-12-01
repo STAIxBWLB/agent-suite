@@ -2216,3 +2216,70 @@ fn mcp_foreign_edit_during_an_interrupted_apply_names_the_receipt_and_restore_st
     );
     assert_eq!(action["file"], config.to_str().unwrap());
 }
+
+#[test]
+fn mcp_foreign_edit_during_an_interrupted_undo_keeps_other_entries() {
+    let fixture = two_tool_fixture();
+    let config = fixture.home.join(".claude.json");
+    fs::write(&config, b"{}\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let target = Target {
+        host: "claude".into(),
+        file: config.clone(),
+        name: "fixture".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing receipt");
+    };
+    // The undo journal records the live file holding both entries, which is
+    // not the first tool's after image.
+    let mode = fs::metadata(&config).unwrap().permissions().mode() & 0o7777;
+    let live = suite_hosts::receipt::Image::new(fs::read(&config).unwrap(), mode);
+    assert_ne!(live, stored.after);
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Undo,
+        start: suite_hosts::receipt::image_digest(&live).unwrap(),
+        result: suite_hosts::receipt::image_digest(&suite_hosts::receipt::Image::new(b"x", mode))
+            .unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    fs::write(&config, b"{\"foreign\": true}\n").unwrap();
+    let output = fixture.run(&[
+        "sync", "--hosts", "claude", "--tools", "fixture", "--undo", "--json",
+    ]);
+    assert!(!output.status.success());
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let action = find(&actions, "claude", "fixture");
+    assert_eq!(action["code"], "pending-operation", "{actions}");
+    let reason = action["reason"].as_str().unwrap();
+    assert!(!reason.contains("after image"), "{reason}");
+    assert!(
+        reason.contains("keeping every other entry") && reason.contains(path.to_str().unwrap()),
+        "{reason}"
+    );
+}
+
+#[test]
+fn default_undo_does_not_recreate_a_removed_config_root() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    let root = fixture.home.join(".codex");
+    assert!(root.join("config.toml").exists());
+    fs::remove_dir_all(&root).unwrap();
+    let undo = fixture.checked(&["sync", "--undo", "--json"]);
+    assert_eq!(
+        find(&undo, "codex", "*")["code"],
+        "host-not-installed",
+        "{undo}"
+    );
+    assert!(!root.exists());
+}

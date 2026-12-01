@@ -103,9 +103,9 @@ pub fn undo_at_result(root: &Path, directory: &Path, tool: &str) -> Result<bool>
     Ok(receipt::image_digest(&live)? == pending.result)
 }
 
-/// Another writer changed the manifest during an interrupted operation. The
-/// receipt's after image matches the journal (the result of an apply, the
-/// start of an undo), so restoring it lets the operation be finished.
+/// Another writer changed the manifest during an interrupted operation.
+/// Restoring the receipt's after image (an apply's result) or before image
+/// (an undo's result) lets the operation be finished.
 fn foreign_edit(
     file: &Path,
     receipt_path: &Path,
@@ -115,7 +115,10 @@ fn foreign_edit(
     // an undo's before image (then undo only clears the receipt).
     let (image, next) = match kind {
         Operation::Apply => ("after", "rerun the command"),
-        Operation::Undo => ("before", "rerun asuite sync --hosts console --undo"),
+        Operation::Undo => (
+            "before",
+            "rerun asuite sync --hosts console --undo with --tools naming the package that provides this slot",
+        ),
     };
     refuse(
         "pending-operation",

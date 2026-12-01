@@ -406,7 +406,7 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
                 ));
             }
             let backup = recovery(&path, &previous.target, pending)?;
-            if !at_result(&target.file, &path, pending, &current)? {
+            if !at_result(&target.file, &path, pending, &previous.after, &current)? {
                 if after != previous.after {
                     return Err(refuse(
                         "pending-operation",
@@ -502,7 +502,13 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
     })
 }
 
-fn at_result(file: &Path, path: &Path, pending: &Pending, current: &Image) -> Result<bool> {
+fn at_result(
+    file: &Path,
+    path: &Path,
+    pending: &Pending,
+    after: &Image,
+    current: &Image,
+) -> Result<bool> {
     let actual = receipt::image_digest(current)?;
     if actual == pending.start {
         return Ok(false);
@@ -510,16 +516,31 @@ fn at_result(file: &Path, path: &Path, pending: &Pending, current: &Image) -> Re
     if actual == pending.result {
         return Ok(true);
     }
-    // Another writer changed the file mid-operation. The receipt's after
-    // image is the journal's apply result and an undo's start, so restoring
-    // it lets the interrupted command finish.
+    // Another writer changed the file mid-operation. Offer the receipt's
+    // after image only when it is one of the journal's images; otherwise
+    // other entries changed the file since, and restoring it would drop them.
+    // An undo's journal records the whole live file at its start, which
+    // includes later entries and edits, so only an apply gets this step.
+    let after = receipt::image_digest(after)?;
+    let step = if pending.kind == Operation::Apply
+        && (after == pending.start || after == pending.result)
+    {
+        format!(
+            "keep a copy if the edit matters, restore the file from the after image in receipt {}, then rerun the command",
+            path.display()
+        )
+    } else {
+        format!(
+            "undo only the foreign change so the file is again as the interrupted command left it, keeping every other entry (the pending journal in receipt {} records the expected digests), then rerun the command",
+            path.display()
+        )
+    };
     Err(refuse(
         "pending-operation",
         file,
         format!(
-            "{} changed during an interrupted operation; keep a copy if the edit matters, restore the file from the after image in receipt {}, then rerun the command",
-            file.display(),
-            path.display()
+            "{} changed during an interrupted operation; {step}",
+            file.display()
         ),
     ))
 }
@@ -627,11 +648,11 @@ pub fn undo_entry(
                 if receipt::image_digest(&current)? != pending.start {
                     // At the apply's result the apply can be retried; any
                     // other image is a foreign edit, refused with its recovery.
-                    at_result(&target.file, &path, pending, &current)?;
+                    at_result(&target.file, &path, pending, &stored.after, &current)?;
                     return Err(refuse(
                         "pending-operation",
                         &path,
-                        "retry the interrupted apply before undoing",
+                        "rerun the interrupted apply (asuite sync --apply for this host and tool), then the undo",
                     ));
                 }
                 let backup = recovery(&path, &stored.target, pending)?;
@@ -660,7 +681,7 @@ pub fn undo_entry(
             Change::Removed
         };
         if let Some(pending) = &stored.pending
-            && at_result(&target.file, &path, pending, &current)?
+            && at_result(&target.file, &path, pending, &stored.after, &current)?
         {
             receipt::write_receipt(&path, &image, None)?;
             return Ok(outcome(&target, path, change, None));

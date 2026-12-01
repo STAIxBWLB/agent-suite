@@ -294,14 +294,23 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         // An undo still visits a host whose root is gone while an owned
         // receipt targets it (claude keeps ~/.claude.json outside ~/.claude);
         // a named --tools undo counts only the selected tools' receipts.
+        // Only a receipt for an existing file outside the missing root counts:
+        // one inside it would make the undo recreate the root.
+        let root = paths
+            .roots
+            .get(host)
+            .and_then(|roots| roots.current.first());
+        let reachable =
+            |file: &Path| root.is_none_or(|root| !file.starts_with(root)) && file.exists();
         let owned_here = owned.as_ref().is_some_and(|scan| {
-            if walk {
-                scan.targets_host(host)
-            } else {
-                placements
-                    .values()
-                    .any(|(_, mcp, _)| scan.targets_entry(host, &mcp.server))
-            }
+            scan.receipts.iter().any(|receipt| {
+                receipt.target.host == host
+                    && reachable(&receipt.target.file)
+                    && (walk
+                        || placements
+                            .values()
+                            .any(|(_, mcp, _)| mcp.server == receipt.target.name))
+            })
         });
         let undo_visits = options.undo && owned_here;
         let may_skip = !explicit_hosts && !undo_visits;
@@ -323,6 +332,14 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     );
                     action.file = Some(root.clone());
                     actions.push(action);
+                    // A skipped host still reports its invalid receipts.
+                    if walk && let Some(scan) = owned.as_ref() {
+                        for (file, error) in scan.invalid.get(host).into_iter().flatten() {
+                            let mut action = Action::new(host, "*").refused(error.as_ref());
+                            action.file = Some(file.clone());
+                            actions.push(action);
+                        }
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -547,19 +564,6 @@ impl OwnedReceipts {
             })
             .max()
             .unwrap_or(0)
-    }
-
-    fn targets_entry(&self, host: &str, server: &str) -> bool {
-        self.receipts
-            .iter()
-            .any(|receipt| receipt.target.host == host && receipt.target.name == server)
-    }
-
-    fn targets_host(&self, host: &str) -> bool {
-        self.receipts
-            .iter()
-            .any(|receipt| receipt.target.host == host)
-            || self.invalid.contains_key(host)
     }
 }
 

@@ -107,3 +107,32 @@ fn a_foreign_edit_during_an_interrupted_apply_still_refuses() {
         assert!(error.to_string().contains("pending-operation"), "{error}");
     }
 }
+
+#[test]
+fn undo_resumes_after_its_own_journal_over_an_interrupted_apply() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, receipts) = (base.join("plugins"), base.join("receipts"));
+    let original = interrupted(&root, &receipts, false);
+    let target = Target {
+        host: "console".into(),
+        file: root.join("fixture.json"),
+        name: "fixture".into(),
+    };
+    let path = receipt::receipt_path(&receipts, &target).unwrap();
+    let (image, Some(mut stored)) = receipt::read_receipt(&path, &target).unwrap() else {
+        panic!("missing receipt");
+    };
+    let live = Image::new(fs::read(&target.file).unwrap(), stored.after.mode);
+    stored.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&live).unwrap(),
+        result: receipt::image_digest(&stored.before).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    assert_eq!(
+        console::undo(&root, &receipts, "fixture").unwrap(),
+        "restored"
+    );
+    assert_eq!(fs::read(&target.file).unwrap(), original);
+}

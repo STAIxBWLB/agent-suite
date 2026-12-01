@@ -216,18 +216,29 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     }
     for host in hosts {
         if host == "console" {
-            if !explicit_hosts
-                && let Ok(hub) = hub_home(&home, &variables)
-                && std::fs::symlink_metadata(&hub).is_err()
-            {
-                actions.push(Action::new(host, "*").skipped(
-                    "host-not-installed",
-                    format!(
-                        "{} does not exist; name console in --hosts to create it",
-                        hub.display()
-                    ),
-                ));
-                continue;
+            if !explicit_hosts && let Ok(hub) = hub_home(&home, &variables) {
+                // The console's own directory, not the hub home: the default
+                // suite home lives under the hub home, so that always exists.
+                let root = hub.join("console");
+                match missing(&root) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let mut action = Action::new(host, "*").skipped(
+                            "host-not-installed",
+                            format!(
+                                "{} does not exist; name console in --hosts to create it",
+                                root.display()
+                            ),
+                        );
+                        action.file = Some(root);
+                        actions.push(action);
+                        continue;
+                    }
+                    Err(error) => {
+                        actions.push(Action::new(host, "*").refused(error.as_ref()));
+                        continue;
+                    }
+                }
             }
             match console_actions(context, &variables, &tools, &current, &options) {
                 Ok(results) => actions.extend(results),
@@ -259,18 +270,26 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 .roots
                 .get(host)
                 .and_then(|roots| roots.current.first())
-            && std::fs::symlink_metadata(root).is_err()
         {
-            let mut action = Action::new(host, "*").skipped(
-                "host-not-installed",
-                format!(
-                    "config root {} does not exist; name {host} in --hosts to create it",
-                    root.display()
-                ),
-            );
-            action.file = Some(root.clone());
-            actions.push(action);
-            continue;
+            match missing(root) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let mut action = Action::new(host, "*").skipped(
+                        "host-not-installed",
+                        format!(
+                            "config root {} does not exist; name {host} in --hosts to create it",
+                            root.display()
+                        ),
+                    );
+                    action.file = Some(root.clone());
+                    actions.push(action);
+                    continue;
+                }
+                Err(error) => {
+                    actions.push(Action::new(host, "*").refused(error.as_ref()));
+                    continue;
+                }
+            }
         }
         let directory = paths.suite_receipts.as_deref();
         let undo = |action: &mut Action, server: &str| -> Result<suite_hosts::entry::Change> {
@@ -314,7 +333,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
             actions.push(action);
         }
+        // Only an unrestricted --tools reaches entries outside the active
+        // placements; a named selection never touches other tools' entries.
         if options.undo
+            && options.tools == "all"
             && let Some(dir) = directory
         {
             let known: BTreeSet<_> = placements
@@ -329,7 +351,12 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 .flatten()
                 .collect();
             match owned_entry_names(dir, host, &files) {
-                Ok(names) => {
+                Ok((names, invalid)) => {
+                    for (file, error) in invalid {
+                        let mut action = Action::new(host, "*").refused(error.as_ref());
+                        action.file = Some(file);
+                        actions.push(action);
+                    }
                     for name in names
                         .iter()
                         .rev()
@@ -376,50 +403,91 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` is absent. Only `NotFound` counts; any other error (for
+/// example permission denied) is returned so the host is refused, not skipped.
+fn missing(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!(
+            "inspect {}: {error}; check its permissions and retry",
+            path.display()
+        )
+        .into()),
+    }
+}
+
+type InvalidReceipts = Vec<(PathBuf, Box<dyn std::error::Error + Send + Sync>)>;
+
 /// Names of MCP entries whose suite receipts `asuite` owns for `host` and one
 /// of its config `files`, so undo reaches entries of deactivated tools and of
-/// servers renamed between versions.
-fn owned_entry_names(directory: &Path, host: &str, files: &[&PathBuf]) -> Result<Vec<String>> {
+/// servers renamed between versions. Receipts that cannot be read or parsed
+/// are returned separately so undo refuses instead of reporting success.
+fn owned_entry_names(
+    directory: &Path,
+    host: &str,
+    files: &[&PathBuf],
+) -> Result<(Vec<String>, InvalidReceipts)> {
+    let unreadable = |error: std::io::Error| -> Box<dyn std::error::Error + Send + Sync> {
+        format!(
+            "read suite receipts {}: {error}; check its permissions and retry",
+            directory.display()
+        )
+        .into()
+    };
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(format!(
-                "read suite receipts {}: {error}; check its permissions and retry",
-                directory.display()
-            )
-            .into());
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()));
         }
+        Err(error) => return Err(unreadable(error)),
     };
     let mut names = BTreeSet::new();
+    let mut invalid = InvalidReceipts::new();
     for entry in entries {
-        let path = entry?.path();
+        let path = entry.map_err(unreadable)?.path();
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !file_name.starts_with("entry-")
-            || !file_name.ends_with(".json")
-            || !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
-        {
+        if !file_name.starts_with("entry-") || !file_name.ends_with(".json") {
             continue;
         }
-        let Some(receipt) = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        else {
-            continue;
+        let parsed = std::fs::symlink_metadata(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|metadata| {
+                if metadata.is_file() {
+                    Ok(())
+                } else {
+                    Err("not a regular file".to_owned())
+                }
+            })
+            .and_then(|()| std::fs::read(&path).map_err(|error| error.to_string()))
+            .and_then(|bytes| {
+                serde_json::from_slice::<suite_hosts::receipt::Receipt>(&bytes)
+                    .map_err(|error| error.to_string())
+            });
+        let receipt = match parsed {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                invalid.push((
+                    path.clone(),
+                    Box::new(Refusal {
+                        code: "invalid-receipt",
+                        file: path,
+                        reason: format!("suite receipt cannot be read for undo: {error}"),
+                    }),
+                ));
+                continue;
+            }
         };
-        if receipt["owner"].as_str() == Some(OWNER)
-            && receipt["host"].as_str() == Some(host)
-            && receipt["file"]
-                .as_str()
-                .is_some_and(|file| files.iter().any(|known| known.as_path() == Path::new(file)))
-            && let Some(name) = receipt["name"].as_str()
+        if receipt.owner.as_deref() == Some(OWNER)
+            && receipt.target.host == host
+            && files.iter().any(|known| **known == receipt.target.file)
         {
-            names.insert(name.to_owned());
+            names.insert(receipt.target.name);
         }
     }
-    Ok(names.into_iter().collect())
+    Ok((names.into_iter().collect(), invalid))
 }
 
 fn suite_path_error(
@@ -832,7 +900,7 @@ fn skill_actions(
                 // AC7: the directory is never changed; hand-over is the owner's undo.
                 Some(refusal) if refusal.code == "skill-tool-marker" => {
                     action.file = Some(refusal.file.clone());
-                    action = action.skipped(refusal.code, error.to_string());
+                    action = action.skipped(refusal.code, refusal.reason.clone());
                 }
                 _ => action = action.refused(error.as_ref()),
             },

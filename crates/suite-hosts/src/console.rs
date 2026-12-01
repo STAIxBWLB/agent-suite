@@ -244,7 +244,9 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
                     "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
                 ));
             }
-            interrupted_apply = pending.kind == Operation::Apply;
+            // An interrupted apply left its start or result; an undo that
+            // stopped after its journal left its start. Both are owned.
+            interrupted_apply = pending.kind == Operation::Apply || digest == pending.start;
         }
         if !interrupted_apply && current != stored.after {
             return Err(refuse(

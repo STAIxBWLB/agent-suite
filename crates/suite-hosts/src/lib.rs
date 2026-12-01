@@ -63,7 +63,7 @@ fn next_step(code: &str) -> Option<&'static str> {
             "Review the OpenCode config overrides and rerun the preview against the reported config."
         }
         "pending-operation" => {
-            "Inspect the reported receipt and retry the interrupted operation before switching between apply and undo."
+            "Compare the reported file with its receipt, restore or reconcile the change, then retry."
         }
         "profile-root-changed" => {
             "Select the original host profile or skill root recorded in the receipt, then retry."

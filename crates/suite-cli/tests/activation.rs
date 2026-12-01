@@ -1395,7 +1395,7 @@ binaries = ["vmem-ui"]
 console_plugin = { path = "plugin.js", api = 1, tool = "vmem", priority = 1 }
 "#;
     let fixture = Fixture::new(catalog);
-    fs::create_dir_all(fixture._temp.path().join("hub")).unwrap();
+    fs::create_dir_all(fixture._temp.path().join("hub/console")).unwrap();
     for id in ["vmem", "vmem-ui"] {
         fixture.stage_with(id, "1.0.0", "exit 0", None, |root| {
             fs::write(root.join("plugin.js"), id).unwrap()
@@ -1562,7 +1562,7 @@ fn tool_marked_skills_are_skipped_with_the_owner_hand_over() {
 }
 
 #[test]
-fn undo_reaches_owned_entries_of_deactivated_and_renamed_servers() {
+fn undo_reaches_owned_entries_of_a_deactivated_tool() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage(
         "fixture",
@@ -1648,4 +1648,75 @@ fn default_sync_skips_hosts_without_a_config_root() {
 
     fixture.checked(&["sync", "--hosts", "pi", "--apply", "--json"]);
     assert!(fixture.home.join(".pi/agent/mcp.json").exists());
+
+    // Default layout: the suite home sits under the hub home, so the hub
+    // home exists; the console is still skipped until its own root exists.
+    let hub = fixture.store.home().parent().unwrap();
+    let mut command = fixture.command(env!("CARGO_BIN_EXE_asuite"));
+    let output = command
+        .env("AGENTHUB_HOME", hub)
+        .args(["sync", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let apply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(find(&apply, "console", "*")["code"], "host-not-installed");
+    assert!(!hub.join("console").exists());
+}
+
+#[test]
+fn undo_of_named_tools_leaves_other_owned_entries_alone() {
+    let catalog = format!(
+        "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    for id in ["fixture", "second"] {
+        fixture.stage(
+            id,
+            "1.0.0",
+            "exit 0",
+            Some(json!({"version": "1.0.0", "mcp": {"server": id}})),
+        );
+    }
+    fixture.checked(&["install", "--all", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let entry = |name: &str| {
+        serde_json::from_slice::<Value>(&fs::read(&config).unwrap()).unwrap()["mcpServers"][name]
+            .clone()
+    };
+    let second = entry("second");
+    assert!(second.is_object());
+    // Deactivate second: a named --tools undo must still not reach it.
+    fs::remove_file(fixture.store.package_dir("second").join("current")).unwrap();
+    let undo = fixture.checked(&[
+        "sync", "--hosts", "claude", "--tools", "fixture", "--undo", "--json",
+    ]);
+    assert!(
+        undo.as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["tool"] != "second")
+    );
+    assert!(entry("fixture").is_null());
+    assert_eq!(entry("second"), second);
+
+    // An unreadable owned receipt refuses the unrestricted undo by name.
+    let receipts = fixture.store.home().join("receipts");
+    let broken = receipts.join(format!("entry-{}.json", "0".repeat(64)));
+    fs::write(&broken, "not json").unwrap();
+    let output = fixture.run(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert!(!output.status.success());
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let action = find(&refused, "claude", "*");
+    assert_eq!(action["code"], "invalid-receipt");
+    assert_eq!(action["file"], broken.to_str().unwrap());
+    fs::remove_file(&broken).unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert!(entry("second").is_null());
 }

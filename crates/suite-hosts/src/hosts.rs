@@ -84,7 +84,8 @@ pub struct Host {
 pub struct SkillHost {
     pub path: String,
     #[serde(rename = "override")]
-    pub home_override: HomeOverride,
+    pub home_override: Option<HomeOverride>,
+    pub project: Option<String>,
     pub preferred_override: Option<HomeOverride>,
     pub managed_profile: Option<String>,
     pub verified: Vec<String>,

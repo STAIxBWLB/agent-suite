@@ -1,11 +1,11 @@
 {
   "repository": "STAIxBWLB/agent-hosts",
-  "tag": "v0.4.0",
-  "commit": "facec15f9b3558269fc28b4c1ff6c05b9020db90",
+  "tag": "v0.5.0",
+  "commit": "ba212ec3a775aaaf8af845de9b63fe5dd2de368c",
   "manifest": "fixtures/MANIFEST.sha256",
-  "manifestSha256": "755c7b602ca0034575583883040684dc025c85f5c4e0ae08e9bafd10d450ae96",
+  "manifestSha256": "53d5bbda327416c618e6add21c98b21945036412e9bc2127b4f883e60aa718c6",
   "derivedFiles": {
-    "hosts.json": "f7f5df8960e016bbd813a9e962e806802671e53a35f51becbd3235fd60445f7a",
+    "hosts.json": "4a0f35f6bd0a352a6bcc2ccf8f54b06450867fac6474e25cd7132e8d4bef9d03",
     "LICENSE": "e9a11ae725493a4c7c96268855ca39b1dc4a250d8c7ddbd2b46ef35b9f633342"
   }
 }

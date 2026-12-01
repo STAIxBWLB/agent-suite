@@ -227,63 +227,92 @@ pub fn resolve_skill_roots(
     options: &ResolveOptions<'_>,
 ) -> Result<SkillRoots> {
     let home = canonical(environment.home)?;
+    let workspace = options
+        .workspace
+        .filter(|path| !path.as_os_str().is_empty());
     let mut result = SkillRoots::default();
     for id in selected(options.hosts, TABLE.skills.keys().map(String::as_str)) {
         let Some(host) = TABLE.skills.get(id) else {
             continue;
         };
-        if !options.scopes.contains(&Scope::User) {
-            result.roots.insert(id.into(), Vec::new());
-            continue;
-        }
-        let preferred = host.preferred_override.as_ref().filter(|rule| {
-            environment
-                .get(&rule.key)
-                .is_some_and(|value| !value.is_empty())
-        });
-        let rule = preferred.unwrap_or(&host.home_override);
-        if environment
-            .get(&rule.key)
-            .is_some_and(|value| value.contains(char::from(0)))
-        {
+        let project = options
+            .scopes
+            .contains(&Scope::Project)
+            .then_some(host.project.as_deref())
+            .flatten();
+        if project.is_some() && workspace.is_none() {
             result.refusals.push(Refusal {
-                host: id.into(), code: "invalid-skill-override", variable: rule.key.clone(), file: None,
-                reason: format!("{} contains a NUL character; supply an absolute directory or unset the override", rule.key),
+                host: id.into(),
+                code: "invalid-target",
+                variable: String::new(),
+                file: None,
+                reason: format!("{id}: supply a workspace root to resolve the project skill root"),
             });
             continue;
         }
-        let root = match config_root(id, rule, environment, &home) {
-            Ok(root) => root,
-            Err(refusal) => {
-                result.refusals.push(refusal);
-                continue;
-            }
-        };
-        let from = root.join(if preferred.is_some() {
-            "skills"
-        } else {
-            &host.path
-        });
-        let personal = home.join(&host.home_override.directory).join(&host.path);
-        let orca = environment.trimmed("ORCA_USER_DATA_PATH").map_or_else(
-            || home.join("Library/Application Support/orca"),
-            PathBuf::from,
-        );
-        if options.redirect_managed_profiles
-            && from != personal
-            && let Some(profile) = host.managed_profile.as_deref()
-            && managed_profile(&root, profile, &orca)?
-        {
-            result.redirects.push(Redirect {
-                target: id.into(),
-                from,
-                to: personal.clone(),
-                reason: "The managed profile uses the personal skill root",
+
+        let mut roots = Vec::new();
+        if options.scopes.contains(&Scope::User) {
+            let preferred = host.preferred_override.as_ref().filter(|rule| {
+                environment
+                    .get(&rule.key)
+                    .is_some_and(|value| !value.is_empty())
             });
-            result.roots.insert(id.into(), vec![personal]);
-        } else {
-            result.roots.insert(id.into(), vec![from]);
+            let rule = preferred.or(host.home_override.as_ref());
+            let root = if let Some(rule) = rule {
+                if environment
+                    .get(&rule.key)
+                    .is_some_and(|value| value.contains(char::from(0)))
+                {
+                    result.refusals.push(Refusal {
+                        host: id.into(), code: "invalid-skill-override", variable: rule.key.clone(), file: None,
+                        reason: format!("{} contains a NUL character; supply an absolute directory or unset the override", rule.key),
+                    });
+                    continue;
+                }
+                match config_root(id, rule, environment, &home) {
+                    Ok(root) => root,
+                    Err(refusal) => {
+                        result.refusals.push(refusal);
+                        continue;
+                    }
+                }
+            } else {
+                home.clone()
+            };
+            let from = root.join(if preferred.is_some() {
+                "skills"
+            } else {
+                &host.path
+            });
+            let personal = host.home_override.as_ref().map_or_else(
+                || home.join(&host.path),
+                |rule| home.join(&rule.directory).join(&host.path),
+            );
+            if options.redirect_managed_profiles
+                && from != personal
+                && let Some(profile) = host.managed_profile.as_deref()
+                && managed_profile(
+                    &root,
+                    profile,
+                    &environment.orca_home("ORCA_USER_DATA_PATH"),
+                )?
+            {
+                result.redirects.push(Redirect {
+                    target: id.into(),
+                    from,
+                    to: personal.clone(),
+                    reason: "The managed profile uses the personal skill root",
+                });
+                roots.push(personal);
+            } else {
+                roots.push(from);
+            }
         }
+        if let Some((project, workspace)) = project.zip(workspace) {
+            roots.push(normalize(&workspace.join(project)));
+        }
+        result.roots.insert(id.into(), roots);
     }
     Ok(result)
 }
@@ -357,13 +386,14 @@ fn config_root(
         return Err(relative_refusal(id, key));
     }
     let given = normalize(&expanded);
-    if !matches!(rule.rule, OverrideRule::AbsoluteOnly) {
-        let current_home = environment
-            .trimmed("HOME")
-            .map_or_else(|| home.to_owned(), |value| normalize(Path::new(value)));
-        if let Ok(within) = given.strip_prefix(current_home) {
-            return Ok(home.join(within));
-        }
+    if matches!(rule.rule, OverrideRule::AbsoluteOnly) {
+        return Ok(given);
+    }
+    let current_home = environment
+        .trimmed("HOME")
+        .map_or_else(|| home.to_owned(), |value| normalize(Path::new(value)));
+    if let Ok(within) = given.strip_prefix(current_home) {
+        return Ok(home.join(within));
     }
     Ok(given)
 }
@@ -373,6 +403,9 @@ fn normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
+            Component::ParentDir if result.as_os_str().is_empty() || result.ends_with("..") => {
+                result.push("..");
+            }
             Component::ParentDir => {
                 result.pop();
             }

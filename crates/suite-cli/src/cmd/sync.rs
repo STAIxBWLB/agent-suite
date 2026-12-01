@@ -214,6 +214,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     if options.undo {
         ordered_placements.reverse();
     }
+    let mut reported_invalid = BTreeSet::new();
     for host in hosts {
         if host == "console" {
             if !explicit_hosts && let Ok(hub) = hub_home(&home, &variables) {
@@ -353,6 +354,9 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             match owned_entry_names(dir, host, &files) {
                 Ok((names, invalid)) => {
                     for (file, error) in invalid {
+                        if !reported_invalid.insert(file.clone()) {
+                            continue;
+                        }
                         let mut action = Action::new(host, "*").refused(error.as_ref());
                         action.file = Some(file);
                         actions.push(action);

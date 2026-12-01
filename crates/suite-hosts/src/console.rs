@@ -55,10 +55,27 @@ pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Pat
     let Some(stored) = stored.filter(|receipt| receipt.owner.as_deref() == Some(OWNER)) else {
         return Ok(false);
     };
+    if undo_finished(&target, &stored)? {
+        return Ok(false);
+    }
     let manifest: serde_json::Value = serde_json::from_str(&stored.after.text("{}")?)?;
     Ok(manifest["module"]
         .as_str()
         .is_some_and(|module| Path::new(module).starts_with(package)))
+}
+
+/// An undo that stopped after publishing its result but before clearing the
+/// receipt: the manifest no longer belongs to asuite.
+fn undo_finished(target: &Target, stored: &Receipt) -> Result<bool> {
+    let Some(pending) = stored
+        .pending
+        .as_ref()
+        .filter(|pending| pending.kind == Operation::Undo)
+    else {
+        return Ok(false);
+    };
+    let live = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+    Ok(receipt::image_digest(&live)? == pending.result)
 }
 
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
@@ -83,6 +100,14 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
         && let Some(pending) = &previous.pending
     {
         let live = receipt::image_digest(&before)?;
+        if pending.kind == Operation::Undo && live == pending.result {
+            // Never re-add what the user undid; finishing the undo clears it.
+            return Err(refuse(
+                "pending-operation",
+                &file,
+                "an interrupted console undo already restored this manifest; run asuite sync --hosts console --undo to finish it before applying again",
+            ));
+        }
         if live != pending.start && live != pending.result {
             return Err(refuse(
                 "pending-operation",

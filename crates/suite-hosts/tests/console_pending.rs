@@ -136,3 +136,44 @@ fn undo_resumes_after_its_own_journal_over_an_interrupted_apply() {
     );
     assert_eq!(fs::read(&target.file).unwrap(), original);
 }
+
+#[test]
+fn an_interrupted_undo_at_its_result_is_never_reapplied() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, receipts) = (base.join("plugins"), base.join("receipts"));
+    fs::create_dir_all(&root).unwrap();
+    let module = Path::new("/pkg/1/a.js");
+    console::apply(console::plan(&root, &receipts, &plugin(module), true).unwrap()).unwrap();
+    let target = Target {
+        host: "console".into(),
+        file: root.join("fixture.json"),
+        name: "fixture".into(),
+    };
+    let path = receipt::receipt_path(&receipts, &target).unwrap();
+    let (image, Some(mut stored)) = receipt::read_receipt(&path, &target).unwrap() else {
+        panic!("missing receipt");
+    };
+    stored.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&stored.after).unwrap(),
+        result: receipt::image_digest(&stored.before).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    fs::remove_file(&target.file).unwrap();
+
+    assert!(!console::owned_by_package(&root, &receipts, "fixture", Path::new("/pkg")).unwrap());
+    for repair in [false, true] {
+        let error = console::plan(&root, &receipts, &plugin(module), repair)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("pending-operation"), "{error}");
+    }
+    assert!(!target.file.exists());
+    assert_eq!(
+        console::undo(&root, &receipts, "fixture").unwrap(),
+        "removed"
+    );
+    assert!(receipt::read_receipt(&path, &target).unwrap().1.is_none());
+    assert!(!target.file.exists());
+}

@@ -25,12 +25,12 @@ fn checked(output: Output) -> Output {
     output
 }
 
-fn stage(suite: &Path, id: &str, shared: bool) {
+fn stage(suite: &Path, id: &str, version: &str, shared: bool) {
     let store = Store::new(suite);
     let catalog = Catalog::load(suite).unwrap();
     let tool = catalog.get(id).unwrap();
-    let version = Version::parse(VERSION).unwrap();
-    let mut metadata = json!({ "version": VERSION, "mcp": { "server": id } });
+    let mut metadata = json!({ "version": version, "mcp": { "server": id } });
+    let version = Version::parse(version).unwrap();
     if shared {
         metadata["mcp"]["shared"] = json!(true);
         metadata["mcp"]["env"] = json!(["FIXTURE", "UNSET"]);
@@ -39,7 +39,9 @@ fn stage(suite: &Path, id: &str, shared: bool) {
     store
         .install_staged(tool, &version, |root| {
             let program = root.join("server.py");
-            fs::write(&program, include_bytes!("fixtures/shared-backend.py"))?;
+            let source = include_str!("fixtures/shared-backend.py")
+                .replace("FIXTURE_PACKAGE_VERSION", &version.to_string());
+            fs::write(&program, source)?;
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
             Ok(StagedPackage {
                 binaries: [(id.to_owned(), PathBuf::from("server.py"))].into(),
@@ -50,8 +52,7 @@ fn stage(suite: &Path, id: &str, shared: bool) {
         .unwrap();
 }
 
-#[test]
-fn shared_sessions_and_u3_fallback() {
+fn shared_fixture(lifetime: bool) {
     // Use a short path so the full versioned socket fits Darwin's sockaddr_un.
     let cross_platform_temp = tempfile::Builder::new()
         .prefix("stai-")
@@ -86,8 +87,12 @@ mcp = { server = "plain-fixture" }
 "#,
     )
     .unwrap();
-    stage(&suite, "shared-fixture", true);
-    stage(&suite, "plain-fixture", false);
+    stage(&suite, "shared-fixture", VERSION, true);
+    if lifetime {
+        stage(&suite, "shared-fixture", "2.0.0", true);
+    } else {
+        stage(&suite, "plain-fixture", VERSION, false);
+    }
     let command = |program: &str| {
         let mut command = Command::new(program);
         command
@@ -99,23 +104,31 @@ mcp = { server = "plain-fixture" }
         command
     };
     let binary = env!("CARGO_BIN_EXE_asuite");
-    checked(
-        command(binary)
-            .args(["install", "shared-fixture", "plain-fixture"])
-            .output()
-            .unwrap(),
-    );
+    let tools = if lifetime {
+        &["shared-fixture"][..]
+    } else {
+        &["shared-fixture", "plain-fixture"][..]
+    };
+    checked(command(binary).arg("install").args(tools).output().unwrap());
     let script = Path::new(FIXTURE_ROOT).join("scripts/bench-shared-mcp.py");
-    let clients = std::env::var("ASUITE_SHARED_BENCH_CLIENTS").unwrap_or_else(|_| "2".into());
-    let measured = checked(
-        command("python3")
-            .arg(script)
-            .arg(binary)
-            .arg("--clients")
-            .arg(clients)
-            .arg("--fallback")
-            .output()
-            .unwrap(),
-    );
+    let mut test = command("python3");
+    test.arg(script).arg(binary);
+    if lifetime {
+        test.arg("--lifetime");
+    } else {
+        let clients = std::env::var("ASUITE_SHARED_BENCH_CLIENTS").unwrap_or_else(|_| "2".into());
+        test.args(["--clients", &clients, "--fallback"]);
+    }
+    let measured = checked(test.output().unwrap());
     print!("{}", String::from_utf8_lossy(&measured.stdout));
+}
+
+#[test]
+fn shared_sessions_and_u3_fallback() {
+    shared_fixture(false);
+}
+
+#[test]
+fn shared_sessions_keep_their_version_across_update_and_exit_when_idle() {
+    shared_fixture(true);
 }

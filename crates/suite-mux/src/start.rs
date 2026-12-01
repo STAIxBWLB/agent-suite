@@ -10,7 +10,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream,
             process::CommandExt,
         },
@@ -83,10 +83,12 @@ fn connect_or_launch(
     if let Connection::Ready(stream) = connect_existing(path, deadline)? {
         return Ok(stream);
     }
-    let lock = open_start_lock(&path.with_extension("start.lock"))?;
+    // This descriptor stays in the shim. It serializes publication of the
+    // PID on the separate lifetime lock inherited by the backend.
+    let launch_lock = open_start_lock(&path.with_extension("launch.lock"))?;
     loop {
         remaining(deadline)?;
-        match lock.try_lock() {
+        match launch_lock.try_lock() {
             Ok(()) => break,
             Err(TryLockError::WouldBlock) => {
                 if let Connection::Ready(stream) = connect_existing(path, deadline)? {
@@ -98,38 +100,54 @@ fn connect_or_launch(
         }
     }
 
-    // A running backend holds this lock through its inherited descriptor.
-    // Recheck under the lock before deciding to unlink or spawn.
+    let lock = open_start_lock(&path.with_extension("start.lock"))?;
+    loop {
+        if let Connection::Ready(stream) = connect_existing(path, deadline)? {
+            return Ok(stream);
+        }
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                if let Some(pid) = departed_backend(&lock)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "shared backend PID {pid} exited but {} is still held; retry after the process that inherited its lock exits",
+                            path.with_extension("start.lock").display()
+                        ),
+                    ));
+                }
+                pause(deadline)?;
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+
+    // A running backend holds the lifetime lock. Recheck under both locks
+    // before deciding to unlink or spawn.
     loop {
         match connect_existing(path, deadline)? {
             Connection::Ready(stream) => return Ok(stream),
             Connection::Absent => break,
-            Connection::Refused(stale) => {
-                // The backend cleans up its own socket on idle exit. Check the
-                // identity again so a replacement or non-socket never gets removed.
-                match fs::symlink_metadata(path) {
-                    Ok(current) if same_socket(&current, &stale) => match fs::remove_file(path) {
-                        Ok(()) => break,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                        Err(error) => return Err(error),
-                    },
-                    Ok(_) => continue,
+            Connection::Refused(stale) => match fs::symlink_metadata(path) {
+                Ok(current) if same_socket(&current, &stale) => match fs::remove_file(path) {
+                    Ok(()) => break,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                     Err(error) => return Err(error),
-                }
-            }
+                },
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            },
             Connection::Pending => pause(deadline)?,
         }
     }
 
     remaining(deadline)?;
-    let mut child = StartingChild(Some(spawn_backend(
-        path,
-        backend,
-        env_allowlist,
-        idle_timeout,
-        &lock,
-    )?));
+    let child = spawn_backend(path, backend, env_allowlist, idle_timeout, &lock)?;
+    let pid = child.id();
+    let mut child = StartingChild(Some(child));
+    record_backend(&lock, pid)?;
     loop {
         if let Some(status) = child
             .0
@@ -147,6 +165,30 @@ fn connect_or_launch(
         }
         pause(deadline)?;
     }
+}
+
+fn record_backend(lock: &File, pid: u32) -> io::Result<()> {
+    lock.set_len(0)?;
+    lock.write_all_at(format!("{pid}\n").as_bytes(), 0)
+}
+
+fn departed_backend(lock: &File) -> io::Result<Option<libc::pid_t>> {
+    let mut bytes = [0; 32];
+    let count = lock.read_at(&mut bytes, 0)?;
+    let pid = std::str::from_utf8(&bytes[..count])
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .and_then(|text| text.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0);
+    let Some(pid) = pid else {
+        return Ok(None);
+    };
+    // SAFETY: pid is strictly positive and signal zero only checks existence.
+    let result = unsafe { libc::kill(pid, 0) };
+    Ok(
+        (result < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+            .then_some(pid),
+    )
 }
 
 struct StartingChild(Option<Child>);
@@ -679,6 +721,45 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(fs::read_link(&path).unwrap(), target);
+    }
+
+    #[test]
+    fn reports_a_departed_backend_while_an_inherited_lock_is_held() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let lock = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let launcher = home.path().join("holder");
+        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let holder = StartingChild(Some(
+            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock).unwrap(),
+        ));
+        let mut exited = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = exited.id();
+        assert!(exited.wait().unwrap().success());
+        record_backend(&lock, pid).unwrap();
+        drop(lock);
+
+        let error = connect_or_launch(
+            &path,
+            &home.path().join("missing-backend"),
+            &[],
+            Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains(&format!("PID {pid} exited")));
+        assert!(!path.exists());
+        drop(holder);
+        open_start_lock(&path.with_extension("start.lock"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
     }
 
     #[test]

@@ -1,31 +1,84 @@
 use super::Context;
 use semver::Version;
-use std::{collections::BTreeMap, time::Duration};
-use suite_catalog::{Result, activate, process, snapshot};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use suite_catalog::{Result, activate, catalog::Catalog, process, snapshot, store::Store};
 
-pub(super) fn run(context: &Context, id: &str) -> Result<()> {
-    let tool = context
-        .catalog
+pub(super) struct StartupProfile {
+    pub home_us: u128,
+    pub catalog_us: u128,
+}
+
+pub(super) fn run(
+    store: &Store,
+    catalog: &Catalog,
+    id: &str,
+    profile: Option<StartupProfile>,
+) -> Result<()> {
+    let tool = catalog
         .get(id)
         .ok_or_else(|| format!("unknown MCP tool {id}; select a catalog tool"))?;
-    let locked = context.store.lock()?;
-    let version = activate::pointer(&context.store, id, "current")?
+    if !tool.uses_mcp_shim() {
+        return Err(format!(
+            "{id} requires its direct MCP launcher; run `asuite sync --tools {id} --apply`"
+        )
+        .into());
+    }
+    let pin_started = profile.as_ref().map(|_| Instant::now());
+    let locked = store.lock()?;
+    let version = activate::pointer(store, id, "current")?
         .ok_or_else(|| format!("{id} has no active version; run asuite install {id}"))?;
-    let backend = snapshot::backend(&context.store, tool, &version)?;
-    let captured = match snapshot::load(&context.store, id, &version) {
+    let _lease = process::lease(&locked, id, &version)?;
+    drop(locked);
+    let pinned = pin_started.map(|_| Instant::now());
+    let backend = snapshot::backend(store, tool, &version)?;
+    let backend_ready = pinned.map(|_| Instant::now());
+    let captured = match snapshot::load(store, id, &version) {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            eprintln!("{id} {version}: cannot load the MCP snapshot: {error}; relaying directly");
+            eprintln!(
+                "{id} {version}: cannot load the MCP snapshot: {error}; relaying directly; recapture with `{}`",
+                recapture_command(id)
+            );
             None
         }
     };
-    let _lease = process::lease(&locked, id, &version)?;
-    drop(locked);
+    if let (Some(profile), Some(pin_started), Some(pinned), Some(backend_ready)) =
+        (profile, pin_started, pinned, backend_ready)
+    {
+        eprintln!(
+            "asuite-shim-profile {}",
+            serde_json::json!({
+                "home_us":profile.home_us,
+                "catalog_us":profile.catalog_us,
+                "pin_us":(pinned - pin_started).as_micros(),
+                "backend_us":(backend_ready - pinned).as_micros(),
+                "snapshot_us":backend_ready.elapsed().as_micros()
+            })
+        );
+    }
 
     let idle_timeout = tool.idle_stop.then_some(Duration::from_secs(600));
     suite_shim::run(&backend, captured, idle_timeout, |detail| {
-        eprintln!("{id} {version}: MCP snapshot differs from the backend ({detail})");
-        if let Err(error) = snapshot::mark_stale(&context.store, id, &version, detail) {
+        let command = if activate::pointer(store, id, "current")
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(&version)
+        {
+            recapture_command(id)
+        } else {
+            format!(
+                "asuite install {id} --version {version} && {}",
+                recapture_command(id)
+            )
+        };
+        eprintln!(
+            "{id} {version}: MCP snapshot differs from the backend ({detail}); to recapture this version, run `{command}`"
+        );
+        if let Err(error) = snapshot::mark_stale(store, id, &version, detail) {
             eprintln!("{id} {version}: cannot record stale MCP snapshot: {error}");
         }
     })
@@ -34,6 +87,7 @@ pub(super) fn run(context: &Context, id: &str) -> Result<()> {
 pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
     for (id, version) in versions {
         if let Some(tool) = context.catalog.get(id)
+            && tool.uses_mcp_shim()
             && let Err(error) = snapshot::ensure(&context.store, tool, version)
         {
             eprintln!(
@@ -44,11 +98,23 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
 }
 
 pub(super) fn doctor(context: &Context, json: bool) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct StaleSnapshot {
+        tool: String,
+        version: Version,
+        next_step: String,
+    }
+
+    let current = activate::current_versions(&context.store)?;
     let mut stale = Vec::new();
-    for root in process::roots(&context.store)? {
-        let marker = snapshot::stale_path(&context.store, &root.id, &root.version);
+    for (id, version) in current {
+        let marker = snapshot::stale_path(&context.store, &id, &version);
         if marker.try_exists()? {
-            stale.push((root.id, root.version));
+            stale.push(StaleSnapshot {
+                next_step: recapture_command(&id),
+                tool: id,
+                version,
+            });
         }
     }
     if json {
@@ -57,8 +123,15 @@ pub(super) fn doctor(context: &Context, json: bool) -> Result<()> {
     if stale.is_empty() {
         println!("No stale MCP snapshots.");
     }
-    for (id, version) in stale {
-        println!("{id} {version}: stale MCP snapshot");
+    for snapshot in stale {
+        println!(
+            "{} {}: stale MCP snapshot; recapture with `{}`",
+            snapshot.tool, snapshot.version, snapshot.next_step
+        );
     }
     Ok(())
+}
+
+fn recapture_command(id: &str) -> String {
+    format!("asuite sync --tools {id} --apply")
 }

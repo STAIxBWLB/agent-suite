@@ -12,7 +12,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::Instant,
 };
 use suite_catalog::{
     Result,
@@ -115,6 +116,48 @@ struct Context {
     catalog: Catalog,
 }
 
+pub fn run_mcp_shim(
+    launcher_home: Option<&Path>,
+    tool: &str,
+    startup: Option<Instant>,
+) -> Result<()> {
+    let home = match launcher_home {
+        Some(home) => home.to_owned(),
+        None => {
+            let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+            let variables = ["AGENT_SUITE_HOME", "AGENTHUB_HOME"]
+                .into_iter()
+                .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
+                .collect();
+            resolve_suite_home(&home, &variables)?
+        }
+    };
+    let home_ready = startup.map(|_| Instant::now());
+    let catalog = Catalog::load(&home)?;
+    let profile = startup
+        .zip(home_ready)
+        .map(|(startup, home_ready)| mcp_shim::StartupProfile {
+            home_us: (home_ready - startup).as_micros(),
+            catalog_us: home_ready.elapsed().as_micros(),
+        });
+    mcp_shim::run(&Store::new(home), &catalog, tool, profile)
+}
+
+fn resolve_suite_home(home: &Path, variables: &suite_hosts::paths::Environment) -> Result<PathBuf> {
+    suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
+        home,
+        variables,
+    })?
+    .map_err(|refusal| {
+        format!(
+            "{}. {}",
+            refusal.reason,
+            suite_hosts::refusal_next_step(refusal.code)
+        )
+        .into()
+    })
+}
+
 pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
     let cli = Cli::parse();
     let command = match cli.command {
@@ -135,18 +178,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
     let home = if let Some(home) = launcher_home {
         home
     } else {
-        let variables = sync::environment();
-        suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
-            home: &home,
-            variables: &variables,
-        })?
-        .map_err(|refusal| {
-            format!(
-                "{}. {}",
-                refusal.reason,
-                suite_hosts::refusal_next_step(refusal.code)
-            )
-        })?
+        resolve_suite_home(&home, &sync::environment())?
     };
     let catalog = Catalog::load(&home)?;
     let context = Context {
@@ -191,7 +223,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Gc(options) => gc_command(&context, options),
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
-        Command::McpShim { tool } => mcp_shim::run(&context, &tool),
+        Command::McpShim { tool } => mcp_shim::run(&context.store, &context.catalog, &tool, None),
         Command::Doctor { json } => mcp_shim::doctor(&context, json),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }

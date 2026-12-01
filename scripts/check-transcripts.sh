@@ -15,12 +15,11 @@ expected = set(record["fixtures"])
 if record != {
     "repository": "STAIxBWLB/mcp-stdio",
     "tag": "v0.6.0",
-    "commit": "fa753baa56365b7790c68d3e39a2c16c454d5be2",
+    "commit": "8942be570433e050674ef13563cc0218e2ae3a59",
     "manifest": "SHA256SUMS",
     "fixtureRoot": "v1",
     "fixtures": sorted(expected),
     "license": "LICENSE",
-    "supportFiles": ["benchmark-backend.py", "replay-backend.py"],
 }:
     sys.exit("unexpected MCP transcript source metadata")
 
@@ -32,7 +31,6 @@ for line in (root / record["manifest"]).read_text().splitlines():
     manifest[name] = digest
 expected_paths = {
     "LICENSE",
-    *record["supportFiles"],
     *(f"{record['fixtureRoot']}/{name}" for name in expected),
 }
 if manifest.keys() != expected_paths:
@@ -42,7 +40,8 @@ actual_paths = {
     for path in root.rglob("*")
     if path.is_file() and path.name not in {"README.md", "VENDORED.json", "SHA256SUMS"}
 }
-if actual_paths != expected_paths:
+local_support = {"benchmark-backend.py", "replay-backend.py"}
+if actual_paths != expected_paths | local_support:
     sys.exit("MCP transcript file inventory mismatch")
 for name, digest in manifest.items():
     if sha256((root / name).read_bytes()).hexdigest() != digest:

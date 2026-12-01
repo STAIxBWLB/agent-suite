@@ -8,6 +8,7 @@ source = "@staix/agent-hub"
 pin = "0.50.0"
 binaries = ["ahub", "agent-hub"]
 mcp = { server = "ahub" }
+shim = false
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 skills = [
   "plugins/agent-hub/skills/ahub-manage",

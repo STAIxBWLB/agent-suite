@@ -3,9 +3,14 @@ on:
   pull_request:
     paths:
       - .github/workflows/mcp-shim-bench.yml
+      - Cargo.toml
+      - Cargo.lock
       - crates/suite-shim/**
+      - crates/suite-cli/src/**
       - crates/suite-cli/examples/shim-bench-fixture.rs
+      - crates/suite-catalog/src/**
       - scripts/bench-mcp-shim.py
+      - tests/transcripts/benchmark-backend.py
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,10 +1,10 @@
 # MCP transcript fixtures
 
-The v1 directory vendors protocol transcripts from STAIxBWLB/mcp-stdio tag v0.6.0, commit fa753baa56365b7790c68d3e39a2c16c454d5be2. VENDORED.json records the source and fixture list. SHA256SUMS records the fixture and license digests. Run scripts/check-transcripts.sh from the repository root to verify the inventory and hashes offline.
+The v1 directory vendors protocol transcripts from STAIxBWLB/mcp-stdio tag v0.6.0, commit 8942be570433e050674ef13563cc0218e2ae3a59. VENDORED.json records the source and fixture list. SHA256SUMS records the fixture and license digests. Run scripts/check-transcripts.sh from the repository root to verify the inventory and hashes offline.
 
 Each JSONL line is a TranscriptCase. Its id identifies the case, input is the newline-delimited client stream, output is the expected server stream, and optional packageOutput records a consumer-specific expected stream. Some cases also carry tool schemas and fixture metadata used to construct the test backend. The line contents are copied byte-for-byte from upstream.
 
-The consumer transcript pairs are agent-mem-protocol.jsonl and agent-mem.jsonl for amem, vault-mem-protocol.jsonl and vault-mem.jsonl for vmem, and agent-research-protocol.jsonl and agent-research.jsonl for ares. The generic 2026-07-28.jsonl file exercises stateless discovery, request metadata, skills resources, and echo calls.
+The consumer transcript pairs are agent-mem-protocol.jsonl and agent-mem.jsonl for amem, vault-mem-protocol.jsonl and vault-mem.jsonl for vmem, and agent-research-protocol.jsonl and agent-research.jsonl for ares. The generic 2026-07-28.jsonl file exercises stateless discovery, request metadata, and echo calls. The two Python backends are local test support.
 
 These fixtures test protocol framing, initialize and stateless handshakes, tools/list, and benign fixture-server calls.
 

@@ -513,10 +513,19 @@ for line in sys.stdin:
         request(&mut old, &mut old_output, call.clone())["version"],
         "1.0.0"
     );
+    assert_eq!(fixture.checked(&["doctor", "--json"]), json!([]));
+    let current = Version::new(2, 0, 0);
+    suite_catalog::snapshot::mark_stale(&fixture.store, "fixture", &current, "fixture drift")
+        .unwrap();
     assert_eq!(
         fixture.checked(&["doctor", "--json"]),
-        json!([["fixture", "1.0.0"]])
+        json!([{"tool": "fixture", "version": "2.0.0",
+                "next_step": "asuite sync --tools fixture --apply"}])
     );
+    fixture.checked(&[
+        "sync", "--hosts", "claude", "--tools", "fixture", "--apply", "--json",
+    ]);
+    assert_eq!(fixture.checked(&["doctor", "--json"]), json!([]));
     fs::remove_file(drift).unwrap();
 
     assert_eq!(request(&mut new, &mut new_output, call)["version"], "2.0.0");
@@ -533,6 +542,37 @@ for line in sys.stdin:
     assert!(
         !snapshot.lazy,
         "a working-directory-dependent handshake must relay directly"
+    );
+}
+
+#[test]
+fn hub_mcp_keeps_its_direct_launcher() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "ahub"
+kind = "release"
+source = "example/ahub"
+pin = "1.0.0"
+binaries = ["ahub"]
+mcp = { server = "ahub" }
+"#,
+    );
+    fixture.stage("ahub", "1.0.0", "exit 0", None);
+    fixture.checked(&["install", "ahub", "--json"]);
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["mcpServers"]["ahub"],
+        json!({"command": fixture.store.home().join("bin/ahub"), "args": ["mcp"], "type": "stdio"})
+    );
+    assert!(!fixture.store.home().join("snapshots/ahub").exists());
+
+    let direct_only = fixture.run(&["mcp-shim", "ahub"]);
+    assert!(!direct_only.status.success());
+    assert!(
+        String::from_utf8_lossy(&direct_only.stderr).contains("requires its direct MCP launcher")
     );
 }
 

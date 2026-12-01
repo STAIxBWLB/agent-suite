@@ -38,9 +38,22 @@ pub struct Tool {
     pub skills: Vec<String>,
     #[serde(default)]
     pub idle_stop: bool,
+    #[serde(default = "shim_enabled")]
+    pub shim: bool,
     pub instruction_block: Option<String>,
     #[serde(default)]
     pub requires: Vec<Requirement>,
+}
+
+impl Tool {
+    pub fn uses_mcp_shim(&self) -> bool {
+        // Existing catalog overrides can predate the bundled channel-bridge opt-out.
+        self.shim && self.id != "ahub"
+    }
+}
+
+const fn shim_enabled() -> bool {
+    true
 }
 
 impl Catalog {
@@ -131,6 +144,8 @@ mod tests {
     #[test]
     fn default_catalog_has_unique_tools_and_binaries() {
         let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+        assert!(!catalog.get("ahub").unwrap().shim);
+        assert!(catalog.get("amem").unwrap().shim);
         assert_eq!(catalog.get("ahub").unwrap().kind, Kind::Npm);
         assert_eq!(catalog.get("ahwp").unwrap().kind, Kind::Release);
         assert_eq!(catalog.get("acon").unwrap().console_api, Some(1));

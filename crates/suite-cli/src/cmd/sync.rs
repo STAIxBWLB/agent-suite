@@ -174,21 +174,24 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 .ok_or("tool has no launcher")?;
             placements.insert(
                 id,
-                (context.store.home().join("bin").join(binary), mcp.clone()),
+                (
+                    context.store.home().join("bin").join(binary),
+                    mcp.clone(),
+                    tool.uses_mcp_shim() && !options.direct,
+                ),
             );
         }
     }
-    if options.apply
-        && !options.direct
-        && !placements.is_empty()
-        && hosts.iter().any(|host| *host != "console")
-    {
-        activate::provision_launcher(&context.store.home().join("bin"), &context.executable)?;
-        let selected = placements
-            .keys()
-            .map(|&id| (id.to_owned(), current[id].clone()))
+    if options.apply && hosts.iter().any(|host| *host != "console") {
+        let selected: BTreeMap<_, _> = placements
+            .iter()
+            .filter(|(_, (_, _, use_shim))| *use_shim)
+            .map(|(&id, _)| (id.to_owned(), current[id].clone()))
             .collect();
-        mcp_shim::capture(context, &selected);
+        if !selected.is_empty() {
+            activate::provision_launcher(&context.store.home().join("bin"), &context.executable)?;
+            mcp_shim::capture(context, &selected);
+        }
     }
     let shim = context.store.home().join("bin/asuite");
     let mut actions = Vec::new();
@@ -224,7 +227,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
         };
         let directory = paths.suite_receipts.as_deref();
-        for &(&id, (executable, mcp)) in &ordered_placements {
+        for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             let mut action = Action::new(host, id);
             action.file = paths
                 .paths
@@ -241,10 +244,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                         })
                     })
             } else {
-                let entry = if options.direct {
-                    entry_for(host, executable, &["mcp"], mcp)
-                } else {
+                let entry = if *use_shim {
                     entry_for(host, &shim, &["mcp-shim", id], mcp)
+                } else {
+                    entry_for(host, executable, &["mcp"], mcp)
                 };
                 plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {
                     if options.apply {

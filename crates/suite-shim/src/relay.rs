@@ -39,16 +39,50 @@ pub fn run(
 ) -> Result<()> {
     let lazy = snapshot.as_ref().is_some_and(|snapshot| snapshot.lazy);
     let snapshot = snapshot.filter(|snapshot| snapshot.lazy);
-    let (events_tx, events_rx) = mpsc::sync_channel(16);
-    spawn_reader(BufReader::new(host_input), events_tx.clone(), Event::Host);
-
+    let mut host_reader = BufReader::new(host_input);
     let mut stdout = io::BufWriter::new(host_output);
+    let mut recorded = Vec::<RecordedRequest>::new();
+    let mut era = None;
+    let mut prefetched = None;
+    if let Some(snapshot) = snapshot.as_ref() {
+        loop {
+            let Some(frame) = backend::read_frame(&mut host_reader)? else {
+                return Ok(());
+            };
+            let request = serde_json::from_slice::<Value>(trim_newline(&frame)).ok();
+            let cached = request
+                .as_ref()
+                .and_then(|request| snapshot_response(snapshot, request, &mut era));
+            if let (Some(request), Some((result, _))) = (request, cached) {
+                let expected = if let Some(id) = request.get("id").cloned() {
+                    write_response(&mut stdout, id.clone(), result.clone())?;
+                    Some(json!({"id": id, "result": result}))
+                } else {
+                    None
+                };
+                if recorded.len() < 16
+                    && request
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_handshake_method)
+                {
+                    recorded.push(RecordedRequest { frame, expected });
+                }
+            } else {
+                prefetched = Some(frame);
+                break;
+            }
+        }
+    }
+    let (events_tx, events_rx) = mpsc::sync_channel(16);
+    if let Some(frame) = prefetched {
+        events_tx.send(Event::Host(Ok(Some(frame))))?;
+    }
+    spawn_reader(host_reader, events_tx.clone(), Event::Host);
     let mut child: Option<RunningBackend> = None;
     let mut generation = 0_u64;
-    let mut recorded = Vec::<RecordedRequest>::new();
     let mut replay = VecDeque::<(Value, Option<Value>)>::new();
     let mut pending = BTreeMap::<String, Value>::new();
-    let mut era = None;
     let mut started = Instant::now();
     let mut shutdown_deadline = None;
     let mut verification_deadline = None;
@@ -74,7 +108,10 @@ pub fn run(
                         break;
                     }
                     if verification_deadline.take().is_some() {
-                        on_stale("handshake verification timed out");
+                        eprintln!(
+                            "{} MCP handshake verification timed out; continuing without marking the snapshot stale; rerun `asuite sync --tools {} --apply` to refresh it",
+                            spec.tool, spec.tool
+                        );
                         if let Some(running) = child.as_mut() {
                             flush_deferred(running, &mut deferred, shutdown_deadline.is_some())?;
                         }

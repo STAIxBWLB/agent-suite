@@ -1,6 +1,6 @@
 mod cli;
 
-use std::{env, path::Path, process::ExitCode};
+use std::{env, path::Path, process::ExitCode, time::Instant};
 use suite_catalog::{Result, activate, store::Store};
 use suite_cli::output;
 
@@ -15,6 +15,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    let shim = shim_tool();
+    let startup = (shim.is_some()
+        && env::var_os("ASUITE_SHIM_PROFILE").is_some_and(|value| value == "1"))
+    .then(Instant::now);
     let executable = env::current_exe()?.canonicalize()?;
     if executable
         .file_name()
@@ -32,6 +36,11 @@ fn run() -> Result<()> {
             .ok_or("invalid launcher name")?;
         let store = Store::new(home);
         if name == "asuite"
+            && let Some(id) = shim.as_deref()
+        {
+            return cli::run_mcp_shim(Some(home), id, startup);
+        }
+        if name == "asuite"
             && (arguments
                 .peek()
                 .is_some_and(|argument| argument == "mcp-shim")
@@ -42,5 +51,17 @@ fn run() -> Result<()> {
         }
         return activate::launch(&store, name, arguments);
     }
+    if let Some(id) = shim {
+        return cli::run_mcp_shim(None, &id, startup);
+    }
     cli::run(executable, None)
+}
+
+fn shim_tool() -> Option<String> {
+    let mut args = env::args_os().skip(1);
+    if args.next()? != "mcp-shim" {
+        return None;
+    }
+    let tool = args.next()?.into_string().ok()?;
+    (!tool.starts_with('-') && args.next().is_none()).then_some(tool)
 }

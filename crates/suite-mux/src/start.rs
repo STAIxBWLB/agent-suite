@@ -79,7 +79,8 @@ fn connect_or_launch(
         }
     }
 
-    // With the lock held, check again before deciding to unlink or spawn.
+    // A running backend holds this lock through its inherited descriptor.
+    // Recheck under the lock before deciding to unlink or spawn.
     loop {
         match connect_existing(path, deadline)? {
             Connection::Ready(stream) => return Ok(stream),
@@ -108,6 +109,7 @@ fn connect_or_launch(
         backend,
         env_allowlist,
         idle_timeout,
+        &lock,
     )?));
     loop {
         if let Some(status) = child
@@ -159,6 +161,7 @@ fn spawn_backend(
     backend: &Path,
     env_allowlist: &[String],
     idle_timeout: Duration,
+    lifetime_lock: &File,
 ) -> io::Result<Child> {
     let backend = fs::canonicalize(backend)?;
     let cwd = backend.parent().ok_or_else(|| {
@@ -184,10 +187,17 @@ fn spawn_backend(
             command.env_remove(name);
         }
     }
-    // SAFETY: setsid and umask are async-signal-safe after fork.
+    let lock_fd = lifetime_lock.as_raw_fd();
+    // Keep the same locked file description alive in the backend. Contending
+    // shims can connect while it runs, but a full backlog cannot authorize unlinking.
+    // SAFETY: setsid, fcntl and umask are async-signal-safe; the borrowed file
+    // keeps lock_fd open in the parent through spawn.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(lock_fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             libc::umask(0o077);
@@ -408,11 +418,14 @@ mod tests {
         let launcher = home.path().join("backend");
         fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = open_start_lock(&home.path().join("fixture.start.lock")).unwrap();
+        lock.try_lock().unwrap();
         let child = spawn_backend(
             &home.path().join("fixture.sock"),
             &launcher,
             &[],
             Duration::from_secs(1),
+            &lock,
         )
         .unwrap();
         let pid = libc::pid_t::try_from(child.id()).unwrap();
@@ -435,11 +448,81 @@ mod tests {
     }
 
     #[test]
+    fn full_backlog_does_not_remove_socket_while_backend_holds_lock() {
+        use std::os::unix::net::UnixListener;
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // SAFETY: listener keeps the descriptor open, and 1 is a valid backlog.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let lock = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let launcher = home.path().join("backend");
+        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = StartingChild(Some(
+            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock).unwrap(),
+        ));
+        drop(lock);
+        let contender = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+
+        let mut queued = Vec::new();
+        let mut full = false;
+        for _ in 0..8 {
+            match connect_bounded(&path, Instant::now() + Duration::from_millis(100)) {
+                Ok(connection) => queued.push(connection),
+                Err(error) => {
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            full && !queued.is_empty(),
+            "the listening backlog must be full"
+        );
+        let original = fs::symlink_metadata(&path).unwrap();
+        let error = connect_or_launch(
+            &path,
+            &home.path().join("missing-backend"),
+            &[],
+            Duration::from_secs(1),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(same_socket(
+            &fs::symlink_metadata(&path).unwrap(),
+            &original
+        ));
+        drop(backend);
+        contender.try_lock().unwrap();
+    }
+
+    #[test]
     fn removes_only_a_refused_socket_under_the_start_lock() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let listener = SocketListener::bind(home.path(), "fixture", "1.0.0").unwrap();
         let path = listener.path().to_owned();
         drop(listener);
+        // A concurrent test can briefly hold the listener fd between fork and exec.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !matches!(
+            connect_existing(&path, deadline).unwrap(),
+            Connection::Refused(_)
+        ) {
+            pause(deadline).unwrap();
+        }
         let launch = || {
             connect_or_launch(
                 &path,

@@ -2,11 +2,12 @@ use crate::Result;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
 };
 use suite_catalog::{catalog::Catalog, store::Store};
 
+#[cfg(target_os = "linux")]
+use std::fs;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
@@ -462,7 +463,10 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_socket_names(pids: &[u32]) -> Result<(BTreeMap<u32, Vec<String>>, Vec<u32>)> {
+type SocketEndpoints = BTreeMap<u32, Vec<String>>;
+
+#[cfg(target_os = "macos")]
+fn macos_socket_names(pids: &[u32]) -> Result<(SocketEndpoints, Vec<u32>)> {
     let mut sockets = BTreeMap::<u32, BTreeSet<String>>::new();
     let mut denied = BTreeSet::new();
     for chunk in pids.chunks(128) {

@@ -1,0 +1,49 @@
+{
+  "cases": [
+    {
+      "id": "suite-ownership-acquired-before-undo",
+      "host": "copilot",
+      "name": "managed",
+      "key": "mcpServers",
+      "file": "$FIXTURE/.copilot/mcp-config.json",
+      "env": {},
+      "entry": {
+        "command": "previous",
+        "args": [
+          "mcp-shim",
+          "example"
+        ],
+        "type": "local",
+        "tools": [
+          "*"
+        ]
+      },
+      "owner": "ares",
+      "plan": {
+        "change": "add",
+        "files": [
+          "$FIXTURE/.copilot/mcp-config.json"
+        ]
+      },
+      "before": {
+        "$FIXTURE/.copilot/mcp-config.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\"}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterApply": {
+        "$FIXTURE/.copilot/mcp-config.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\"},\"managed\":{\"command\":\"previous\",\"args\":[\"mcp-shim\",\"example\"],\"type\":\"local\",\"tools\":[\"*\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterUndo": {
+        "$FIXTURE/.copilot/mcp-config.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\"}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "suiteReceiptAfterApply": "receipts/package/owner-present.json"
+    }
+  ]
+}

@@ -9,7 +9,7 @@ use suite_hosts::{
     Refusal,
     entry::{Change, apply_entry, plan_entry, undo_entry},
     hosts::Scope,
-    paths::{Environment, HostEnvironment, ResolveOptions, resolve_host_paths},
+    paths::{Environment, HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths},
     receipt::{Image, Receipt, Target, digest, read_receipt, receipt_path, write_receipt},
 };
 
@@ -42,7 +42,11 @@ fn change(change: Change) -> Value {
 
 #[test]
 fn tagged_package_cases_replay_exact_bytes_and_modes() {
-    for family in ["v1/copilot.json", "v1/suite-managed.json"] {
+    for family in [
+        "v1/copilot.json",
+        "v1/suite-managed.json",
+        "v1/suite-managed-undo.json",
+    ] {
         let fixtures = read(family);
         for vector in fixtures["receiptNames"].as_array().into_iter().flatten() {
             let target = Target {
@@ -158,6 +162,72 @@ fn tagged_package_cases_replay_exact_bytes_and_modes() {
                     owner,
                     "{id}"
                 );
+            }
+            if let Some(seed) = case["suiteReceiptAfterApply"].as_str() {
+                let suite_file =
+                    receipt_path(paths.suite_receipts.as_deref().unwrap(), &target).unwrap();
+                let mut suite: Receipt = serde_json::from_value(read(seed)).unwrap();
+                suite.target.file = file.clone();
+                let suite_bytes = serde_json::to_vec(&suite).unwrap();
+                let caller_bytes = fs::read(&receipt_file).unwrap();
+                write(&suite_file, &suite_bytes, 0o600);
+                let assert_unchanged = || {
+                    assert_snapshot(&case["afterApply"]);
+                    assert_eq!(fs::read(&receipt_file).unwrap(), caller_bytes);
+                };
+                let assert_refusal = |paths: &HostPaths, code| {
+                    let error = undo_entry(paths, host, name, &directory, owner)
+                        .err()
+                        .unwrap();
+                    assert_eq!(
+                        error.downcast_ref::<Refusal>().unwrap().code,
+                        code,
+                        "{id}: {error}"
+                    );
+                    assert_unchanged();
+                };
+                assert_refusal(&paths, "suite-managed");
+                assert_eq!(fs::read(&suite_file).unwrap(), suite_bytes);
+
+                let empty = home.join("no-caller-receipts");
+                let outcome = undo_entry(&paths, host, name, &empty, None).unwrap();
+                assert_eq!(outcome.change, Change::Unchanged);
+                assert_eq!(outcome.code, Some("no-receipt"));
+                assert!(!empty.exists());
+                assert_unchanged();
+                assert_eq!(fs::read(&suite_file).unwrap(), suite_bytes);
+
+                for variable in ["AGENT_SUITE_HOME", "AGENTHUB_HOME"] {
+                    let mut relative = variables.clone();
+                    relative.insert(variable.into(), "relative".into());
+                    let paths = resolve_host_paths(
+                        &HostEnvironment {
+                            home: &home,
+                            variables: &relative,
+                        },
+                        &options,
+                    )
+                    .unwrap();
+                    assert_refusal(&paths, "relative-override");
+                    assert_eq!(fs::read(&suite_file).unwrap(), suite_bytes);
+                }
+
+                let malformed = b"not a suite receipt";
+                write(&suite_file, malformed, 0o600);
+                assert_refusal(&paths, "invalid-receipt");
+                assert_eq!(fs::read(&suite_file).unwrap(), malformed);
+                fs::remove_file(&suite_file).unwrap();
+
+                let linked = home.join("linked-suite-receipt.json");
+                write(&linked, &suite_bytes, 0o600);
+                symlink(&linked, &suite_file).unwrap();
+                assert_refusal(&paths, "invalid-receipt");
+                assert_eq!(fs::read_link(&suite_file).unwrap(), linked);
+                assert_eq!(fs::read(&linked).unwrap(), suite_bytes);
+
+                // Upstream undoes as asuite. Rust preserves the caller-receipt owner
+                // match, so remove suite ownership and undo as the original caller.
+                fs::remove_file(&suite_file).unwrap();
             }
             undo_entry(&paths, host, name, &directory, owner)
                 .unwrap_or_else(|err| panic!("{id}: {err}"));

@@ -543,7 +543,7 @@ fn restore_owned(target: &Target, receipt: &Receipt, current: &Image) -> Result<
             return Err(refuse(
                 "managed-entry-changed",
                 &target.file,
-                "managed entry changed since installation; resolve the conflict before undoing",
+                "managed entry changed since installation; compare the named config with the receipt and reconcile the entry before retrying",
             ));
         }
         let next = if current.bytes == receipt.after.bytes {

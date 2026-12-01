@@ -587,6 +587,53 @@ fn native_codex_grants_only_explicit_read_only_manifest_tools() {
 }
 
 #[test]
+fn packaged_skill_links_follow_current_through_updates_and_gc() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "skills": ["skills/owned"]})),
+            |root| {
+                let skill = root.join("skills/owned");
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(skill.join("SKILL.md"), version).unwrap();
+            },
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "claude,codex", "--apply", "--json"]);
+    let links = [".claude/skills/owned", ".codex/skills/owned"].map(|path| fixture.home.join(path));
+    let assert_version = |version: &str| {
+        let expected = fixture
+            .store
+            .version_dir("fixture", &version.parse().unwrap())
+            .join("skills/owned");
+        for link in &links {
+            assert_eq!(link.canonicalize().unwrap(), expected);
+            assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), version);
+        }
+    };
+    assert_version("1.0.0");
+    for version in ["2.0.0", "3.0.0"] {
+        fixture.set_catalog(&tool_catalog(version));
+        fixture.checked(&["update", "--json"]);
+        assert_version(version);
+    }
+    let gc = fixture.checked(&["gc", "--json"]);
+    assert_eq!(
+        gc["removed"],
+        json!([{"id": "fixture", "version": "1.0.0"}])
+    );
+    assert_version("3.0.0");
+    fixture.checked(&["sync", "--hosts", "claude,codex", "--undo", "--json"]);
+    for link in links {
+        assert!(!link.is_symlink());
+    }
+}
+
+#[test]
 fn skill_sync_links_packaged_skills_and_preserves_unmanaged_directories() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage_with(
@@ -742,6 +789,10 @@ console_plugin = { path = "plugin.js", api = 1, tool = "vmem", priority = 1 }
     };
     assert!(module().ends_with("/vmem/1.0.0/plugin.js"));
     fixture.checked(&["install", "vmem-ui", "--json"]);
+    let preview = fixture.checked(&["sync", "--json"]);
+    assert!(preview.as_array().unwrap().iter().any(|action| {
+        action["target"] == "console" && action["tool"] == "vmem" && action["change"] == "skipped"
+    }));
     fixture.checked(&["sync", "--apply", "--json"]);
     assert!(module().ends_with("/vmem-ui/1.0.0/plugin.js"));
 }

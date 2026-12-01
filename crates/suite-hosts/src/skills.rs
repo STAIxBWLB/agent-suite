@@ -61,6 +61,7 @@ pub struct Plan {
     name: String,
     link: PathBuf,
     source: PathBuf,
+    physical_source: PathBuf,
     journal: Image,
     existing: Option<Receipt>,
 }
@@ -263,10 +264,18 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
 }
 
 pub fn plan(target: &Target<'_>, source: &Path) -> Result<Plan> {
+    plan_link(target, source, source)
+}
+
+pub fn plan_link(target: &Target<'_>, source: &Path, physical_source: &Path) -> Result<Plan> {
     let (file, receipt_path) = target_paths(target)?;
     let (journal, existing) = read(&receipt_path, target.host, target.name)?;
     if !plain_absolute(source)
-        || fs_safe::check_path(source, true)?.is_none()
+        || !plain_absolute(physical_source)
+        || fs_safe::check_path(physical_source, true)?.is_none()
+        || source.canonicalize()? != physical_source
+        || file.starts_with(physical_source)
+        || physical_source.starts_with(&file)
         || file.starts_with(source)
         || source.starts_with(&file)
     {
@@ -317,6 +326,7 @@ pub fn plan(target: &Target<'_>, source: &Path) -> Result<Plan> {
         name: target.name.into(),
         link,
         source: source.to_owned(),
+        physical_source: physical_source.to_owned(),
         journal,
         existing,
     })
@@ -395,14 +405,14 @@ pub fn apply(plan: &Plan) -> Result<&'static str> {
             return Ok(plan.change);
         }
         let source = plan.source.canonicalize()?;
-        if source != plan.source {
+        if source != plan.physical_source {
             return Err(refuse(
                 "changed-since-preview",
                 &plan.file,
                 "packaged skill source changed since preview",
             ));
         }
-        let latest = self::plan(&target, &source)?;
+        let latest = plan_link(&target, &plan.source, &source)?;
         if plan
             .existing
             .as_ref()

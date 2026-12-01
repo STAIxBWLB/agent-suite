@@ -37,7 +37,9 @@ fn target(root: &Path, tool: &str) -> Result<Target> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err("invalid console plugin tool ID".into());
+        return Err(
+            "invalid console plugin tool ID; check the package manifest and catalog slot".into(),
+        );
     }
     Ok(Target {
         host: "console".into(),

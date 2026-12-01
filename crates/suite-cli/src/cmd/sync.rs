@@ -126,7 +126,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         .iter()
         .find(|host| **host != "console" && !TABLE.hosts.contains_key(**host))
     {
-        return Err(format!("unsupported host {host}").into());
+        return Err(format!(
+            "unsupported host {host}; choose a supported host with --hosts or use --hosts all"
+        )
+        .into());
     }
     let _store_lock = if (options.apply || options.undo) && context.store.home().exists() {
         Some(context.store.lock()?)
@@ -143,7 +146,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             .ok_or_else(|| format!("unknown tool {id}"))?;
         let version = current
             .get(id)
-            .ok_or_else(|| format!("{id} has no active version"))?;
+            .ok_or_else(|| format!("{id} has no active version; run asuite install {id}"))?;
         let manifest = context.store.read_receipt(id, version)?.manifest;
         if let Some(mcp) = manifest
             .as_ref()
@@ -165,12 +168,13 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     let mut actions = Vec::new();
     for host in hosts {
         if host == "console" {
-            actions.extend(console_actions(
-                context, &variables, &tools, &current, &options,
-            )?);
+            match console_actions(context, &variables, &tools, &current, &options) {
+                Ok(results) => actions.extend(results),
+                Err(error) => actions.push(Action::new("console", "*").refused(error.as_ref())),
+            }
             continue;
         }
-        let paths = resolve_host_paths(
+        let paths = match resolve_host_paths(
             &environment,
             &ResolveOptions {
                 hosts: &[host],
@@ -182,7 +186,13 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 },
                 ..ResolveOptions::default()
             },
-        )?;
+        ) {
+            Ok(paths) => paths,
+            Err(error) => {
+                actions.push(Action::new(host, "*").refused(error.as_ref()));
+                continue;
+            }
+        };
         let directory = paths.suite_receipts.as_deref();
         for (&id, (executable, mcp)) in &placements {
             let mut action = Action::new(host, id);
@@ -222,7 +232,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
             actions.push(action);
         }
-        actions.extend(skill_actions(
+        match skill_actions(
             context,
             &environment,
             host,
@@ -230,7 +240,12 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             &tools,
             &current,
             &options,
-        )?);
+        ) {
+            Ok(results) => actions.extend(results),
+            Err(error) => {
+                actions.push(Action::new(&format!("skill:{host}"), "*").refused(error.as_ref()))
+            }
+        }
     }
     print_actions(&actions, options.json)?;
     if (options.apply || options.undo) && actions.iter().any(|action| action.change == "refused") {
@@ -249,7 +264,7 @@ fn suite_path_error(
             reason: refusal.reason.clone(),
         });
     }
-    "suite receipt directory unavailable".into()
+    "suite receipt directory unavailable; check AGENT_SUITE_HOME and AGENTHUB_HOME".into()
 }
 
 pub(super) fn select<'a>(
@@ -426,7 +441,7 @@ pub(super) fn package_path(
     let asset = resolve(&package.join(relative))?;
     if !package.starts_with(&root) || !asset.starts_with(&package) {
         return Err(format!(
-            "{} is outside the installed {} package",
+            "{} is outside the installed {} package; correct its metadata or reinstall from the catalog",
             asset.display(),
             tool.id
         )
@@ -473,14 +488,22 @@ fn console_actions(
         let mut action = Action::new("console", id);
         action.file = Some(root.join(format!("{name}.json")));
         let result = if options.undo {
-            if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
-                console::undo(&root, &directory, name).map(Some)
-            } else {
-                Ok(None)
-            }
+            console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))
+                .and_then(|owned| {
+                    if owned {
+                        console::undo(&root, &directory, name).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
         } else if let Some(metadata) = metadata {
             let (priority, count) = priorities[name];
             if priority_of(tool, metadata) < priority {
+                action.change = "skipped".into();
+                action.reason = Some(format!(
+                    "a higher-ranked package provides console slot {name}"
+                ));
+                actions.push(action);
                 continue;
             }
             if count > 1 {
@@ -622,7 +645,7 @@ fn skill_actions(
                 .roots
                 .get(host)
                 .and_then(|roots| roots.first())
-                .ok_or("missing skill root")?;
+                .ok_or("missing skill root; check HOME and the host skill directory override")?;
             action.file = Some(root.join(&name));
             let target = skills::Target {
                 host,
@@ -635,7 +658,13 @@ fn skill_actions(
             }
             let (tool, version, asset) = providers[0];
             let source = package_path(context, tool, version, Path::new(asset))?;
-            let plan = skills::plan(&target, &source)?;
+            let current = context.store.package_dir(&tool.id).join("current");
+            let stable = match tool.kind {
+                Kind::Npm => current.join("node_modules").join(&tool.source),
+                Kind::Release => current,
+            }
+            .join(asset);
+            let plan = skills::plan_link(&target, &stable, &source)?;
             if options.apply {
                 skills::apply(&plan)
             } else {

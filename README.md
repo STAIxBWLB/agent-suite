@@ -30,7 +30,7 @@ Install and update honor catalog pins. Set `--version` on install to select an e
 
 `asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Use `--hosts` and `--tools` to select specific targets, and `--workspace` for an Antigravity project. Select `console` to preview or apply only console plugin manifests. The bundled catalog prefers the vault-mem-ui plugin when both vault providers are active. Activation reports console drift, and an explicit console sync can repair it.
 
-The tool manifest can declare packaged skill directories in `skills` and a package-relative text file in `instructionBlock`. `asuite blocks --json` returns the tool ID and text for each active package that declares a block.
+The tool manifest can declare packaged skill directories in `skills` and a package-relative text file in `instructionBlock`. Owned skill links follow the active package through `current`. If a release removes or moves a skill, undo sync with a version that still declares it active, then activate the desired version and sync again. `asuite blocks --json` returns the tool ID and text for each active package that declares a block.
 
 ## Release dry run
 

@@ -17,6 +17,10 @@ data = manifest.read_bytes()
 if sha256(data).hexdigest() != record["manifestSha256"]:
     sys.exit("agent-hosts fixture manifest digest mismatch")
 root = manifest.parent
+expected_root = {"VENDORED.json", root.name, *record["derivedFiles"]}
+root_entries = list(Path(".").iterdir())
+if {path.name for path in root_entries} != expected_root or any(path.is_symlink() for path in root_entries):
+    sys.exit("agent-hosts vendor root inventory mismatch")
 expected = {}
 for line in data.decode().splitlines():
     digest, name = line.split("  ", 1)

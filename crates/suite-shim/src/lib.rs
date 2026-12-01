@@ -1,6 +1,7 @@
 mod backend;
 pub mod capture;
 mod relay;
+mod shared;
 
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::PathBuf, time::Duration};
@@ -54,6 +55,27 @@ pub fn run(
         snapshot,
         idle_timeout,
         &on_stale,
+        None,
+        std::io::stdin(),
+        std::io::stdout(),
+    )
+}
+
+/// Relay through a new shared session when available, with stdio child fallback.
+/// The connector returns a stream after sending the session hello.
+pub fn run_shared(
+    backend: &Backend,
+    snapshot: Option<Snapshot>,
+    idle_timeout: Option<Duration>,
+    on_stale: impl Fn(&str),
+    connect: impl Fn() -> std::io::Result<std::os::unix::net::UnixStream>,
+) -> Result<()> {
+    relay::run(
+        backend,
+        snapshot,
+        idle_timeout,
+        &on_stale,
+        Some(&connect),
         std::io::stdin(),
         std::io::stdout(),
     )

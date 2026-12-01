@@ -8,6 +8,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// The result of accepting one peer. A rejected connection does not stop the listener.
+#[derive(Debug)]
+pub enum AcceptOutcome {
+    Accepted(UnixStream),
+    Rejected(io::Error),
+}
+
 /// Listener that authenticates each stream before handing it to a protocol reader.
 pub struct SocketListener {
     listener: UnixListener,
@@ -20,55 +27,8 @@ impl SocketListener {
     ///
     /// The suite home must already exist. An occupied socket path is refused.
     pub fn bind(suite_home: &Path, tool: &str, version: &str) -> io::Result<Self> {
-        for (field, value) in [("tool", tool), ("version", version)] {
-            if !matches!(Path::new(value).components().next(), Some(Component::Normal(part)) if part == value)
-                || value.as_bytes().contains(&0)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "invalid socket {field} {value:?}: expected one path component; check the tool ID and version in the catalog or the tool manifest"
-                    ),
-                ));
-            }
-        }
+        let path = prepare_socket_path(suite_home, tool, version)?;
         let uid = effective_uid();
-        let metadata = fs::metadata(suite_home).map_err(|error| {
-            path_error(
-                error,
-                "inspect suite home",
-                suite_home,
-                "set AGENT_SUITE_HOME to an existing directory owned by the suite user",
-            )
-        })?;
-        let problem = if !metadata.is_dir() {
-            Some((
-                "is not a directory",
-                "set AGENT_SUITE_HOME to an existing suite directory",
-            ))
-        } else if metadata.uid() != uid {
-            Some((
-                "is owned by another UID",
-                "run as the suite owner or set AGENT_SUITE_HOME to a directory you own",
-            ))
-        } else if metadata.mode() & 0o022 != 0 {
-            Some((
-                "is group or world writable",
-                "remove group and world write access with chmod go-w on this directory",
-            ))
-        } else {
-            None
-        };
-        if let Some((cause, next)) = problem {
-            return Err(permission_error(suite_home, cause, next));
-        }
-        let mut directory = suite_home.to_path_buf();
-        for segment in ["run", "mcp", tool] {
-            directory.push(segment);
-            ensure_private_directory(&directory, uid)?;
-        }
-
-        let path = directory.join(format!("{version}.sock"));
         let listener = UnixListener::bind(&path).map_err(|error| {
             let next = match error.kind() {
                 io::ErrorKind::AddrInUse
@@ -106,18 +66,17 @@ impl SocketListener {
         &self.path
     }
 
-    /// Return a same-UID stream, or close an unauthenticated peer.
+    /// Return one authenticated stream or a per-connection rejection.
     ///
-    /// Errors prefixed with `reject socket peer` concern one connection only.
-    /// Keep accepting after these errors. Listener errors propagate separately.
-    pub fn accept(&self) -> io::Result<UnixStream> {
+    /// An I/O error means the listener failed to accept a connection.
+    pub fn accept(&self) -> io::Result<AcceptOutcome> {
         self.accept_with(peer_uid)
     }
 
     fn accept_with(
         &self,
         credentials: impl FnOnce(&UnixStream) -> io::Result<u32>,
-    ) -> io::Result<UnixStream> {
+    ) -> io::Result<AcceptOutcome> {
         let (stream, _) = self.listener.accept().map_err(|error| {
             path_error(
                 error,
@@ -126,26 +85,82 @@ impl SocketListener {
                 "check the listener and retry accepting",
             )
         })?;
-        let uid = credentials(&stream).map_err(|error| {
-            path_error(
-                error,
-                "reject socket peer on",
-                &self.path,
-                "check peer credential support and continue accepting connections",
-            )
-        })?;
+        let uid = match credentials(&stream) {
+            Ok(uid) => uid,
+            Err(error) => {
+                return Ok(AcceptOutcome::Rejected(path_error(
+                    error,
+                    "reject socket peer on",
+                    &self.path,
+                    "check peer credential support and continue accepting connections",
+                )));
+            }
+        };
         if uid != self.uid {
-            return Err(io::Error::new(
+            return Ok(AcceptOutcome::Rejected(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "reject socket peer on {}: peer UID {uid} differs from listener UID {}; connect as the suite owner and continue accepting connections",
                     self.path.display(),
                     self.uid
                 ),
+            )));
+        }
+        Ok(AcceptOutcome::Accepted(stream))
+    }
+}
+
+/// Check or create the private runtime directories and return the version socket path.
+pub fn prepare_socket_path(suite_home: &Path, tool: &str, version: &str) -> io::Result<PathBuf> {
+    for (field, value) in [("tool", tool), ("version", version)] {
+        if !matches!(Path::new(value).components().next(), Some(Component::Normal(part)) if part == value)
+            || value.as_bytes().contains(&0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid socket {field} {value:?}: expected one path component; check the tool ID and version in the catalog or the tool manifest"
+                ),
             ));
         }
-        Ok(stream)
     }
+    let uid = effective_uid();
+    let metadata = fs::metadata(suite_home).map_err(|error| {
+        path_error(
+            error,
+            "inspect suite home",
+            suite_home,
+            "set AGENT_SUITE_HOME to an existing directory owned by the suite user",
+        )
+    })?;
+    let problem = if !metadata.is_dir() {
+        Some((
+            "is not a directory",
+            "set AGENT_SUITE_HOME to an existing suite directory",
+        ))
+    } else if metadata.uid() != uid {
+        Some((
+            "is owned by another UID",
+            "run as the suite owner or set AGENT_SUITE_HOME to a directory you own",
+        ))
+    } else if metadata.mode() & 0o022 != 0 {
+        Some((
+            "is group or world writable",
+            "remove group and world write access with chmod go-w on this directory",
+        ))
+    } else {
+        None
+    };
+    if let Some((cause, next)) = problem {
+        return Err(permission_error(suite_home, cause, next));
+    }
+    let mut directory = suite_home.to_path_buf();
+    for segment in ["run", "mcp", tool] {
+        directory.push(segment);
+        ensure_private_directory(&directory, uid)?;
+    }
+
+    Ok(directory.join(format!("{version}.sock")))
 }
 
 fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
@@ -194,7 +209,7 @@ fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn path_error(error: io::Error, operation: &str, path: &Path, next: &str) -> io::Error {
+pub(crate) fn path_error(error: io::Error, operation: &str, path: &Path, next: &str) -> io::Error {
     io::Error::new(
         error.kind(),
         format!("{operation} {}: {error}; {next}", path.display()),
@@ -280,7 +295,9 @@ mod tests {
         assert!(error.to_string().contains("only if it refuses connections"));
         let mut client = UnixStream::connect(listener.path()).unwrap();
         client.write_all(b"first frame").unwrap();
-        let mut stream = listener.accept().unwrap();
+        let AcceptOutcome::Accepted(mut stream) = listener.accept().unwrap() else {
+            panic!("same-user peer was rejected");
+        };
         let mut frame = [0; 11];
         stream.read_exact(&mut frame).unwrap();
         assert_eq!(&frame, b"first frame");
@@ -338,7 +355,9 @@ mod tests {
                 let accepted = scope.spawn(|| listener.accept_with(|_| uid));
                 // No frame is sent. Closure before this read is the evidence.
                 assert_eq!(client.read(&mut [0]).unwrap(), 0);
-                let error = accepted.join().unwrap().unwrap_err();
+                let AcceptOutcome::Rejected(error) = accepted.join().unwrap().unwrap() else {
+                    panic!("unverified peer was accepted");
+                };
                 assert!(error.to_string().starts_with("reject socket peer on "));
             }
         });

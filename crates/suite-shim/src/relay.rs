@@ -1,12 +1,12 @@
 use crate::{
     Backend, Result, Snapshot,
-    backend::{self, RunningBackend},
+    backend::{self, PipedBackend, RunningBackend},
+    shared::{Connector, SharedBackend},
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
-    process::ChildStdout,
     sync::mpsc::{self, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -34,29 +34,43 @@ pub fn run(
     snapshot: Option<Snapshot>,
     idle_timeout: Option<Duration>,
     on_stale: &impl Fn(&str),
+    connect: Option<&Connector<'_>>,
     host_input: impl Read + Send + 'static,
     host_output: impl Write,
 ) -> Result<()> {
     run_inner(
         spec,
         snapshot,
-        idle_timeout,
         on_stale,
         host_input,
         host_output,
-        Duration::from_secs(5),
+        RelayOptions {
+            idle_timeout,
+            verification_timeout: Duration::from_secs(5),
+            connect,
+        },
     )
+}
+
+struct RelayOptions<'a> {
+    idle_timeout: Option<Duration>,
+    verification_timeout: Duration,
+    connect: Option<&'a Connector<'a>>,
 }
 
 fn run_inner(
     spec: &Backend,
     snapshot: Option<Snapshot>,
-    idle_timeout: Option<Duration>,
     on_stale: &impl Fn(&str),
     host_input: impl Read + Send + 'static,
     host_output: impl Write,
-    verification_timeout: Duration,
+    options: RelayOptions<'_>,
 ) -> Result<()> {
+    let RelayOptions {
+        idle_timeout,
+        verification_timeout,
+        connect,
+    } = options;
     let lazy = snapshot.as_ref().is_some_and(|snapshot| snapshot.lazy);
     let snapshot = snapshot.filter(|snapshot| snapshot.lazy);
     let mut host_reader = BufReader::new(host_input);
@@ -111,7 +125,7 @@ fn run_inner(
     let mut draining = None;
     let mut waiting_host = VecDeque::new();
     if !lazy {
-        start_backend(spec, &events_tx, &mut generation, &mut child)?;
+        start_backend(spec, connect, &events_tx, &mut generation, &mut child)?;
     }
 
     loop {
@@ -119,8 +133,7 @@ fn run_inner(
             && let Some(running) = child.as_mut()
         {
             running.close_input();
-            let stopped =
-                matches!(running.child.try_wait(), Ok(None)) && running.child.kill().is_ok();
+            let stopped = running.stop_child_after_write_failure();
             let grace = Instant::now() + Duration::from_millis(500);
             let deadline = shutdown_deadline.map_or(grace, |shutdown| shutdown.min(grace));
             draining = Some((deadline, error, stopped));
@@ -227,7 +240,7 @@ fn run_inner(
                     if metadata.is_some() && !matches!(era, Some(Era::Initialize(_))) {
                         era = Some(Era::Stateless);
                     }
-                    start_backend(spec, &events_tx, &mut generation, &mut child)?;
+                    start_backend(spec, connect, &events_tx, &mut generation, &mut child)?;
                     if let Err(error) = replay_handshake(
                         child.as_mut().expect("backend just started"),
                         &recorded,
@@ -309,12 +322,8 @@ fn run_inner(
             {
                 let read_error = result.err();
                 let write_failure = draining.take();
-                let status = child.as_mut().and_then(|running| {
-                    running.child.try_wait().ok().flatten().or_else(|| {
-                        let _ = running.child.kill();
-                        running.child.wait().ok()
-                    })
-                });
+                let status = child.as_mut().and_then(RunningBackend::finish_child);
+                let is_shared = matches!(child, Some(RunningBackend::Shared(_)));
                 if !pending.is_empty() {
                     let status =
                         status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
@@ -324,6 +333,12 @@ fn run_inner(
                         ),
                         (Some(error), _) => {
                             format!("backend response failed: {error}; retry the request")
+                        }
+                        (_, Some((_, error, _))) if is_shared => format!(
+                            "shared backend connection closed during request: {error}; retry the request"
+                        ),
+                        (_, None) if is_shared => {
+                            "shared backend disconnected during request; retry the request".into()
                         }
                         (_, Some((_, error, true))) => format!(
                             "shim stopped the backend after it stopped reading its stdin ({status}): {error}; retry the request"
@@ -613,15 +628,31 @@ fn stateless_metadata() -> Value {
 
 fn start_backend(
     spec: &Backend,
+    connect: Option<&Connector<'_>>,
     sender: &SyncSender<Event>,
     generation: &mut u64,
     child: &mut Option<RunningBackend>,
 ) -> Result<()> {
-    let (running, reader) = RunningBackend::start(spec)?;
     *generation += 1;
     let current = *generation;
-    spawn_backend_reader(reader, sender.clone(), current);
-    *child = Some(running);
+    if let Some(connect) = connect {
+        match connect().and_then(SharedBackend::start) {
+            Ok((running, reader)) => {
+                spawn_backend_reader(reader, sender.clone(), current, true);
+                *child = Some(RunningBackend::Shared(running));
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!(
+                    "{} shared MCP connection failed: {error}; serving this session with a stdio backend",
+                    spec.tool
+                );
+            }
+        }
+    }
+    let (running, reader) = PipedBackend::start(spec)?;
+    spawn_backend_reader(reader, sender.clone(), current, false);
+    *child = Some(RunningBackend::Child(running));
     Ok(())
 }
 
@@ -642,14 +673,23 @@ fn spawn_reader<R: BufRead + Send + 'static>(
 }
 
 fn spawn_backend_reader(
-    reader: BufReader<ChildStdout>,
+    reader: impl BufRead + Send + 'static,
     sender: SyncSender<Event>,
     generation: u64,
+    require_newline: bool,
 ) {
     thread::spawn(move || {
         let mut reader = reader;
         loop {
-            let frame = backend::read_frame(&mut reader);
+            let frame = backend::read_frame(&mut reader).and_then(|frame| {
+                if require_newline && frame.as_ref().is_some_and(|frame| !frame.ends_with(b"\n")) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "shared backend response ended before its newline",
+                    ));
+                }
+                Ok(frame)
+            });
             let ended = matches!(frame, Ok(None) | Err(_));
             if sender.send(Event::Backend(generation, frame)).is_err() || ended {
                 break;
@@ -786,6 +826,7 @@ mod tests {
             Some(snapshot),
             None,
             &|_| {},
+            None,
             ChannelReader {
                 receiver,
                 current: Vec::new(),
@@ -867,6 +908,7 @@ done
                 Some(snapshot()),
                 None,
                 &|_| {},
+                None,
                 ChannelReader {
                     receiver: input_rx,
                     current: Vec::new(),
@@ -928,6 +970,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 None,
                 None,
                 &|_| {},
+                None,
                 ChannelReader {
                     receiver: input_rx,
                     current: Vec::new(),
@@ -965,6 +1008,75 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         }
         assert_eq!(messages[2]["result"]["ok"], true);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shared_disconnect_reports_pending_error_and_reconnects() {
+        use std::os::unix::net::UnixStream;
+
+        let directory = tempfile::tempdir().unwrap();
+        let spec = backend(directory.path(), "exit 1");
+        let (input_tx, input_rx) = mpsc::channel();
+        let (connect_tx, connect_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let relay_output = output.clone();
+        let worker = thread::spawn(move || {
+            let connect = || {
+                connect_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(io::Error::other)
+            };
+            run(
+                &spec,
+                None,
+                None,
+                &|_| {},
+                Some(&connect),
+                ChannelReader {
+                    receiver: input_rx,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(relay_output),
+            )
+        });
+        for id in [1, 2] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            connect_tx.send(client).unwrap();
+            let frame = request_frame(&format!("call{id}"), "tools/call", json!({})).unwrap();
+            // ChannelReader appends the delimiter; leave no unread byte at disconnect.
+            input_tx
+                .send(frame.strip_suffix(b"\n").unwrap().to_vec())
+                .unwrap();
+            let mut request = vec![0; frame.len()];
+            server.read_exact(&mut request).unwrap();
+            assert_eq!(request, frame);
+            if id == 1 {
+                drop(server);
+                wait_for_output(&output, "shared backend disconnected during request");
+            } else {
+                write_response(&mut server, json!("call2"), json!({"ok":true})).unwrap();
+                wait_for_output(&output, r#""ok":true"#);
+                let bytes = output.lock().unwrap();
+                let response: Value = serde_json::from_slice(
+                    bytes
+                        .rsplit(|&byte| byte == b'\n')
+                        .find(|line| !line.is_empty())
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(response["id"], "call2");
+                assert_eq!(response["result"], json!({"ok":true}));
+                drop(bytes);
+                drop(input_tx);
+                assert_eq!(server.read(&mut [0]).unwrap(), 0);
+                break;
+            }
+        }
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
@@ -1030,6 +1142,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 None,
                 None,
                 &|_| {},
+                None,
                 ObservedInput(
                     ChannelReader {
                         receiver: input_rx,
@@ -1116,7 +1229,6 @@ done
             run_inner(
                 &spec,
                 Some(snapshot()),
-                None,
                 &move |_| {
                     stale_calls_for_thread.fetch_add(1, Ordering::SeqCst);
                 },
@@ -1126,7 +1238,11 @@ done
                     offset: 0,
                 },
                 SharedOutput(output_for_thread),
-                Duration::from_millis(25),
+                RelayOptions {
+                    idle_timeout: None,
+                    verification_timeout: Duration::from_millis(25),
+                    connect: None,
+                },
             )
         });
         input_tx
@@ -1181,6 +1297,7 @@ done
                 Some(snapshot()),
                 Some(Duration::from_millis(80)),
                 &|_| {},
+                None,
                 ChannelReader {
                     receiver: input_rx,
                     current: Vec::new(),

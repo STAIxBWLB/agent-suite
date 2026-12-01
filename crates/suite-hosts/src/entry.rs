@@ -578,7 +578,12 @@ pub fn undo_entry(
             Some("no-receipt"),
         ));
     }
+    if let Some(refusal) = &paths.suite_receipt_refusal {
+        return Err(refuse(refusal.code, &target.file, &refusal.reason));
+    }
+    assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
     fs_safe::with_config_lock(&target.file, || {
+        assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
         let (path, mut image, mut existing) = find_receipt(directory, &target, known)?;
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
         if let Some(stored) = &existing {

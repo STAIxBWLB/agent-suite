@@ -118,6 +118,24 @@ fn foreign_edit(file: &Path, receipt_path: &Path) -> Box<dyn std::error::Error +
     )
 }
 
+/// The receipt of an interrupted undo whose manifest another writer changed
+/// (it matches neither the journal's start nor its result): `undo` refuses
+/// until the manifest is restored from that receipt's after image.
+pub fn pending_undo_conflict(root: &Path, directory: &Path, tool: &str) -> Result<Option<PathBuf>> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (_, stored) = receipt::read_receipt(&path, &target)?;
+    let Some(pending) = stored
+        .filter(|receipt| receipt.owner.as_deref() == Some(OWNER))
+        .and_then(|receipt| receipt.pending)
+        .filter(|pending| pending.kind == Operation::Undo)
+    else {
+        return Ok(None);
+    };
+    let live = receipt::image_digest(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?)?;
+    Ok((live != pending.start && live != pending.result).then_some(path))
+}
+
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
     let target = target(root, &plugin.tool)?;
     let path = receipt::receipt_path(directory, &target)?;

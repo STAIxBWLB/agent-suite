@@ -267,7 +267,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
         };
         let directory = paths.suite_receipts.as_deref();
-        if options.undo
+        // The broad receipt scan belongs to an all-tools undo only; a named
+        // --tools undo never depends on unrelated receipts.
+        let walk = options.undo && options.tools == "all";
+        if walk
             && owned.is_none()
             && let Some(dir) = directory
         {
@@ -285,8 +288,11 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         let owned_here = owned.as_ref().is_some_and(|scan| scan.targets_host(host));
         // An undo still visits a host whose root is gone while an owned
         // receipt targets it (claude keeps ~/.claude.json outside ~/.claude).
-        if !explicit_hosts
-            && !(options.undo && owned_here)
+        // A named --tools undo writes nothing without a receipt, so it never
+        // needs the skip.
+        let undo_visits = options.undo && (owned_here || !walk);
+        let may_skip = !explicit_hosts && !undo_visits;
+        if may_skip
             && let Some(root) = paths
                 .roots
                 .get(host)
@@ -324,13 +330,19 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 .to_owned())
         };
         if options.undo {
-            // Undo in reverse apply order. Apply visits tools by ID; an entry
-            // reached only through its receipt sorts by its server name.
-            let mut entries: BTreeMap<String, (String, String)> = placements
+            // Undo in reverse apply order. Apply visits tools by ID, so each
+            // operation is keyed by (tool ID, server); an entry reached only
+            // through its receipt takes the tool ID its recorded launcher names.
+            let mut entries: BTreeMap<(String, String), (String, String)> = placements
                 .iter()
-                .map(|(&id, (_, mcp, _))| (id.to_owned(), (id.to_owned(), mcp.server.clone())))
+                .map(|(&id, (_, mcp, _))| {
+                    (
+                        (id.to_owned(), mcp.server.clone()),
+                        (id.to_owned(), mcp.server.clone()),
+                    )
+                })
                 .collect();
-            if options.tools == "all" {
+            if walk {
                 match (directory, owned.as_ref()) {
                     (None, _) => {
                         actions.push(
@@ -352,11 +364,14 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                             .chain(paths.legacy_paths.get(host))
                             .flatten()
                             .collect();
-                        for name in scan.names(host, &files) {
+                        for (name, tool) in scan.entries(host, &files, context) {
                             if !known.contains(name) {
-                                entries
-                                    .entry(name.to_owned())
-                                    .or_insert_with(|| (name.to_owned(), name.to_owned()));
+                                // Reported by server name, as the receipt records it.
+                                let label = name.to_owned();
+                                entries.insert(
+                                    (tool.unwrap_or_else(|| name.to_owned()), name.to_owned()),
+                                    (label, name.to_owned()),
+                                );
                             }
                         }
                     }
@@ -449,8 +464,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// The MCP entry receipts `asuite` owns, read once per run.
 #[derive(Default)]
 struct OwnedReceipts {
-    /// Owned entry targets that read_receipt accepted.
-    targets: Vec<suite_hosts::receipt::Target>,
+    /// Owned entry receipts that read_receipt accepted.
+    receipts: Vec<suite_hosts::receipt::Receipt>,
     /// Invalid receipts whose target names a host, by that host.
     invalid: BTreeMap<String, Vec<(PathBuf, Error)>>,
     /// Receipts without a readable target, reported once outside any host.
@@ -458,19 +473,65 @@ struct OwnedReceipts {
 }
 
 impl OwnedReceipts {
-    /// Owned entry names for `host` in one of its config `files`, so undo
-    /// reaches entries of deactivated tools and renamed servers.
-    fn names(&self, host: &str, files: &[&PathBuf]) -> BTreeSet<&str> {
-        self.targets
+    /// Owned entries for `host` in one of its config `files`, so undo
+    /// reaches entries of deactivated tools and renamed servers, each with
+    /// the tool its recorded launcher names, when it names one.
+    fn entries<'a>(
+        &'a self,
+        host: &str,
+        files: &[&PathBuf],
+        context: &Context,
+    ) -> Vec<(&'a str, Option<String>)> {
+        self.receipts
             .iter()
-            .filter(|target| target.host == host && files.contains(&&target.file))
-            .map(|target| target.name.as_str())
+            .filter(|receipt| receipt.target.host == host && files.contains(&&receipt.target.file))
+            .map(|receipt| {
+                (
+                    receipt.target.name.as_str(),
+                    recorded_tool(receipt, context),
+                )
+            })
             .collect()
     }
 
     fn targets_host(&self, host: &str) -> bool {
-        self.targets.iter().any(|target| target.host == host) || self.invalid.contains_key(host)
+        self.receipts
+            .iter()
+            .any(|receipt| receipt.target.host == host)
+            || self.invalid.contains_key(host)
     }
+}
+
+/// The tool whose launcher an owned entry's after image runs: the shim's
+/// `mcp-shim <tool>` argument, or a stable launcher binary of a catalog tool.
+fn recorded_tool(receipt: &suite_hosts::receipt::Receipt, context: &Context) -> Option<String> {
+    let entry = suite_hosts::entry::inspect_entry(&receipt.target, Some(&receipt.after))
+        .ok()
+        .flatten()?;
+    let command = entry.get("command");
+    let argv: Vec<&str> = match command.and_then(Value::as_array) {
+        Some(argv) => argv.iter().filter_map(Value::as_str).collect(),
+        None => std::iter::once(command.and_then(Value::as_str)?)
+            .chain(
+                entry
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .collect(),
+    };
+    if let Some(position) = argv.iter().position(|argument| *argument == "mcp-shim") {
+        return argv.get(position + 1).map(|tool| (*tool).to_owned());
+    }
+    let binary = Path::new(argv.first()?).file_name()?.to_str()?;
+    context
+        .catalog
+        .tools
+        .iter()
+        .find(|tool| tool.binaries.iter().any(|name| name == binary))
+        .map(|tool| tool.id.clone())
 }
 
 fn invalid_receipt(path: &Path, error: impl std::fmt::Display) -> Error {
@@ -530,7 +591,7 @@ fn scan_owned_receipts(directory: &Path) -> Result<OwnedReceipts> {
         }
         match suite_hosts::receipt::read_receipt(&path, &target) {
             Ok((_, Some(receipt))) if receipt.owner.as_deref() == Some(OWNER) => {
-                scan.targets.push(receipt.target);
+                scan.receipts.push(receipt);
             }
             Ok(_) => {}
             Err(error) => scan

@@ -1799,17 +1799,21 @@ console_plugin = { path = "plugin.js", api = 1 }
 }
 
 fn two_tool_fixture() -> Fixture {
+    two_tool_fixture_with([("fixture", "fixture"), ("second", "second")])
+}
+
+fn two_tool_fixture_with(servers: [(&str, &str); 2]) -> Fixture {
     let catalog = format!(
         "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
         tool_catalog("1.0.0")
     );
     let fixture = Fixture::new(&catalog);
-    for id in ["fixture", "second"] {
+    for (id, server) in servers {
         fixture.stage(
             id,
             "1.0.0",
             "exit 0",
-            Some(json!({"version": "1.0.0", "mcp": {"server": id}})),
+            Some(json!({"version": "1.0.0", "mcp": {"server": server}})),
         );
     }
     fixture.checked(&["install", "--all", "--json"]);
@@ -1818,8 +1822,17 @@ fn two_tool_fixture() -> Fixture {
 
 #[test]
 fn undo_with_a_deactivated_tool_in_a_shared_file_restores_exact_bytes() {
-    for deactivated in ["fixture", "second"] {
-        let fixture = two_tool_fixture();
+    // Equal names, then server names that sort against tool IDs and alias
+    // the other tool's ID.
+    let layouts = [
+        [("fixture", "fixture"), ("second", "second")],
+        [("fixture", "zeta"), ("second", "fixture")],
+    ];
+    for (layout, deactivated) in layouts
+        .into_iter()
+        .flat_map(|layout| ["fixture", "second"].map(|id| (layout, id)))
+    {
+        let fixture = two_tool_fixture_with(layout);
         let files = [
             (
                 fixture.home.join(".claude.json"),
@@ -1843,7 +1856,7 @@ fn undo_with_a_deactivated_tool_in_a_shared_file_restores_exact_bytes() {
             assert_eq!(
                 fs::read(file).unwrap(),
                 *bytes,
-                "{deactivated} deactivated, {host}: {undo}"
+                "{layout:?}, {deactivated} deactivated, {host}: {undo}"
             );
         }
     }
@@ -2009,4 +2022,67 @@ fn undo_attributes_invalid_receipts_and_visits_hosts_without_a_root() {
     assert_eq!(kimi["code"], "invalid-receipt");
     assert_eq!(find(&actions, "claude", "fixture")["change"], "removed");
     assert_eq!(fs::read(&config).unwrap(), b"{ \"custom\": true }\n");
+}
+
+#[test]
+fn named_tools_undo_ignores_unrelated_receipts() {
+    let fixture = two_tool_fixture();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let receipts = fixture.store.home().join("receipts");
+    fs::write(
+        receipts.join(format!("entry-{}.json", "0".repeat(64))),
+        "not json",
+    )
+    .unwrap();
+    let undo = fixture.checked(&[
+        "sync", "--hosts", "claude", "--tools", "fixture", "--undo", "--json",
+    ]);
+    assert!(
+        undo.as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["target"] != "receipts"),
+        "{undo}"
+    );
+    assert_eq!(find(&undo, "claude", "fixture")["change"], "removed");
+}
+
+#[test]
+fn status_reports_a_foreign_edit_during_a_pending_console_undo() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fs::create_dir_all(fixture._temp.path().join("hub/console")).unwrap();
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "consolePlugin": {"path": "plugin.js", "api": 1}})),
+        |root| fs::write(root.join("plugin.js"), "plugin").unwrap(),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
+    let manifest = interrupt_console_undo(&fixture, "fixture");
+    fs::write(&manifest, "{\"tool\":\"fixture\",\"edited\":1}\n").unwrap();
+    for command in ["status", "doctor"] {
+        let report = fixture.checked(&[command, "--json"]);
+        let findings = report["findings"].as_array().unwrap();
+        let finding = findings
+            .iter()
+            .find(|finding| finding["code"] == "console-undo-conflict")
+            .unwrap_or_else(|| panic!("{command}: {report}"));
+        let repair = finding["repair"].as_str().unwrap();
+        assert!(
+            repair.starts_with("ls -ld -- ") && repair.contains("/receipts/entry-"),
+            "{repair}"
+        );
+        assert!(
+            finding["detail"].as_str().unwrap().contains("after image"),
+            "{report}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding["repair"].as_str().unwrap_or("").contains("--undo")),
+            "{report}"
+        );
+    }
 }

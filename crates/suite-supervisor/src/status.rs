@@ -462,7 +462,14 @@ fn console_alignment(
 ) -> Option<Alignment> {
     let path = root.join(format!("{slot}.json"));
     let module_root = store.version_dir(&tool.id, version);
-    let inspect = || -> Result<Option<&'static str>> {
+    let mut conflict = None;
+    let mut inspect = || -> Result<Option<&'static str>> {
+        if let Some(receipt) =
+            console::pending_undo_conflict(root, &store.home().join("receipts"), slot)?
+        {
+            conflict = Some(receipt);
+            return Ok(Some("console-undo-conflict"));
+        }
         if console::pending_undo(root, &store.home().join("receipts"), slot)? {
             return Ok(Some("console-undo-pending"));
         }
@@ -514,7 +521,20 @@ fn console_alignment(
             "unreadable"
         }
     };
-    if state == "console-undo-pending" {
+    if state == "console-undo-conflict"
+        && let Some(receipt) = &conflict
+    {
+        findings.push(finding(
+            state,
+            format!(
+                "Console manifest {} changed during an interrupted undo. Keep a copy if the edit matters, restore the manifest from the after image in receipt {}, then run asuite sync --hosts console --tools {} --undo.",
+                path.display(),
+                receipt.display(),
+                tool.id
+            ),
+            format!("ls -ld -- {} {}", shell_quote(&path), shell_quote(receipt)),
+        ));
+    } else if state == "console-undo-pending" {
         findings.push(finding(
             state,
             format!(

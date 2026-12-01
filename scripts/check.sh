@@ -9,6 +9,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 scripts/check-crate-edges.sh
 scripts/check-vendor.sh
+scripts/check-vendor-tamper.sh
 scripts/check-transcripts.sh
 scripts/check-vendor-mcp-stdio.sh
 (

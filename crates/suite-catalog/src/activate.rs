@@ -276,13 +276,31 @@ fn link(path: &Path, target: &Path, adopt: bool) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    if fs::read_link(path).is_ok_and(|current| current == target) {
+    if fs::read_link(path)
+        .is_ok_and(|current| current == target || same_target(path, &current, target))
+    {
         return Ok(true);
     }
     if adopt {
         replace_link(path, target)?;
     }
     Ok(adopt)
+}
+
+/// Whether two link targets of `path` name the same entry once their parent
+/// directories are resolved. Release-candidate links were written through a
+/// symlinked suite home; the final component is compared literally so a link
+/// to a different launcher name never matches.
+fn same_target(path: &Path, left: &Path, right: &Path) -> bool {
+    let Some(base) = path.parent() else {
+        return false;
+    };
+    let resolve = |target: &Path| -> Option<PathBuf> {
+        let absolute = base.join(target);
+        let name = absolute.file_name()?;
+        Some(absolute.parent()?.canonicalize().ok()?.join(name))
+    };
+    matches!((resolve(left), resolve(right)), (Some(left), Some(right)) if left == right)
 }
 
 fn replace_link(destination: &Path, target: &Path) -> Result<()> {
@@ -321,4 +339,29 @@ pub fn launch(
     let _lease = process::lease(&locked, &tool.id, &version)?;
     drop(locked);
     Err(Command::new(executable).args(arguments).exec().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_recognizes_a_target_written_through_a_symlinked_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().canonicalize().unwrap().join("real");
+        fs::create_dir_all(real.join("bin")).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let user = temp.path().join("user");
+        fs::create_dir(&user).unwrap();
+        symlink(alias.join("bin/tool"), user.join("tool")).unwrap();
+        symlink(alias.join("bin/other"), user.join("other")).unwrap();
+
+        assert!(link(&user.join("tool"), &real.join("bin/tool"), false).unwrap());
+        assert_eq!(
+            fs::read_link(user.join("tool")).unwrap(),
+            alias.join("bin/tool")
+        );
+        assert!(!link(&user.join("other"), &real.join("bin/tool"), false).unwrap());
+    }
 }

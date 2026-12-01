@@ -1395,6 +1395,7 @@ binaries = ["vmem-ui"]
 console_plugin = { path = "plugin.js", api = 1, tool = "vmem", priority = 1 }
 "#;
     let fixture = Fixture::new(catalog);
+    fs::create_dir_all(fixture._temp.path().join("hub")).unwrap();
     for id in ["vmem", "vmem-ui"] {
         fixture.stage_with(id, "1.0.0", "exit 0", None, |root| {
             fs::write(root.join("plugin.js"), id).unwrap()
@@ -1512,4 +1513,139 @@ fn supervisor_user_scope_repair_does_not_add_workspace() {
     ]);
     let status = fixture.checked(&["status", "--json"]);
     assert_eq!(status["tools"][0]["hosts"][0]["state"], "aligned");
+}
+
+fn find<'a>(actions: &'a Value, target: &str, tool: &str) -> &'a Value {
+    actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["target"] == target && action["tool"] == tool)
+        .unwrap_or_else(|| panic!("no {target} {tool} in {actions}"))
+}
+
+#[test]
+fn tool_marked_skills_are_skipped_with_the_owner_hand_over() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "skills": ["skills/marked"]})),
+        |root| {
+            let skill = root.join("skills/marked");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), "packaged\n").unwrap();
+        },
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let marked = fixture.home.join(".claude/skills/marked");
+    fs::create_dir_all(&marked).unwrap();
+    fs::write(marked.join(".amem-skill.json"), "{}").unwrap();
+    fs::write(marked.join("SKILL.md"), "amem skill").unwrap();
+    let before = home_snapshot(&marked);
+
+    let apply = fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let action = find(&apply, "skill:claude", "marked");
+    assert_eq!(action["change"], "skipped");
+    assert_eq!(action["code"], "skill-tool-marker");
+    assert!(
+        action["reason"]
+            .as_str()
+            .unwrap()
+            .contains("amem's own undo"),
+        "{action}"
+    );
+    assert_eq!(home_snapshot(&marked), before);
+    fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert_eq!(home_snapshot(&marked), before);
+}
+
+#[test]
+fn undo_reaches_owned_entries_of_deactivated_and_renamed_servers() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "old-name"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    let original = b"{ \"custom\": true }\n";
+    fs::write(&config, original).unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let applied = fs::read(&config).unwrap();
+    assert!(String::from_utf8_lossy(&applied).contains("old-name"));
+
+    // Deactivate: no current version, so the tool has no placement any more.
+    fs::remove_file(fixture.store.package_dir("fixture").join("current")).unwrap();
+    let preview = fixture.checked(&["sync", "--hosts", "claude", "--json"]);
+    assert_eq!(fs::read(&config).unwrap(), applied);
+    assert!(
+        preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["tool"] != "old-name")
+    );
+
+    // A foreign edit of the owned entry still refuses per entry and names the file.
+    let edited = String::from_utf8(applied.clone())
+        .unwrap()
+        .replace("\"stdio\"", "\"edited\"");
+    fs::write(&config, &edited).unwrap();
+    let refused = fixture.run(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert!(!refused.status.success());
+    let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let action = find(&refused, "claude", "old-name");
+    assert_eq!(action["change"], "refused");
+    assert_eq!(action["code"], "managed-entry-changed");
+    assert_eq!(action["file"], config.to_str().unwrap());
+    assert_eq!(fs::read_to_string(&config).unwrap(), edited);
+
+    fs::write(&config, &applied).unwrap();
+    let undo = fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    assert_eq!(find(&undo, "claude", "old-name")["change"], "removed");
+    assert_eq!(fs::read(&config).unwrap(), original);
+}
+
+#[test]
+fn default_sync_skips_hosts_without_a_config_root() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fs::create_dir(fixture.home.join(".codex")).unwrap();
+    let before = home_snapshot(&fixture.home);
+    let preview = fixture.checked(&["sync", "--json"]);
+    assert_eq!(home_snapshot(&fixture.home), before);
+    for args in [
+        &["sync", "--apply", "--json"][..],
+        &["sync", "--hosts", "all", "--apply", "--json"],
+    ] {
+        let apply = fixture.checked(args);
+        for host in ["claude", "pi", "qwen", "gemini", "console"] {
+            let action = find(&apply, host, "*");
+            assert_eq!(action["change"], "skipped", "{action}");
+            assert_eq!(action["code"], "host-not-installed", "{action}");
+        }
+        assert_eq!(
+            find(&apply, "codex", "fixture")["change"],
+            if args.len() == 3 { "add" } else { "unchanged" }
+        );
+    }
+    assert_eq!(find(&preview, "claude", "*")["code"], "host-not-installed");
+    for root in [".claude", ".pi", ".qwen", ".gemini"] {
+        assert!(!fixture.home.join(root).exists(), "{root}");
+    }
+    assert!(!fixture._temp.path().join("hub").exists());
+    assert!(fixture.home.join(".codex/config.toml").exists());
+
+    fixture.checked(&["sync", "--hosts", "pi", "--apply", "--json"]);
+    assert!(fixture.home.join(".pi/agent/mcp.json").exists());
 }

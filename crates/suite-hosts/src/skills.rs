@@ -237,10 +237,16 @@ fn inspect(path: &Path, owned: Option<&Link>) -> Result<Option<Link>> {
         fs_safe::check_path(path, true)?;
         for marker in MARKERS {
             if stat(&path.join(marker))?.is_some() {
+                let owner = marker
+                    .strip_prefix('.')
+                    .and_then(|name| name.strip_suffix("-skill.json"))
+                    .unwrap_or(marker);
                 return Err(refuse(
                     "skill-tool-marker",
                     path,
-                    format!("manage this directory with {marker}'s owner"),
+                    format!(
+                        "{owner} installed this skill; to hand it over, remove it with {owner}'s own undo, then rerun asuite sync"
+                    ),
                 ));
             }
         }

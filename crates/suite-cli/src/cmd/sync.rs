@@ -85,6 +85,13 @@ impl Action {
         }
         self
     }
+
+    fn skipped(mut self, code: &'static str, reason: String) -> Self {
+        self.change = "skipped".into();
+        self.code = Some(code);
+        self.reason = Some(reason);
+        self
+    }
 }
 
 pub(super) fn environment() -> Environment {
@@ -123,6 +130,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             })
         })
         .transpose()?;
+    let explicit_hosts = options.hosts != "all";
     let hosts = select(
         &options.hosts,
         TABLE
@@ -208,6 +216,19 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     }
     for host in hosts {
         if host == "console" {
+            if !explicit_hosts
+                && let Ok(hub) = hub_home(&home, &variables)
+                && std::fs::symlink_metadata(&hub).is_err()
+            {
+                actions.push(Action::new(host, "*").skipped(
+                    "host-not-installed",
+                    format!(
+                        "{} does not exist; name console in --hosts to create it",
+                        hub.display()
+                    ),
+                ));
+                continue;
+            }
             match console_actions(context, &variables, &tools, &current, &options) {
                 Ok(results) => actions.extend(results),
                 Err(error) => actions.push(Action::new("console", "*").refused(error.as_ref())),
@@ -233,7 +254,31 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 continue;
             }
         };
+        if !explicit_hosts
+            && let Some(root) = paths
+                .roots
+                .get(host)
+                .and_then(|roots| roots.current.first())
+            && std::fs::symlink_metadata(root).is_err()
+        {
+            let mut action = Action::new(host, "*").skipped(
+                "host-not-installed",
+                format!(
+                    "config root {} does not exist; name {host} in --hosts to create it",
+                    root.display()
+                ),
+            );
+            action.file = Some(root.clone());
+            actions.push(action);
+            continue;
+        }
         let directory = paths.suite_receipts.as_deref();
+        let undo = |action: &mut Action, server: &str| -> Result<suite_hosts::entry::Change> {
+            let dir = directory.ok_or_else(|| suite_path_error(&paths))?;
+            let result = undo_entry(&paths, host, server, dir, Some(OWNER))?;
+            action.code = result.code;
+            Ok(result.change)
+        };
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             let mut action = Action::new(host, id);
             action.file = paths
@@ -242,14 +287,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 .and_then(|files| files.first())
                 .cloned();
             let result = if options.undo {
-                directory
-                    .ok_or_else(|| suite_path_error(&paths))
-                    .and_then(|dir| {
-                        undo_entry(&paths, host, &mcp.server, dir, Some(OWNER)).map(|result| {
-                            action.code = result.code;
-                            result.change
-                        })
-                    })
+                undo(&mut action, &mcp.server)
             } else {
                 let entry = if *use_shim {
                     entry_for(host, &shim, &["mcp-shim", id], mcp)
@@ -276,6 +314,44 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
             actions.push(action);
         }
+        if options.undo
+            && let Some(dir) = directory
+        {
+            let known: BTreeSet<_> = placements
+                .values()
+                .map(|(_, mcp, _)| mcp.server.as_str())
+                .collect();
+            let files: Vec<_> = paths
+                .paths
+                .get(host)
+                .into_iter()
+                .chain(paths.legacy_paths.get(host))
+                .flatten()
+                .collect();
+            match owned_entry_names(dir, host, &files) {
+                Ok(names) => {
+                    for name in names
+                        .iter()
+                        .rev()
+                        .filter(|name| !known.contains(name.as_str()))
+                    {
+                        let mut action = Action::new(host, name);
+                        action.file = files.first().map(|file| (*file).clone());
+                        match undo(&mut action, name).and_then(|change| {
+                            Ok(serde_json::to_value(change)?
+                                .as_str()
+                                .ok_or("change is not a string")?
+                                .to_owned())
+                        }) {
+                            Ok(change) => action.change = change,
+                            Err(error) => action = action.refused(error.as_ref()),
+                        }
+                        actions.push(action);
+                    }
+                }
+                Err(error) => actions.push(Action::new(host, "*").refused(error.as_ref())),
+            }
+        }
         match skill_actions(
             context,
             &environment,
@@ -298,6 +374,52 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         return Err("one or more sync targets refused the requested action".into());
     }
     Ok(())
+}
+
+/// Names of MCP entries whose suite receipts `asuite` owns for `host` and one
+/// of its config `files`, so undo reaches entries of deactivated tools and of
+/// servers renamed between versions.
+fn owned_entry_names(directory: &Path, host: &str, files: &[&PathBuf]) -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "read suite receipts {}: {error}; check its permissions and retry",
+                directory.display()
+            )
+            .into());
+        }
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !file_name.starts_with("entry-")
+            || !file_name.ends_with(".json")
+            || !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
+            continue;
+        }
+        let Some(receipt) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        else {
+            continue;
+        };
+        if receipt["owner"].as_str() == Some(OWNER)
+            && receipt["host"].as_str() == Some(host)
+            && receipt["file"]
+                .as_str()
+                .is_some_and(|file| files.iter().any(|known| known.as_path() == Path::new(file)))
+            && let Some(name) = receipt["name"].as_str()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 fn suite_path_error(
@@ -706,7 +828,14 @@ fn skill_actions(
         })();
         match result {
             Ok(change) => action.change = change.into(),
-            Err(error) => action = action.refused(error.as_ref()),
+            Err(error) => match error.downcast_ref::<Refusal>() {
+                // AC7: the directory is never changed; hand-over is the owner's undo.
+                Some(refusal) if refusal.code == "skill-tool-marker" => {
+                    action.file = Some(refusal.file.clone());
+                    action = action.skipped(refusal.code, error.to_string());
+                }
+                _ => action = action.refused(error.as_ref()),
+            },
         }
         actions.push(action);
     }

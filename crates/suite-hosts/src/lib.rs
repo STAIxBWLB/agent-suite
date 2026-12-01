@@ -68,7 +68,10 @@ fn next_step(code: &str) -> Option<&'static str> {
         "profile-root-changed" => {
             "Select the original host profile or skill root recorded in the receipt, then retry."
         }
-        "foreign-skill-link" | "skill-tool-marker" | "unmanaged-skill-target" => {
+        "skill-tool-marker" => {
+            "Left in place; remove it with the owning tool's own undo, then rerun asuite sync to link it."
+        }
+        "foreign-skill-link" | "unmanaged-skill-target" => {
             "Manage the named skill through its current owner or select a different skill."
         }
         "suite-managed" => "Use asuite sync to manage the named entry.",

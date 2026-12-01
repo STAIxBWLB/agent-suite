@@ -83,34 +83,37 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
         && let Some(pending) = &previous.pending
     {
         let live = receipt::image_digest(&before)?;
-        if pending.kind != Operation::Apply
-            || previous.intent != intent
-            || (live != pending.start && live != pending.result)
-        {
+        if live != pending.start && live != pending.result {
             return Err(refuse(
                 "pending-operation",
                 &file,
-                "retry the interrupted console operation",
+                "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
             ));
         }
-        let change = if before == previous.after {
-            "unchanged"
-        } else if before.bytes.is_none() {
-            "add"
-        } else {
-            "replace"
-        };
-        return Ok(Plan {
-            file,
-            change,
-            path,
-            prior_receipt,
-            before,
-            after: previous.after.clone(),
-            receipt: previous.clone(),
-        });
+        if pending.kind == Operation::Apply && previous.intent == intent {
+            let change = if before == previous.after {
+                "unchanged"
+            } else if before.bytes.is_none() {
+                "add"
+            } else {
+                "replace"
+            };
+            return Ok(Plan {
+                file,
+                change,
+                path,
+                prior_receipt,
+                before,
+                after: previous.after.clone(),
+                receipt: previous.clone(),
+            });
+        }
+        // The interrupted operation left either its start or its result in
+        // place, both owned by asuite: plan the current intent over it and
+        // keep the original before image.
     }
     if let Some(previous) = &previous
+        && previous.pending.is_none()
         && !repair_drift
         && before != previous.after
     {
@@ -228,20 +231,22 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
             "restored"
         };
         let digest = receipt::image_digest(&current)?;
+        let mut interrupted_apply = false;
         if let Some(pending) = &stored.pending {
             if pending.kind == Operation::Undo && digest == pending.result {
                 receipt::write_receipt(&path, &image, None)?;
                 return Ok(change);
             }
-            if pending.kind != Operation::Undo || digest != pending.start {
+            if digest != pending.start && digest != pending.result {
                 return Err(refuse(
                     "pending-operation",
                     &target.file,
-                    "retry the interrupted console operation",
+                    "console manifest changed during an interrupted operation; compare it with the receipt before retrying",
                 ));
             }
+            interrupted_apply = pending.kind == Operation::Apply;
         }
-        if current != stored.after {
+        if !interrupted_apply && current != stored.after {
             return Err(refuse(
                 "managed-entry-changed",
                 &target.file,

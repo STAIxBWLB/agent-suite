@@ -406,18 +406,21 @@ fn read_only_tools(mcp: &Mcp) -> BTreeSet<&str> {
 }
 
 fn console_locations(context: &Context, variables: &Environment) -> Result<(PathBuf, PathBuf)> {
-    let home = PathBuf::from(variables.get("HOME").ok_or("HOME is not set")?);
+    let home = Path::new(variables.get("HOME").ok_or("HOME is not set")?);
+    let hub = hub_home(home, variables)?;
+    Ok((console::root(&hub)?, context.store.home().join("receipts")))
+}
+
+pub(super) fn hub_home(home: &Path, variables: &Environment) -> Result<PathBuf> {
     let hub = variables
         .get("AGENTHUB_HOME")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map_or_else(|| home.join(".agenthub"), PathBuf::from);
     if !hub.is_absolute() {
-        return Err(
-            "AGENTHUB_HOME must be absolute to resolve the console plugin directory".into(),
-        );
+        return Err("AGENTHUB_HOME must be absolute; use an absolute path and retry".into());
     }
-    Ok((console::root(&hub)?, context.store.home().join("receipts")))
+    Ok(hub)
 }
 
 fn plugin_metadata<'a>(

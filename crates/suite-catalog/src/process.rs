@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, TryLockError},
     io,
     os::fd::AsRawFd,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Serialize)]
@@ -462,9 +462,9 @@ mod platform {
         let aliases: Vec<_> = roots
             .iter()
             .filter_map(|root| {
-                let alternate = root.path.strip_prefix("/private").ok()?;
+                let alternate = crate::process::macos_private_path_alias(&root.path)?;
                 Some(VersionRoot {
-                    path: Path::new("/").join(alternate),
+                    path: alternate,
                     ..root.clone()
                 })
             })
@@ -497,4 +497,11 @@ mod platform {
     ) -> Result<Vec<u32>> {
         Err("process inspection is unavailable on this platform".into())
     }
+}
+
+/// Alternate spelling macOS ps can use for a canonical path under /private.
+pub fn macos_private_path_alias(path: &Path) -> Option<PathBuf> {
+    path.strip_prefix("/private")
+        .ok()
+        .map(|path| Path::new("/").join(path))
 }

@@ -184,3 +184,7 @@ fn unique_suffix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos() as u64)
 }
+
+pub fn recapture_command(id: &str) -> String {
+    format!("asuite sync --tools {id} --apply")
+}

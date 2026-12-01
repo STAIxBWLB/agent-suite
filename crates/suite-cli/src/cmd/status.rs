@@ -13,14 +13,7 @@ impl Paths {
     pub fn new() -> Result<Self> {
         let variables = sync::environment();
         let home = sync::canonical_home(&variables)?;
-        let hub = variables
-            .get("AGENTHUB_HOME")
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .map_or_else(|| home.join(".agenthub"), PathBuf::from);
-        if !hub.is_absolute() {
-            return Err("AGENTHUB_HOME must be absolute; use an absolute path and retry".into());
-        }
+        let hub = sync::hub_home(&home, &variables)?;
         Ok(Self {
             home,
             hub,

@@ -18,7 +18,7 @@ use suite_hosts::{
     console,
     entry::inspect_entry,
     hosts::{Scope, TABLE},
-    paths::{HostEnvironment, ResolveOptions, resolve_host_paths},
+    paths::{HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths},
     receipt::{self, Receipt, Target},
 };
 
@@ -77,7 +77,7 @@ pub fn status(
         }
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
-    let receipts = owned_receipts(store, &mut findings)?;
+    let receipts = owned_receipts(store, &mut findings);
     let console_root = console::root(hub)?;
     let mut tools = Vec::new();
     for tool in &catalog.tools {
@@ -114,7 +114,7 @@ pub fn status(
                 Ok(true) => findings.push(finding(
                     "stale-snapshot",
                     format!("{id} {version} has a stale MCP snapshot"),
-                    format!("asuite sync --tools {id} --apply"),
+                    snapshot::recapture_command(id),
                 )),
                 Ok(false) => {}
                 Err(error) => findings.push(finding(
@@ -171,6 +171,7 @@ pub fn status(
                     current.is_some(),
                     &target,
                     receipt,
+                    &host_paths,
                     &mut findings,
                 ) {
                     hosts.push(alignment);
@@ -214,24 +215,48 @@ pub fn status(
     Ok(Status { tools, findings })
 }
 
-fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<(PathBuf, Receipt)>> {
-    let files = match fs::read_dir(store.home().join("receipts")) {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, Receipt)> {
+    let directory = store.home().join("receipts");
+    let unreadable = |path: &Path, error: &io::Error| {
+        finding(
+            "host-receipts-unreadable",
+            format!("{}: {error}", path.display()),
+            format!("ls -ld -- {}", shell_quote(path)),
+        )
     };
     let mut receipts = Vec::new();
+    let files = match fs::read_dir(&directory) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return receipts,
+        Err(error) => {
+            findings.push(unreadable(&directory, &error));
+            return receipts;
+        }
+    };
     for file in files {
-        let file = file?;
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => {
+                findings.push(unreadable(&directory, &error));
+                continue;
+            }
+        };
         let name = file.file_name();
         if !name
             .to_str()
             .is_some_and(|name| name.starts_with("entry-") && name.ends_with(".json"))
-            || !file.file_type()?.is_file()
         {
             continue;
         }
         let path = file.path();
+        match file.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                findings.push(unreadable(&path, &error));
+                continue;
+            }
+        }
         let read = || -> Result<Option<Receipt>> {
             if file.metadata()?.len() > 24 * 1024 * 1024 {
                 return Err("receipt exceeds size limit".into());
@@ -254,7 +279,7 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<(Pat
             )),
         }
     }
-    Ok(receipts)
+    receipts
 }
 
 fn host_alignment(
@@ -263,6 +288,7 @@ fn host_alignment(
     active: bool,
     target: &Target,
     receipt: Option<&(PathBuf, Receipt)>,
+    host_paths: &HostPaths,
     findings: &mut Vec<Finding>,
 ) -> Option<Alignment> {
     let file = &target.file;
@@ -344,25 +370,43 @@ fn host_alignment(
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-skew" {
-        let workspace = TABLE.hosts[&target.host]
-            .files
-            .iter()
-            .find(|file| file.scope == Scope::Project)
-            .and_then(|definition| {
-                Path::new(&definition.path)
-                    .components()
-                    .try_fold(file.as_path(), |path, _| path.parent())
-            })
-            .map_or_else(String::new, |workspace| {
-                format!(" --workspace {}", shell_quote(workspace))
-            });
+        let workspace = if target.host == "agy" {
+            TABLE.hosts[&target.host]
+                .files
+                .iter()
+                .filter(|definition| definition.scope == Scope::Project)
+                .find_map(|definition| {
+                    let suffix = Path::new(&definition.path);
+                    if !file.ends_with(suffix) {
+                        return None;
+                    }
+                    suffix
+                        .components()
+                        .try_fold(file.as_path(), |path, _| path.parent())
+                })
+                .map(|workspace| format!(" --workspace {}", shell_quote(workspace)))
+        } else if host_paths
+            .paths
+            .get(&target.host)
+            .is_some_and(|paths| paths.contains(file))
+        {
+            Some(String::new())
+        } else {
+            None
+        };
+        let repair = workspace.map_or_else(
+            || format!("ls -ld -- {}", shell_quote(file)),
+            |workspace| {
+                format!(
+                    "asuite sync --hosts {} --tools {}{workspace} --apply",
+                    target.host, tool.id
+                )
+            },
+        );
         findings.push(finding(
             state,
             format!("{} {} entry in {}", tool.id, target.host, file.display()),
-            format!(
-                "asuite sync --hosts {} --tools {}{workspace} --apply",
-                target.host, tool.id
-            ),
+            repair,
         ));
     }
     Some(Alignment {
@@ -406,6 +450,9 @@ fn console_alignment(
             return Err("expected a regular console manifest of at most 1 MiB".into());
         }
         let plugin: InstalledPlugin = serde_json::from_slice(&fs::read(&path)?)?;
+        if plugin.tool != slot {
+            return Ok(Some("console-tool-slot-mismatch"));
+        }
         if !plugin.module.starts_with(package) {
             return Ok(owned.then_some("console-entry-drift"));
         }
@@ -414,7 +461,7 @@ fn console_alignment(
         }
         let module = plugin.module.canonicalize()?;
         let wanted = store.package_asset(tool, version, Path::new(&declared.path))?;
-        if module != wanted || plugin.tool != slot || Some(plugin.api) != declared.api {
+        if module != wanted || Some(plugin.api) != declared.api {
             return Ok(Some("console-entry-drift"));
         }
         if file_digest(&module)? != plugin.sha256 {
@@ -437,7 +484,16 @@ fn console_alignment(
             "unreadable"
         }
     };
-    if matches!(
+    if state == "console-tool-slot-mismatch" {
+        findings.push(finding(
+            state,
+            format!(
+                "Console manifest {} names a different tool than slot {slot}",
+                path.display()
+            ),
+            format!("ls -ld -- {}", shell_quote(&path)),
+        ));
+    } else if matches!(
         state,
         "console-version-skew"
             | "console-hash-skew"

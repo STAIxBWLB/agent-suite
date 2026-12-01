@@ -85,6 +85,24 @@ pub fn pending_undo(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
     }))
 }
 
+/// Whether an interrupted undo of the slot already published its result:
+/// the live manifest matches the journal's result, so only clearing the
+/// receipt remains.
+pub fn undo_at_result(root: &Path, directory: &Path, tool: &str) -> Result<bool> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (_, stored) = receipt::read_receipt(&path, &target)?;
+    let Some(pending) = stored
+        .filter(|receipt| receipt.owner.as_deref() == Some(OWNER))
+        .and_then(|receipt| receipt.pending)
+        .filter(|pending| pending.kind == Operation::Undo)
+    else {
+        return Ok(false);
+    };
+    let live = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+    Ok(receipt::image_digest(&live)? == pending.result)
+}
+
 pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) -> Result<Plan> {
     let target = target(root, &plugin.tool)?;
     let path = receipt::receipt_path(directory, &target)?;

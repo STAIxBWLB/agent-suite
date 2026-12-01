@@ -177,3 +177,70 @@ fn an_interrupted_undo_at_its_result_is_never_reapplied() {
     assert!(receipt::read_receipt(&path, &target).unwrap().1.is_none());
     assert!(!target.file.exists());
 }
+
+/// Leaves a journaled undo whose manifest is still at the undo's start.
+fn undo_journaled(root: &Path, receipts: &Path) -> (Target, Vec<u8>) {
+    fs::create_dir_all(root).unwrap();
+    console::apply(console::plan(root, receipts, &plugin(Path::new("/pkg/1/a.js")), true).unwrap())
+        .unwrap();
+    let target = Target {
+        host: "console".into(),
+        file: root.join("fixture.json"),
+        name: "fixture".into(),
+    };
+    let path = receipt::receipt_path(receipts, &target).unwrap();
+    let (image, Some(mut stored)) = receipt::read_receipt(&path, &target).unwrap() else {
+        panic!("missing receipt");
+    };
+    stored.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&stored.after).unwrap(),
+        result: receipt::image_digest(&stored.before).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    let live = fs::read(&target.file).unwrap();
+    (target, live)
+}
+
+#[test]
+fn a_foreign_edit_during_an_interrupted_undo_is_not_reported_as_restored() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, receipts) = (base.join("plugins"), base.join("receipts"));
+    let (target, _) = undo_journaled(&root, &receipts);
+    fs::write(&target.file, "{\"tool\":\"fixture\",\"edited\":1}\n").unwrap();
+    assert!(console::pending_undo(&root, &receipts, "fixture").unwrap());
+    assert!(!console::undo_at_result(&root, &receipts, "fixture").unwrap());
+    let error = console::plan(&root, &receipts, &plugin(Path::new("/pkg/2/a.js")), true)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("pending-operation"), "{error}");
+    assert!(!error.contains("already restored"), "{error}");
+    assert!(console::undo(&root, &receipts, "fixture").is_err());
+}
+
+#[test]
+fn an_explicit_apply_plans_over_an_undo_still_at_its_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, receipts) = (base.join("plugins"), base.join("receipts"));
+    let (target, _) = undo_journaled(&root, &receipts);
+    assert!(!console::undo_at_result(&root, &receipts, "fixture").unwrap());
+    assert!(!console::owned_by_package(&root, &receipts, "fixture", Path::new("/pkg")).unwrap());
+    console::apply(
+        console::plan(&root, &receipts, &plugin(Path::new("/pkg/2/a.js")), true).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        fs::read_to_string(&target.file)
+            .unwrap()
+            .contains("/pkg/2/a.js")
+    );
+    assert!(!console::pending_undo(&root, &receipts, "fixture").unwrap());
+    assert_eq!(
+        console::undo(&root, &receipts, "fixture").unwrap(),
+        "removed"
+    );
+    assert!(!target.file.exists());
+}

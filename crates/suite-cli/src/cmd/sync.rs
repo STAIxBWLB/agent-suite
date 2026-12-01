@@ -752,7 +752,7 @@ fn console_actions(
                         match error.downcast_ref::<Refusal>() {
                             // Name the exact command that finishes this slot only.
                             Some(refusal) if refusal.code == "pending-operation"
-                                && console::pending_undo(&root, &directory, name).unwrap_or(false) =>
+                                && console::undo_at_result(&root, &directory, name).unwrap_or(false) =>
                             {
                                 Box::new(Refusal {
                                     code: refusal.code,
@@ -881,6 +881,9 @@ fn skill_actions(
     }
     for (name, providers) in placements {
         let mut action = Action::new(&format!("skill:{host}"), &name);
+        // Only a refusal from planning is a hand-over; one from apply (for
+        // example a recovery race) stays a refusal so its journal is seen.
+        let mut planning_refused = false;
         let result = (|| {
             if providers.len() != 1 {
                 return Err(Box::new(Refusal {
@@ -922,7 +925,9 @@ fn skill_actions(
                 Kind::Release => current,
             }
             .join(asset);
-            let plan = skills::plan_link(&target, &stable, &source)?;
+            let plan = skills::plan_link(&target, &stable, &source).inspect_err(|_| {
+                planning_refused = true;
+            })?;
             if options.apply {
                 skills::apply(&plan)
             } else {
@@ -933,7 +938,7 @@ fn skill_actions(
             Ok(change) => action.change = change.into(),
             Err(error) => match error.downcast_ref::<Refusal>() {
                 // AC7: the directory is never changed; hand-over is the owner's undo.
-                Some(refusal) if refusal.code == "skill-tool-marker" => {
+                Some(refusal) if planning_refused && refusal.code == "skill-tool-marker" => {
                     action.file = Some(refusal.file.clone());
                     action = action.skipped(refusal.code, refusal.reason.clone());
                 }

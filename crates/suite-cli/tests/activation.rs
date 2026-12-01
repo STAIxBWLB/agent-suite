@@ -16,6 +16,7 @@ use suite_catalog::{
     manifest::Manifest,
     store::{StagedPackage, Store},
 };
+use suite_hosts::receipt::{Target, receipt_path};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -444,8 +445,16 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
         config_value["mcpServers"]["fixture"]["args"],
         json!(["mcp"])
     );
-    let receipt = fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
-    let value: Value = serde_json::from_slice(&fs::read(receipt.path()).unwrap()).unwrap();
+    let receipt = receipt_path(
+        &dir,
+        &Target {
+            host: "claude".into(),
+            file: config.canonicalize().unwrap(),
+            name: "fixture".into(),
+        },
+    )
+    .unwrap();
+    let value: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
     assert_eq!(value["owner"], "asuite");
     fixture.checked(&undo);
     assert_eq!(fs::read(&config).unwrap(), original);
@@ -454,7 +463,7 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
         0o640
     );
     assert_eq!(fs::read(&toml).unwrap(), toml_original);
-    assert!(!receipt.path().exists());
+    assert!(!receipt.exists());
 
     fixture.checked(&apply);
     let mut foreign: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -476,9 +485,9 @@ fn host_sync_previews_and_undoes_only_its_owned_config() {
     assert_eq!(result[0]["code"], "managed-entry-changed");
     let reason = result[0]["reason"].as_str().unwrap();
     assert!(reason.contains(config.to_str().unwrap()));
-    assert!(reason.contains(receipt.path().to_str().unwrap()));
+    assert!(reason.contains(receipt.to_str().unwrap()));
     assert!(reason.contains("retry undo"));
-    assert!(receipt.path().is_file());
+    assert!(receipt.is_file());
 }
 
 #[test]

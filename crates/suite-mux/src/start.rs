@@ -47,8 +47,20 @@ pub fn connect_or_start(
         let mut handshake = hello_frame(tool, version, env_allowlist)?;
         handshake.extend_from_slice(HELLO_PROBE);
         let mut stream = connect_or_launch(&path, backend, env_allowlist, idle_timeout, deadline)?;
+        stream.set_nonblocking(true).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("enable nonblocking hello probe: {error}"),
+            )
+        })?;
         send_handshake(&mut stream, &handshake, deadline)?;
         confirm_hello(&mut stream, deadline)?;
+        stream.set_nonblocking(false).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("restore blocking shared relay: {error}"),
+            )
+        })?;
         Ok(stream)
     };
     try_shared().map_err(|error| {
@@ -291,7 +303,14 @@ fn connect_existing(path: &Path, deadline: Instant) -> io::Result<Connection> {
         if !same_socket(&fs::symlink_metadata(path)?, &metadata) {
             return Ok(Connection::Pending);
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            path_error(
+                error,
+                "set shared socket mode 0600 on",
+                path,
+                "check socket ownership and retry",
+            )
+        })?;
     }
     Ok(Connection::Ready(stream))
 }
@@ -320,7 +339,7 @@ fn pause(deadline: Instant) -> io::Result<()> {
 
 fn send_handshake(stream: &mut UnixStream, mut frame: &[u8], deadline: Instant) -> io::Result<()> {
     while !frame.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        remaining(deadline)?;
         match stream.write(frame) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -330,34 +349,53 @@ fn send_handshake(stream: &mut UnixStream, mut frame: &[u8], deadline: Instant) 
             }
             Ok(written) => frame = &frame[written..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_socket(stream, libc::POLLOUT, deadline)?;
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("write shared hello and ping: {error}"),
+                ));
+            }
         }
     }
-    stream.set_write_timeout(None)
+    Ok(())
 }
 
 fn confirm_hello(stream: &mut UnixStream, deadline: Instant) -> io::Result<()> {
     let mut response = Vec::new();
     let mut byte = [0; 1];
-    // Read one frame without taking bytes that belong to the relay.
+    // Read exactly one frame, leaving any later bytes for the relay. Poll
+    // the descriptor against the deadline instead of installing socket timeouts.
     loop {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        if let Err(error) = stream.read_exact(&mut byte) {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("shared backend closed or did not answer the hello probe: {error}"),
-            ));
+        remaining(deadline)?;
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "shared backend closed before answering the hello probe",
+                ));
+            }
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) if response.len() == MAX_PROBE_RESPONSE => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "shared backend hello probe response exceeded 64 KiB",
+                ));
+            }
+            Ok(_) => response.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_socket(stream, libc::POLLIN, deadline)?;
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("read shared hello probe reply: {error}"),
+                ));
+            }
         }
-        if byte[0] == b'\n' {
-            break;
-        }
-        if response.len() == MAX_PROBE_RESPONSE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "shared backend hello probe response exceeded 64 KiB",
-            ));
-        }
-        response.push(byte[0]);
     }
     let response: serde_json::Value = serde_json::from_slice(&response).map_err(|error| {
         io::Error::new(
@@ -370,7 +408,7 @@ fn confirm_hello(stream: &mut UnixStream, deadline: Instant) -> io::Result<()> {
         && response["result"].is_object()
         && response.get("error").is_none()
     {
-        return stream.set_read_timeout(None);
+        return Ok(());
     }
     if let Some(message) = response
         .pointer("/error/message")
@@ -432,34 +470,39 @@ fn connect_bounded(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
         if error.raw_os_error() != Some(libc::EINPROGRESS) {
             return Err(error);
         }
-        let mut poll = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        loop {
-            let timeout = remaining(deadline)?.as_millis().max(1) as libc::c_int;
-            // SAFETY: poll points to one initialized descriptor slot throughout the call.
-            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
-            if ready > 0 {
-                if let Some(error) = stream.take_error()? {
-                    return Err(error);
-                }
-                stream.peer_addr()?;
-                break;
-            }
-            if ready == 0 {
-                remaining(deadline)?;
-                continue;
-            }
-            let poll_error = io::Error::last_os_error();
-            if poll_error.kind() != io::ErrorKind::Interrupted {
-                return Err(poll_error);
-            }
+        wait_socket(&stream, libc::POLLOUT, deadline)?;
+        if let Some(error) = stream.take_error()? {
+            return Err(error);
         }
+        stream.peer_addr()?;
     }
     stream.set_nonblocking(false)?;
     Ok(stream)
+}
+
+fn wait_socket(stream: &UnixStream, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    loop {
+        let timeout = remaining(deadline)?.as_millis().max(1) as libc::c_int;
+        // SAFETY: the borrowed stream owns the live fd, and poll receives one writable slot.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("wait for shared MCP socket readiness: {error}"),
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

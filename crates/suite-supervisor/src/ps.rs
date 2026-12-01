@@ -57,11 +57,12 @@ pub struct ProcessInfo {
     pub sockets_or_ports: Vec<String>,
 }
 
-pub fn process_table(store: &Store) -> Result<ProcessReport> {
+pub fn process_table(store: &Store, hub_home: &Path) -> Result<ProcessReport> {
     let inspect = || -> Result<ProcessReport> {
         let (records, denied_pids) = collect_processes()?;
         let catalog = Catalog::load(store.home())?;
-        let mut report = process_table_from(store.home(), &catalog, &records, &denied_pids);
+        let mut report =
+            process_table_from(store.home(), hub_home, &catalog, &records, &denied_pids);
         attach_socket_endpoints(&mut report)?;
         Ok(report)
     };
@@ -72,6 +73,7 @@ pub fn process_table(store: &Store) -> Result<ProcessReport> {
 
 pub fn process_table_from(
     suite_home: &Path,
+    hub_home: &Path,
     catalog: &Catalog,
     records: &[ProcessRecord],
     denied_pids: &[u32],
@@ -90,7 +92,12 @@ pub fn process_table_from(
             .collect(),
     };
 
-    let suite_home = normalize(suite_home);
+    let hub_home = normalize(hub_home);
+    let roots = LaunchRoots {
+        packages: normalize(suite_home).join("pkgs"),
+        releases: hub_home.join("releases"),
+        console: hub_home.join("console"),
+    };
     let tools = catalog
         .tools
         .iter()
@@ -101,7 +108,7 @@ pub fn process_table_from(
         .collect::<Vec<_>>();
     let hub_daemons = records
         .iter()
-        .filter(|record| is_ahub_project_daemon(&record.argv, &suite_home))
+        .filter(|record| is_ahub_project_daemon(&record.argv, &roots))
         .map(|record| record.pid)
         .collect::<BTreeSet<_>>();
     let parents: BTreeMap<_, _> = records
@@ -116,7 +123,7 @@ pub fn process_table_from(
     hub_children.retain(|pid| !hub_daemons.contains(pid));
 
     for record in records {
-        let Some(layer) = classify(record, &suite_home, &tools, &hub_daemons, &hub_children) else {
+        let Some(layer) = classify(record, &roots, &tools, &hub_daemons, &hub_children) else {
             continue;
         };
         let group = &mut report.layers[layer];
@@ -159,15 +166,6 @@ fn has_hub_ancestor(
     false
 }
 
-fn is_ahub(argv: &[String], suite_home: &Path) -> bool {
-    let package = suite_home.join("pkgs/ahub");
-    argv.iter().any(|argument| {
-        matches!(path_basename(argument), "ahub" | "agent-hub")
-            || Path::new(argument).starts_with(&package)
-            || package_argument(argument, "@staix/agent-hub")
-    })
-}
-
 fn package_argument(argument: &str, source: &str) -> bool {
     let Some((scope, name)) = source.split_once('/') else {
         return Path::new(argument)
@@ -182,12 +180,10 @@ fn package_argument(argument: &str, source: &str) -> bool {
     })
 }
 
-fn is_ahub_project_daemon(argv: &[String], suite_home: &Path) -> bool {
-    is_ahub(argv, suite_home)
-        && argv
-            .windows(2)
-            .any(|args| args[0] == "--project" && !args[1].starts_with('-'))
-        && argv.iter().any(|argument| argument == "daemon")
+struct LaunchRoots {
+    packages: PathBuf,
+    releases: PathBuf,
+    console: PathBuf,
 }
 
 fn path_basename(value: &str) -> &str {
@@ -197,88 +193,121 @@ fn path_basename(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
+    let (executable, args) = argv.split_first()?;
+    if matches!(
+        path_basename(executable),
+        "bun" | "node" | "nodejs" | "deno"
+    ) {
+        let args = if args
+            .first()
+            .is_some_and(|arg| matches!(arg.as_str(), "run" | "--"))
+        {
+            &args[1..]
+        } else {
+            args
+        };
+        let (script, args) = args.split_first()?;
+        if !script.starts_with('-') && Path::new(script).extension().is_some() {
+            return Some((script, args));
+        }
+        return None;
+    }
+    Some((executable, args))
+}
+
+fn hub_release_script(program: &Path, root: &Path) -> bool {
+    let Ok(relative) = program.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = relative.iter();
+    components.next().is_some()
+        && components
+            .next()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("source-") && name.len() > "source-".len())
+        && components.eq(["src", "cli", "main.ts"])
+}
+
+fn console_program(program: &str, roots: &LaunchRoots) -> bool {
+    if matches!(path_basename(program), "acon" | "agent-console") {
+        return true;
+    }
+    let path = Path::new(program);
+    if let Ok(relative) = path.strip_prefix(&roots.console) {
+        let mut components = relative.iter();
+        return components.next().is_some() && components.eq(["bin", "acon.js"]);
+    }
+    path_basename(program) == "acon.js" && package_argument(program, "@staix/agent-console")
+}
+
+fn ahub_program(program: &str, roots: &LaunchRoots) -> bool {
+    matches!(path_basename(program), "ahub" | "agent-hub")
+        || Path::new(program).starts_with(roots.packages.join("ahub"))
+        || package_argument(program, "@staix/agent-hub")
+        || hub_release_script(Path::new(program), &roots.releases)
+}
+
+fn is_ahub_project_daemon(argv: &[String], roots: &LaunchRoots) -> bool {
+    launch_target(argv).is_some_and(|(program, args)| {
+        ahub_program(program, roots)
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == "--project" && !pair[1].starts_with('-'))
+            && args.iter().any(|arg| arg == "daemon")
+    })
+}
+
 fn classify(
     record: &ProcessRecord,
-    suite_home: &Path,
-    tools: &[KnownTool],
+    roots: &LaunchRoots,
+    tools: &[KnownTool<'_>],
     hub_daemons: &BTreeSet<u32>,
     hub_children: &BTreeSet<u32>,
 ) -> Option<usize> {
-    let argv = &record.argv;
-    let executable = argv.first().map(String::as_str).unwrap_or_default();
-    let has_arg = |value: &str| argv.iter().any(|argument| argument == value);
+    let (program, args) = launch_target(&record.argv)?;
+    let executable = path_basename(program);
+    let has_arg = |value: &str| args.iter().any(|argument| argument == value);
+    let path = Path::new(program);
 
-    if has_arg("mcp-shim") && path_basename(executable) == "asuite" {
+    if executable == "asuite" && args.first().is_some_and(|arg| arg == "mcp-shim") {
         return Some(6);
     }
-    if is_console(argv) {
+    if console_program(program, roots) {
         return Some(7);
     }
     if hub_daemons.contains(&record.pid) {
         return Some(0);
     }
-    if is_codex_app_server(argv) && hub_children.contains(&record.pid) {
+    if executable == "codex"
+        && args.first().is_some_and(|arg| arg == "app-server")
+        && hub_children.contains(&record.pid)
+    {
         return Some(1);
     }
+    if path.ends_with("plugins/agent-hub/server.js") {
+        return Some(3);
+    }
     if has_arg("mcp")
-        && (argv
-            .iter()
-            .any(|argument| Path::new(argument).starts_with(suite_home))
+        && (path.starts_with(&roots.packages)
             || tools.iter().any(|tool| {
-                argv.iter().any(|argument| {
-                    tool.binaries.contains(path_basename(argument))
-                        || package_argument(argument, tool.source)
-                })
+                tool.binaries.contains(executable) || package_argument(program, tool.source)
             }))
     {
         return Some(2);
     }
-    if is_channel_bridge(argv) {
-        return Some(3);
-    }
-    if is_ahub(argv, suite_home) && is_ahub_up(argv) {
-        return Some(4);
-    }
-    if is_ahub(argv, suite_home) && is_peer_wrapper(argv) {
-        return Some(5);
+    if ahub_program(program, roots) {
+        if has_arg("up") {
+            return Some(4);
+        }
+        if args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "claude" | "codex" | "jcode"))
+        {
+            return Some(5);
+        }
     }
     None
-}
-
-fn is_ahub_up(argv: &[String]) -> bool {
-    argv.iter().any(|argument| argument == "up")
-}
-
-fn is_peer_wrapper(argv: &[String]) -> bool {
-    argv.iter()
-        .any(|argument| matches!(argument.as_str(), "claude" | "codex" | "jcode"))
-}
-
-fn is_channel_bridge(argv: &[String]) -> bool {
-    argv.iter().any(|argument| {
-        argument.contains("plugins/agent-hub/server.js")
-            || argument.ends_with("agent-hub/server.js")
-    })
-}
-
-fn is_codex_app_server(argv: &[String]) -> bool {
-    argv.iter()
-        .any(|argument| basename_matches(argument, "codex"))
-        && argv.iter().any(|argument| argument == "app-server")
-}
-
-fn basename_matches(path: &str, expected: &str) -> bool {
-    Path::new(path)
-        .file_name()
-        .is_some_and(|name| name == expected)
-}
-
-fn is_console(argv: &[String]) -> bool {
-    argv.iter().any(|argument| {
-        basename_matches(argument, "acon")
-            || basename_matches(argument, "agent-console")
-            || argument.contains("agent-console")
-    })
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -674,9 +703,9 @@ binaries = ["amem"]
                 200,
                 &[
                     "bun",
-                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/src/cli/main.js",
+                    "/hub/releases/0.50.0/source-abc/src/cli/main.ts",
                     "--project",
-                    "/repo with space",
+                    "/repo/agent-console",
                     "daemon",
                 ],
                 &[],
@@ -715,7 +744,7 @@ binaries = ["amem"]
                 600,
                 &[
                     "bun",
-                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/bin/ahub",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/src/cli/main.js",
                     "up",
                 ],
                 &[],
@@ -726,7 +755,7 @@ binaries = ["amem"]
                 700,
                 &[
                     "bun",
-                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/bin/ahub",
+                    "/suite/pkgs/ahub/0.50.0/node_modules/@staix/agent-hub/src/cli/main.js",
                     "claude",
                 ],
                 &[],
@@ -735,15 +764,73 @@ binaries = ["amem"]
                 70,
                 1,
                 800,
-                &[
-                    "/Applications/AgentConsole.app/Contents/MacOS/acon",
-                    "serve",
-                ],
+                &["bun", "/hub/console/current/bin/acon.js", "serve"],
                 &[],
             ),
             fixture_record(80, 1, 900, &["/usr/bin/unrelated", "arg"], &[]),
+            fixture_record(
+                81,
+                1,
+                910,
+                &[
+                    "/usr/bin/echo",
+                    "ahub",
+                    "--project",
+                    "/repo",
+                    "daemon",
+                    "mcp-shim",
+                ],
+                &[],
+            ),
+            fixture_record(82, 1, 920, &["/suite2/pkgs/fake/bin/fake.js", "mcp"], &[]),
+            fixture_record(
+                83,
+                1,
+                930,
+                &[
+                    "node",
+                    "/suite/pkgs/agent-console/console/main/bin/daemon.js",
+                    "--project",
+                    "/repo/agent-console",
+                    "daemon",
+                ],
+                &[],
+            ),
+            fixture_record(84, 1, 940, &["jcode", "--cwd", "/repo/agent-hub"], &[]),
+            fixture_record(85, 1, 950, &["sh", "-c", "agent-console"], &[]),
+            fixture_record(
+                86,
+                1,
+                960,
+                &[
+                    "node",
+                    "/repo/other.js",
+                    "--cwd",
+                    "/hub/console/current/bin/acon.js",
+                ],
+                &[],
+            ),
+            fixture_record(
+                87,
+                1,
+                970,
+                &[
+                    "bun",
+                    "/repo/other.js",
+                    "--project",
+                    "/hub/releases/0.50.0/source-abc/src/cli/main.ts",
+                    "daemon",
+                ],
+                &[],
+            ),
         ];
-        let report = process_table_from(Path::new("/suite"), &catalog, &records, &[99]);
+        let report = process_table_from(
+            Path::new("/suite"),
+            Path::new("/hub"),
+            &catalog,
+            &records,
+            &[99],
+        );
         assert_eq!(
             report
                 .layers
@@ -785,9 +872,11 @@ binaries = ["amem"]
             report.layers[6].processes[0].sockets_or_ports,
             ["unix:/tmp/shim.sock"]
         );
-        assert_eq!(
-            report.layers[2].processes[0].argv[1],
-            "/dotfiles/node_modules/@staix/agent-mem/bin/amem.js"
+        assert!(
+            !report.layers[7]
+                .processes
+                .iter()
+                .any(|process| process.pid == 83)
         );
         assert_eq!(
             report.layers[2].processes[0].argv[1],

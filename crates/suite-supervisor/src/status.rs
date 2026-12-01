@@ -91,29 +91,37 @@ pub fn status(
             Vec::new()
         });
         let mut pointer = |name| {
-            activate::pointer(store, id, name).unwrap_or_else(|error| {
+            activate::pointer(store, id, name).inspect_err(|error| {
                 findings.push(finding(
                     "version-pointer-invalid",
                     format!("{id} {name}: {error}. Inspect the pointer before restoring the intended version."),
                     format!("ls -ld -- {}", shell_quote(&store.package_dir(id).join(name))),
                 ));
-                None
             })
         };
-        let current = pointer("current");
-        let previous = pointer("previous");
+        let current_pointer = pointer("current");
+        let current_valid = current_pointer.is_ok();
+        let current = current_pointer.ok().flatten();
+        let previous = pointer("previous").ok().flatten();
         let running: Vec<_> = live
             .iter()
             .filter(|process| process.id == id)
             .cloned()
             .collect();
         if let Some(version) = &current {
-            if snapshot::stale_path(store, id, version).try_exists()? {
-                findings.push(finding(
+            let marker = snapshot::stale_path(store, id, version);
+            match marker.try_exists() {
+                Ok(true) => findings.push(finding(
                     "stale-snapshot",
                     format!("{id} {version} has a stale MCP snapshot"),
                     format!("asuite sync --tools {id} --apply"),
-                ));
+                )),
+                Ok(false) => {}
+                Err(error) => findings.push(finding(
+                    "snapshot-marker-unreadable",
+                    format!("{}: {error}", marker.display()),
+                    format!("ls -ld -- {}", shell_quote(&marker)),
+                )),
             }
             for process in running.iter().filter(|process| process.version != *version) {
                 findings.push(finding(
@@ -134,7 +142,7 @@ pub fn status(
             .and_then(|manifest| manifest.mcp.as_ref())
             .or(tool.mcp.as_ref());
         let mut hosts = Vec::new();
-        if let Some(mcp) = mcp {
+        if current_valid && let Some(mcp) = mcp {
             let mut targets = BTreeMap::new();
             for (host, paths) in &host_paths.paths {
                 for file in paths {
@@ -157,9 +165,14 @@ pub fn status(
                 );
             }
             for (_, (target, receipt)) in targets {
-                if let Some(alignment) =
-                    host_alignment(store, tool, &target, receipt, &mut findings)
-                {
+                if let Some(alignment) = host_alignment(
+                    store,
+                    tool,
+                    current.is_some(),
+                    &target,
+                    receipt,
+                    &mut findings,
+                ) {
                     hosts.push(alignment);
                 }
             }
@@ -247,6 +260,7 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Result<Vec<Rece
 fn host_alignment(
     store: &Store,
     tool: &Tool,
+    active: bool,
     target: &Target,
     receipt: Option<&Receipt>,
     findings: &mut Vec<Finding>,
@@ -254,6 +268,9 @@ fn host_alignment(
     let file = &target.file;
     let inspect = || -> Result<Option<&'static str>> {
         let actual = inspect_entry(target, None)?;
+        if !active {
+            return Ok(actual.is_some().then_some("host-tool-no-active-version"));
+        }
         if let Some(receipt) = receipt
             && inspect_entry(target, Some(&receipt.after))? != actual
         {
@@ -303,12 +320,22 @@ fn host_alignment(
             findings.push(finding(
                 "host-entry-unreadable",
                 format!("{}: {error}", file.display()),
-                format!("asuite sync --tools {} --json", tool.id),
+                format!("ls -ld -- {}", shell_quote(file)),
             ));
             "unreadable"
         }
     };
-    if matches!(state, "host-entry-drift" | "host-entry-skew") {
+    if state == "host-tool-no-active-version" {
+        findings.push(finding(
+            state,
+            format!(
+                "{} has an entry in {} and no active suite version",
+                tool.id,
+                file.display()
+            ),
+            format!("asuite install {}", tool.id),
+        ));
+    } else if matches!(state, "host-entry-drift" | "host-entry-skew") {
         let workspace = TABLE.hosts[&target.host]
             .files
             .iter()

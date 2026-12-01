@@ -1047,6 +1047,39 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
 }
 
 #[test]
+fn supervisor_reports_the_install_step_for_a_host_entry_without_active_tool() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fs::write(
+        fixture.home.join(".claude.json"),
+        json!({"mcpServers":{"fixture":{"command":"/legacy/bin/fixture","args":["mcp"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    let before = home_snapshot(fixture._temp.path());
+    for command in ["status", "doctor"] {
+        let report = fixture.checked(&[command, "--json"]);
+        let findings = report["findings"].as_array().unwrap();
+        let missing = findings
+            .iter()
+            .find(|finding| finding["code"] == "host-tool-no-active-version")
+            .unwrap();
+        assert_eq!(missing["repair"], "asuite install fixture");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding["code"] != "host-entry-skew")
+        );
+    }
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+    fixture.checked(&["install", "fixture", "--json"]);
+}
+
+#[test]
 fn native_codex_grants_only_explicit_read_only_manifest_tools() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage(

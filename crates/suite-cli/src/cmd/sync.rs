@@ -378,7 +378,19 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     (Some(_), None) => {}
                 }
             }
-            for (label, server) in entries.into_values().rev() {
+            // Reverse application order: a receipt whose before image is
+            // another receipt's after image in the same file was applied
+            // later (one tool renamed across versions), whatever its name.
+            let mut ordered: Vec<_> = entries.into_iter().rev().collect();
+            if let Some(scan) = owned.as_ref().filter(|_| walk) {
+                let depths: BTreeMap<String, usize> = ordered
+                    .iter()
+                    .map(|(_, (_, server))| (server.clone(), scan.depth(host, server)))
+                    .collect();
+                // Stable sort keeps the descending (tool, server) tie-break.
+                ordered.sort_by_key(|(_, (_, server))| std::cmp::Reverse(depths[server]));
+            }
+            for (_, (label, server)) in ordered {
                 let mut action = Action::new(host, &label);
                 action.file = first_file.clone();
                 let result = directory
@@ -492,6 +504,32 @@ impl OwnedReceipts {
                 )
             })
             .collect()
+    }
+
+    /// How many owned receipts in the same file were applied before this
+    /// server's, following the before -> after image chain.
+    fn depth(&self, host: &str, server: &str) -> usize {
+        let find = |name: &str| {
+            self.receipts
+                .iter()
+                .find(|receipt| receipt.target.host == host && receipt.target.name == name)
+        };
+        let mut depth = 0;
+        let mut seen = BTreeSet::from([server.to_owned()]);
+        let mut current = find(server);
+        while let Some(receipt) = current {
+            current = self.receipts.iter().find(|earlier| {
+                earlier.target.host == host
+                    && earlier.target.file == receipt.target.file
+                    && !seen.contains(&earlier.target.name)
+                    && earlier.after == receipt.before
+            });
+            if let Some(earlier) = current {
+                seen.insert(earlier.target.name.clone());
+                depth += 1;
+            }
+        }
+        depth
     }
 
     fn targets_host(&self, host: &str) -> bool {
@@ -911,10 +949,17 @@ pub(super) fn refresh_console(
     for (id, version) in candidates {
         let mut file = root.join(format!("{id}.json"));
         let mut pending = false;
+        let mut conflict = None;
         let refresh = (|| -> Result<()> {
             let (tool, metadata) = plugin_metadata(context, id, version)?;
             let name = slot(tool, metadata.as_ref());
             file = root.join(format!("{name}.json"));
+            // A foreign edit during the undo makes --undo refuse: name the
+            // receipt and its after image instead.
+            if let Some(receipt) = console::pending_undo_conflict(&root, &directory, name)? {
+                conflict = Some(receipt);
+                return Ok(());
+            }
             if console::pending_undo(&root, &directory, name)? {
                 pending = true;
                 return Ok(());
@@ -928,6 +973,13 @@ pub(super) fn refresh_console(
             }
             Ok(())
         })();
+        if let Some(receipt) = &conflict {
+            warnings.push(format!(
+                "{}: console refresh skipped because the manifest changed during an interrupted undo; keep a copy if the edit matters, restore the manifest from the after image in receipt {}, then run asuite sync --hosts console --tools {id} --undo",
+                file.display(),
+                receipt.display()
+            ));
+        }
         if pending {
             warnings.push(format!(
                 "{}: console refresh skipped because an interrupted undo is pending; run asuite sync --hosts console --tools {id} --undo to finish it",

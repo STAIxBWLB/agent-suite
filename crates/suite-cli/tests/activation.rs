@@ -2051,17 +2051,29 @@ fn named_tools_undo_ignores_unrelated_receipts() {
 fn status_reports_a_foreign_edit_during_a_pending_console_undo() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fs::create_dir_all(fixture._temp.path().join("hub/console")).unwrap();
-    fixture.stage_with(
-        "fixture",
-        "1.0.0",
-        "exit 0",
-        Some(json!({"version": "1.0.0", "consolePlugin": {"path": "plugin.js", "api": 1}})),
-        |root| fs::write(root.join("plugin.js"), "plugin").unwrap(),
-    );
+    for version in ["1.0.0", "2.0.0"] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "consolePlugin": {"path": "plugin.js", "api": 1}})),
+            |root| fs::write(root.join("plugin.js"), version).unwrap(),
+        );
+    }
     fixture.checked(&["install", "fixture", "--json"]);
     fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
     let manifest = interrupt_console_undo(&fixture, "fixture");
-    fs::write(&manifest, "{\"tool\":\"fixture\",\"edited\":1}\n").unwrap();
+    let edited = "{\"tool\":\"fixture\",\"edited\":1}\n";
+    fs::write(&manifest, edited).unwrap();
+    // Activation refresh names the receipt and its after image, not --undo alone.
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    let updated = fixture.checked(&["update", "fixture", "--json"]);
+    let warning = updated["console_warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("after image") && warning.contains("/receipts/entry-"),
+        "{warning}"
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), edited);
     for command in ["status", "doctor"] {
         let report = fixture.checked(&[command, "--json"]);
         let findings = report["findings"].as_array().unwrap();
@@ -2085,4 +2097,36 @@ fn status_reports_a_foreign_edit_during_a_pending_console_undo() {
             "{report}"
         );
     }
+}
+
+#[test]
+fn undo_restores_exact_bytes_after_a_server_rename_across_versions() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for (version, server) in [("1.0.0", "zeta"), ("2.0.0", "alpha")] {
+        fixture.stage(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "mcp": {"server": server}})),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    let original = b"{ \"custom\": true }\r\n";
+    fs::write(&config, original).unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    fixture.checked(&["update", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("zeta") && text.contains("alpha"), "{text}");
+    let undo = fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
+    let order: Vec<_> = undo
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["target"] == "claude")
+        .map(|action| action["tool"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(fs::read(&config).unwrap(), original, "{order:?}");
 }

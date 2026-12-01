@@ -579,6 +579,13 @@ pub fn undo_entry(
     owner: Option<&str>,
 ) -> Result<Outcome> {
     let target = target(paths, host, name)?;
+    if owner.is_some_and(|owner| !receipt::valid_name(owner)) {
+        return Err(refuse(
+            "invalid-entry",
+            &target.file,
+            "provide a valid owner and an entry object",
+        ));
+    }
     let known = paths.legacy_paths.get(host).map_or(&[][..], Vec::as_slice);
     let (path, _, existing) = find_receipt(directory, &target, known)?;
     if existing.is_none()

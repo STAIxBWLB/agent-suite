@@ -9,6 +9,9 @@ from pathlib import Path
 import sys
 
 root = Path("vendor/mcp-stdio")
+entries = list(root.rglob("*"))
+if root.is_symlink() or any(path.is_symlink() for path in entries):
+    sys.exit("MCP socket fixture tree contains a symlink")
 record = json.loads((root / "VENDORED.json").read_text())
 fixtures = ["fixtures/v1/socket/hello.jsonl", "fixtures/v1/socket/two-sessions.json"]
 manifest = (root / "SHA256SUMS").read_bytes()
@@ -24,7 +27,7 @@ if record != {
     sys.exit("MCP socket fixture source metadata or manifest digest mismatch")
 
 files = {"LICENSE", *fixtures}
-if {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()} != files | {
+if {p.relative_to(root).as_posix() for p in entries if p.is_file()} != files | {
     "SHA256SUMS", "VENDORED.json",
 }:
     sys.exit("MCP socket fixture file inventory mismatch")

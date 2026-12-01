@@ -15,7 +15,6 @@ use std::{
 enum Event {
     Host(io::Result<Option<Vec<u8>>>),
     Backend(u64, io::Result<Option<Vec<u8>>>),
-    BackendWriteFailed(Box<dyn std::error::Error + Send + Sync>),
 }
 
 #[derive(Clone)]
@@ -105,27 +104,53 @@ fn run_inner(
     let mut replay = VecDeque::<(Value, Option<Value>)>::new();
     let mut pending = BTreeMap::<String, Value>::new();
     let mut started = Instant::now();
-    let mut shutdown_deadline = None;
+    let mut shutdown_deadline: Option<Instant> = None;
     let mut verification_deadline = None;
     let mut deferred = VecDeque::new();
     let mut send_failure = None;
+    let mut draining = None;
+    let mut waiting_host = VecDeque::new();
     if !lazy {
         start_backend(spec, &events_tx, &mut generation, &mut child)?;
     }
 
     loop {
+        if let Some(error) = send_failure.take()
+            && let Some(running) = child.as_mut()
+        {
+            running.close_input();
+            let stopped =
+                matches!(running.child.try_wait(), Ok(None)) && running.child.kill().is_ok();
+            let grace = Instant::now() + Duration::from_millis(500);
+            let deadline = shutdown_deadline.map_or(grace, |shutdown| shutdown.min(grace));
+            draining = Some((deadline, error, stopped));
+            verification_deadline = None;
+        }
+
         let idle_deadline = idle_timeout
             .filter(|_| child.is_some() && pending.is_empty() && verification_deadline.is_none())
             .map(|duration| started + duration);
-        let timeout = [shutdown_deadline, verification_deadline, idle_deadline]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let event = if let Some(error) = send_failure.take() {
-            Event::BackendWriteFailed(error)
+        let deadline = if let Some((deadline, _, _)) = &draining {
+            Some(*deadline)
+        } else {
+            [shutdown_deadline, verification_deadline, idle_deadline]
+                .into_iter()
+                .flatten()
+                .min()
+        };
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let event = if draining.is_some() && timeout == Some(Duration::ZERO) {
+            Event::Backend(generation, Ok(None))
+        } else if draining.is_none()
+            && let Some(event) = waiting_host.pop_front()
+        {
+            event
         } else {
             match timeout {
+                Some(timeout) if draining.is_some() => match events_rx.recv_timeout(timeout) {
+                    Ok(event) => event,
+                    Err(_) => Event::Backend(generation, Ok(None)),
+                },
                 Some(timeout) => match events_rx.recv_timeout(timeout) {
                     Ok(event) => event,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -159,6 +184,7 @@ fn run_inner(
             }
         };
         match event {
+            Event::Host(_) if draining.is_some() => waiting_host.push_back(event),
             Event::Host(Ok(Some(frame))) => {
                 started = Instant::now();
                 let request = serde_json::from_slice::<Value>(trim_newline(&frame)).ok();
@@ -278,17 +304,11 @@ fn run_inner(
                 stdout.write_all(&frame)?;
                 stdout.flush()?;
             }
-            Event::Backend(_, Ok(None) | Err(_)) | Event::BackendWriteFailed(_) => {
-                let (read_error, write_failure) = match event {
-                    Event::Backend(event_generation, result) if event_generation == generation => {
-                        (result.err(), None)
-                    }
-                    Event::BackendWriteFailed(error) => (None, Some(error)),
-                    _ => continue,
-                };
-                if child.is_none() {
-                    continue;
-                }
+            Event::Backend(event_generation, result @ (Ok(None) | Err(_)))
+                if event_generation == generation && child.is_some() =>
+            {
+                let read_error = result.err();
+                let write_failure = draining.take();
                 let status = child.as_mut().and_then(|running| {
                     running.child.try_wait().ok().flatten().or_else(|| {
                         let _ = running.child.kill();
@@ -296,27 +316,22 @@ fn run_inner(
                     })
                 });
                 if !pending.is_empty() {
-                    let reason = match read_error {
-                        Some(error) if error.kind() == io::ErrorKind::InvalidData => {
-                            format!(
-                                "backend response failed: {error}; request a smaller result and retry"
-                            )
-                        }
-                        Some(error) => {
+                    let status =
+                        status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+                    let reason = match (read_error, write_failure) {
+                        (Some(error), _) if error.kind() == io::ErrorKind::InvalidData => format!(
+                            "backend response failed: {error}; request a smaller result and retry"
+                        ),
+                        (Some(error), _) => {
                             format!("backend response failed: {error}; retry the request")
                         }
-                        _ => {
-                            let status = status
-                                .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-                            match write_failure {
-                                Some(error) => format!(
-                                    "backend exited during request ({status}); could not write to its stdin: {error}; retry the request"
-                                ),
-                                None => format!(
-                                    "backend exited during request ({status}); retry the request"
-                                ),
-                            }
-                        }
+                        (_, Some((_, error, true))) => format!(
+                            "shim stopped the backend after it stopped reading its stdin ({status}): {error}; retry the request"
+                        ),
+                        (_, Some((_, error, false))) => format!(
+                            "backend exited during request ({status}); could not write to its stdin: {error}; retry the request"
+                        ),
+                        _ => format!("backend exited during request ({status}); retry the request"),
                     };
                     for (_, id) in std::mem::take(&mut pending) {
                         write_error(&mut stdout, id, -32000, &format!("{} {reason}", spec.tool))?;
@@ -945,10 +960,129 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             assert_eq!(messages[index]["id"], id);
             assert_eq!(messages[index]["error"]["code"], -32000);
             let message = messages[index]["error"]["message"].as_str().unwrap();
-            assert!(message.contains("fixture backend exited during request"));
-            assert!(message.contains("could not write to its stdin"));
+            assert!(message.contains("fixture shim stopped the backend"));
+            assert!(message.contains("stopped reading its stdin"));
         }
         assert_eq!(messages[2]["result"]["ok"], true);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_failure_drains_queued_success_before_failing_other_calls() {
+        struct ObservedInput(ChannelReader, mpsc::Sender<()>);
+        impl Read for ObservedInput {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                let _ = self.1.send(());
+                self.0.read(bytes)
+            }
+        }
+
+        struct PausedOutput {
+            output: SharedOutput,
+            waiting: mpsc::Sender<()>,
+            resume: Option<Receiver<()>>,
+        }
+        impl Write for PausedOutput {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(resume) = self.resume.take() {
+                    self.waiting.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.output.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.output.flush()
+            }
+        }
+
+        let directory = directory("queued-response");
+        let release = directory.join("write-result");
+        let closed = directory.join("stdin-closed");
+        let spec = backend(
+            &directory,
+            &format!(
+                r#"
+IFS= read -r line
+if [ ! -f '{closed}' ]; then
+  printf '{{"jsonrpc":"2.0","method":"notifications/message"}}\n'
+  while [ ! -f '{release}' ]; do sleep 0.01; done
+  printf '{{"jsonrpc":"2.0","id":10,"result":{{"applied":true}}}}\n'
+  exec 0<&-
+  touch '{closed}'
+  exec sleep 10
+fi
+printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
+"#,
+                closed = closed.display(),
+                release = release.display(),
+            ),
+        );
+        let (input_tx, input_rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let relay_output = output.clone();
+        let worker = thread::spawn(move || {
+            run(
+                &spec,
+                None,
+                None,
+                &|_| {},
+                ObservedInput(
+                    ChannelReader {
+                        receiver: input_rx,
+                        current: Vec::new(),
+                        offset: 0,
+                    },
+                    read_tx,
+                ),
+                PausedOutput {
+                    output: SharedOutput(relay_output),
+                    waiting: waiting_tx,
+                    resume: Some(resume_rx),
+                },
+            )
+        });
+        let call = |id| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call"})
+                .to_string()
+                .into_bytes()
+        };
+        let deadline = Duration::from_secs(5);
+        read_rx.recv_timeout(deadline).unwrap();
+        input_tx.send(call(10)).unwrap();
+        read_rx.recv_timeout(deadline).unwrap();
+        waiting_rx.recv_timeout(deadline).unwrap();
+        input_tx.send(call(11)).unwrap();
+        read_rx.recv_timeout(deadline).unwrap();
+        fs::write(release, b"").unwrap();
+        wait_for(&closed);
+        resume_tx.send(()).unwrap();
+        wait_for_output(&output, r#""id":11,"error""#);
+        input_tx.send(call(12)).unwrap();
+        wait_for_output(&output, r#""id":12,"result""#);
+        drop(input_tx);
+        worker.join().unwrap().unwrap();
+
+        let bytes = output.lock().unwrap();
+        let messages: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let calls: Vec<_> = messages
+            .iter()
+            .filter(|message| message.get("id").is_some())
+            .collect();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["id"], 10);
+        assert_eq!(calls[0]["result"]["applied"], true);
+        assert_eq!(calls[1]["id"], 11);
+        assert_eq!(calls[1]["error"]["code"], -32000);
+        assert_eq!(calls[2]["id"], 12);
+        assert_eq!(calls[2]["result"]["ok"], true);
         fs::remove_dir_all(directory).unwrap();
     }
 

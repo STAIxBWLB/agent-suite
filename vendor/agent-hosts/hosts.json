@@ -72,7 +72,7 @@
           "path": "mcp.json",
           "override": {
             "key": "KIMI_CODE_HOME",
-            "rule": "trim-presence",
+            "rule": "absolute-only",
             "directory": ".kimi-code"
           }
         },
@@ -90,7 +90,7 @@
         "args": "string[]"
       },
       "verified": [
-        "2.7.2"
+        "2.8.1"
       ]
     },
     "pi": {
@@ -358,6 +358,37 @@
       },
       "verified": [
         "0.67.0"
+      ]
+    },
+    "kimi": {
+      "path": "skills",
+      "override": {
+        "key": "KIMI_CODE_HOME",
+        "rule": "absolute-only",
+        "directory": ".kimi-code"
+      },
+      "project": ".kimi-code/skills",
+      "verified": [
+        "2.8.1"
+      ]
+    },
+    "jcode": {
+      "path": "skills",
+      "override": {
+        "key": "JCODE_HOME",
+        "rule": "empty-means-set",
+        "directory": ".jcode"
+      },
+      "project": ".jcode/skills",
+      "verified": [
+        "1.0.3"
+      ]
+    },
+    "agy": {
+      "path": ".gemini/antigravity-cli/skills",
+      "project": ".agents/skills",
+      "verified": [
+        "1.5.20"
       ]
     }
   }

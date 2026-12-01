@@ -147,3 +147,119 @@ fn host_overrides_refuse_relative_roots_and_follow_managed_profile_redirects() {
         Path::new(&home).join(".claude/skills")
     );
 }
+
+#[test]
+fn tagged_project_skill_hosts_append_the_workspace_root() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let workspace = home.join("workspace");
+    let environment = HostEnvironment {
+        home: &home,
+        variables: &Environment::new(),
+    };
+    let hosts = ["agy", "kimi", "jcode", "claude"];
+    let cases = [
+        ("agy", ".gemini/antigravity-cli/skills", ".agents/skills"),
+        ("kimi", ".kimi-code/skills", ".kimi-code/skills"),
+        ("jcode", ".jcode/skills", ".jcode/skills"),
+    ];
+
+    for scopes in [
+        &[Scope::User][..],
+        &[Scope::Project],
+        &[Scope::User, Scope::Project],
+    ] {
+        let result = resolve_skill_roots(
+            &environment,
+            &ResolveOptions {
+                workspace: Some(&workspace),
+                hosts: &hosts,
+                scopes,
+                ..ResolveOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(result.refusals.is_empty());
+        for (host, user, project) in cases {
+            let expected: Vec<_> = scopes
+                .iter()
+                .map(|scope| match scope {
+                    Scope::User => home.join(user),
+                    Scope::Project => workspace.join(project),
+                })
+                .collect();
+            assert_eq!(result.roots[host], expected);
+        }
+    }
+
+    let relative = resolve_skill_roots(
+        &environment,
+        &ResolveOptions {
+            workspace: Some(Path::new("../workspace/subdir/..")),
+            hosts: &["agy"],
+            scopes: &[Scope::Project],
+            ..ResolveOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        relative.roots["agy"],
+        [PathBuf::from("../workspace/.agents/skills")]
+    );
+
+    let result = resolve_skill_roots(
+        &environment,
+        &ResolveOptions {
+            hosts: &hosts,
+            scopes: &[Scope::User, Scope::Project],
+            ..ResolveOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.roots["claude"], [home.join(".claude/skills")]);
+    assert_eq!(result.refusals.len(), 3);
+    for ((host, _, _), refusal) in cases.iter().zip(&result.refusals) {
+        assert_eq!(refusal.host, *host);
+        assert_eq!(refusal.code, "invalid-target");
+        assert!(!result.roots.contains_key(*host));
+    }
+}
+
+#[test]
+fn kimi_overrides_use_literal_nonempty_absolute_paths() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let home = root.join("supplied-home");
+    let real_home = root.join("environment-home");
+    let override_dir = real_home.join("kimi ");
+    let leading = format!(" {}", override_dir.display());
+    for (value, base) in [
+        ("", Some(home.join(".kimi-code"))),
+        (" ", None),
+        (leading.as_str(), None),
+        (override_dir.to_str().unwrap(), Some(override_dir.clone())),
+    ] {
+        let environment = HostEnvironment {
+            home: &home,
+            variables: &Environment::from([
+                ("HOME".into(), real_home.to_str().unwrap().into()),
+                ("KIMI_CODE_HOME".into(), value.into()),
+            ]),
+        };
+        let options = ResolveOptions {
+            hosts: &["kimi"],
+            ..ResolveOptions::default()
+        };
+        let mcp = resolve_host_paths(&environment, &options).unwrap();
+        let skills = resolve_skill_roots(&environment, &options).unwrap();
+        if let Some(base) = base {
+            assert!(mcp.refusals.is_empty());
+            assert!(skills.refusals.is_empty());
+            assert_eq!(mcp.paths["kimi"], [base.join("mcp.json")]);
+            assert_eq!(skills.roots["kimi"], [base.join("skills")]);
+        } else {
+            assert_eq!(mcp.refusals[0].code, "relative-override");
+            assert_eq!(skills.refusals[0].code, "relative-override");
+        }
+    }
+}

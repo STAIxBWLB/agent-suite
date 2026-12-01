@@ -58,6 +58,8 @@ mcp = { server = "bench" }
         name: Some("shim-benchmark-fixture".into()),
         mcp: Some(Mcp {
             server: TOOL.into(),
+            shared: false,
+            env: Vec::new(),
             tools: Vec::new(),
         }),
         console_plugin: None,

@@ -1,0 +1,456 @@
+use crate::{
+    hello::hello_frame,
+    peercred::{effective_uid, peer_uid},
+    socket::{path_error, prepare_socket_path},
+};
+use std::{
+    fs::{self, File, Metadata, OpenOptions, TryLockError},
+    io::{self, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const START_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Connect to an authenticated version-bound backend and send one session hello.
+///
+/// The start deadline includes lock contention, backend startup and the hello write.
+/// The caller can use its stdio backend if this operation fails.
+pub fn connect_or_start(
+    suite_home: &Path,
+    tool: &str,
+    version: &str,
+    backend: &Path,
+    env_allowlist: &[String],
+    idle_timeout: Duration,
+) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let try_shared = || {
+        let path = prepare_socket_path(&std::path::absolute(suite_home)?, tool, version)?;
+        let hello = hello_frame(tool, version, env_allowlist)?;
+        let mut stream = connect_or_launch(&path, backend, env_allowlist, idle_timeout, deadline)?;
+        send_hello(&mut stream, &hello, deadline)?;
+        Ok(stream)
+    };
+    try_shared().map_err(|error| {
+        path_error(
+            error,
+            "connect shared MCP session under",
+            suite_home,
+            "use the stdio backend or check the shared backend and runtime directory before retrying",
+        )
+    })
+}
+
+fn connect_or_launch(
+    path: &Path,
+    backend: &Path,
+    env_allowlist: &[String],
+    idle_timeout: Duration,
+    deadline: Instant,
+) -> io::Result<UnixStream> {
+    if let Connection::Ready(stream) = connect_existing(path, deadline)? {
+        return Ok(stream);
+    }
+    let lock = open_start_lock(&path.with_extension("start.lock"))?;
+    loop {
+        remaining(deadline)?;
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                if let Connection::Ready(stream) = connect_existing(path, deadline)? {
+                    return Ok(stream);
+                }
+                pause(deadline)?;
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+
+    // With the lock held, check again before deciding to unlink or spawn.
+    loop {
+        match connect_existing(path, deadline)? {
+            Connection::Ready(stream) => return Ok(stream),
+            Connection::Absent => break,
+            Connection::Refused(stale) => {
+                // The backend cleans up its own socket on idle exit. Check the
+                // identity again so a replacement or non-socket never gets removed.
+                match fs::symlink_metadata(path) {
+                    Ok(current) if same_socket(&current, &stale) => match fs::remove_file(path) {
+                        Ok(()) => break,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(error),
+                    },
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            Connection::Pending => pause(deadline)?,
+        }
+    }
+
+    remaining(deadline)?;
+    let mut child = StartingChild(Some(spawn_backend(
+        path,
+        backend,
+        env_allowlist,
+        idle_timeout,
+    )?));
+    loop {
+        if let Some(status) = child
+            .0
+            .as_mut()
+            .expect("starting child is present")
+            .try_wait()?
+        {
+            return Err(io::Error::other(format!(
+                "shared backend exited during startup: {status}"
+            )));
+        }
+        if let Connection::Ready(stream) = connect_existing(path, deadline)? {
+            child.detach()?;
+            return Ok(stream);
+        }
+        pause(deadline)?;
+    }
+}
+
+struct StartingChild(Option<Child>);
+
+impl StartingChild {
+    fn detach(mut self) -> io::Result<()> {
+        // If thread creation fails, the captured guard kills and reaps the child.
+        // Otherwise the shim reaps it when the backend exits normally.
+        thread::Builder::new().spawn(move || self.reap())?;
+        Ok(())
+    }
+
+    fn reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+        }
+        self.reap();
+    }
+}
+
+fn spawn_backend(
+    path: &Path,
+    backend: &Path,
+    env_allowlist: &[String],
+    idle_timeout: Duration,
+) -> io::Result<Child> {
+    let backend = fs::canonicalize(backend)?;
+    let cwd = backend.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shared backend has no package directory",
+        )
+    })?;
+    let mut command = Command::new(&backend);
+    command
+        .arg("mcp")
+        .arg("--listen")
+        .arg(path)
+        .arg("--idle-exit-ms")
+        .arg(idle_timeout.as_millis().to_string())
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for name in env_allowlist {
+        // Keep PATH available to the launcher, including env-based shebangs.
+        if name != "PATH" {
+            command.env_remove(name);
+        }
+    }
+    // SAFETY: Only the async-signal-safe umask call runs after fork.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+fn open_start_lock(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            path_error(
+                error,
+                "open shared MCP start lock",
+                path,
+                "check directory access and retry",
+            )
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "shared MCP start lock {} must be a private regular file owned by the suite user; check file ownership and permissions",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+enum Connection {
+    Ready(UnixStream),
+    Absent,
+    Refused(Metadata),
+    Pending,
+}
+
+fn connect_existing(path: &Path, deadline: Instant) -> io::Result<Connection> {
+    remaining(deadline)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Connection::Absent),
+        Err(error) => return Err(error),
+    };
+    let uid = effective_uid();
+    if !metadata.file_type().is_socket() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "shared MCP path {} is not a private socket owned by the suite user; check the conflicting entry and its permissions",
+                path.display()
+            ),
+        ));
+    }
+    let stream = match connect_bounded(path, deadline) {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Connection::Absent),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            return Ok(Connection::Refused(metadata));
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Connection::Pending),
+        Err(error) => return Err(error),
+    };
+    if peer_uid(&stream)? != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "shared MCP socket {} has a peer owned by another UID; check which process owns the listener",
+                path.display()
+            ),
+        ));
+    }
+    if metadata.mode() & 0o777 != 0o600 {
+        // Bun binds with its inherited private umask before the shim connects.
+        // Normalize owner-only permission bits before sending the first hello.
+        if !same_socket(&fs::symlink_metadata(path)?, &metadata) {
+            return Ok(Connection::Pending);
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(Connection::Ready(stream))
+}
+
+fn same_socket(current: &Metadata, expected: &Metadata) -> bool {
+    current.file_type().is_socket()
+        && current.dev() == expected.dev()
+        && current.ino() == expected.ino()
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let duration = deadline.saturating_duration_since(Instant::now());
+    if duration.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "shared backend was not ready within three seconds",
+        ));
+    }
+    Ok(duration)
+}
+
+fn pause(deadline: Instant) -> io::Result<()> {
+    thread::sleep(remaining(deadline)?.min(RETRY_INTERVAL));
+    Ok(())
+}
+
+fn send_hello(stream: &mut UnixStream, mut frame: &[u8], deadline: Instant) -> io::Result<()> {
+    while !frame.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        match stream.write(frame) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "shared MCP socket closed while sending the hello",
+                ));
+            }
+            Ok(written) => frame = &frame[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    stream.set_write_timeout(None)
+}
+
+fn connect_bounded(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    // SAFETY: sockaddr_un is a plain C struct for which zeroes are valid.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path {} is too long or contains NUL; shorten AGENT_SUITE_HOME",
+                path.display()
+            ),
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (output, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *output = *byte as libc::c_char;
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as u8;
+    }
+    #[cfg(target_os = "linux")]
+    let flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags = libc::SOCK_STREAM;
+    // SAFETY: The socket domain, type and protocol are valid requested constants.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socket returned a fresh descriptor which this function takes ownership of.
+    let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    #[cfg(target_os = "macos")]
+    // SAFETY: The stream owns an open descriptor and F_SETFD accepts the passed flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stream.set_nonblocking(true)?;
+    // SAFETY: The address is initialized and length covers its populated prefix.
+    if unsafe { libc::connect(fd, (&raw const address).cast(), length) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        let mut poll = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            let timeout = remaining(deadline)?.as_millis().max(1) as libc::c_int;
+            // SAFETY: poll points to one initialized descriptor slot throughout the call.
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if ready > 0 {
+                if let Some(error) = stream.take_error()? {
+                    return Err(error);
+                }
+                stream.peer_addr()?;
+                break;
+            }
+            if ready == 0 {
+                remaining(deadline)?;
+                continue;
+            }
+            let poll_error = io::Error::last_os_error();
+            if poll_error.kind() != io::ErrorKind::Interrupted {
+                return Err(poll_error);
+            }
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SocketListener;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn removes_only_a_refused_socket_under_the_start_lock() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = SocketListener::bind(home.path(), "fixture", "1.0.0").unwrap();
+        let path = listener.path().to_owned();
+        drop(listener);
+        let launch = || {
+            connect_or_launch(
+                &path,
+                &home.path().join("missing-backend"),
+                &[],
+                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(1),
+            )
+        };
+        let error = launch().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists());
+
+        let target = home.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+        fs::write(&path, b"keep socket path").unwrap();
+        assert_eq!(
+            launch().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"keep socket path");
+
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert_eq!(
+            launch().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+    }
+
+    #[test]
+    fn start_lock_contention_uses_the_same_deadline() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let lock = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let error = connect_or_launch(
+            &path,
+            &home.path().join("missing-backend"),
+            &[],
+            Duration::from_secs(1),
+            Instant::now() + Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!path.exists());
+    }
+}

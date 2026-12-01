@@ -14,6 +14,8 @@
       "required": ["server"],
       "properties": {
         "server": { "type": "string" },
+        "shared": { "type": "boolean", "default": false },
+        "env": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "^[^=]+$" } },
         "tools": {
           "type": "array",
           "items": {

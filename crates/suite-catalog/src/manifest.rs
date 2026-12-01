@@ -21,6 +21,10 @@ pub struct Manifest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Mcp {
     pub server: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<McpTool>,
 }
@@ -141,6 +145,28 @@ mod tests {
             assert_eq!(mcp.server, name);
             assert!(!mcp.tools.is_empty());
         }
+    }
+
+    #[test]
+    fn shared_mcp_is_opt_in_and_preserves_the_environment_allowlist() {
+        let legacy = br#"{"version":"1.0.0","mcp":{"server":"fixture"}}"#;
+        let manifest = Manifest::parse(legacy).unwrap();
+        let mcp = manifest.mcp.unwrap();
+        assert!(!mcp.shared);
+        assert!(mcp.env.is_empty());
+        assert!(serde_json::to_value(mcp).unwrap().get("shared").is_none());
+
+        let shared =
+            br#"{"version":"1.0.0","mcp":{"server":"fixture","shared":true,"env":["FIXTURE"]}}"#;
+        assert!(schema().is_valid(&serde_json::from_slice(shared).unwrap()));
+        let mcp = Manifest::parse(shared).unwrap().mcp.unwrap();
+        assert!(mcp.shared);
+        assert_eq!(mcp.env, ["FIXTURE"]);
+
+        let malformed =
+            br#"{"version":"1.0.0","mcp":{"server":"fixture","shared":"true","env":[1]}}"#;
+        assert!(!schema().is_valid(&serde_json::from_slice(malformed).unwrap()));
+        assert!(Manifest::parse(malformed).is_err());
     }
 
     #[test]

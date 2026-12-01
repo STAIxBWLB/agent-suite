@@ -19,6 +19,7 @@ clap = { version = "4", features = ["derive"] }
 semver = "1"
 suite-catalog = { path = "../suite-catalog" }
 suite-hosts = { path = "../suite-hosts" }
+suite-mux = { path = "../suite-mux" }
 suite-shim = { path = "../suite-shim" }
 suite-supervisor = { path = "../suite-supervisor" }
 

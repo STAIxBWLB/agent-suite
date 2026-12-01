@@ -50,15 +50,26 @@ pub fn mark_stale(store: &Store, tool: &str, version: &Version, detail: &str) ->
     Ok(())
 }
 
-pub fn backend(store: &Store, tool: &Tool, version: &Version) -> Result<Backend> {
+pub fn backend(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+) -> Result<(Backend, Option<Vec<String>>)> {
     let receipt = store.read_receipt(&tool.id, version)?;
-    let mcp = receipt
+    let installed_mcp = receipt
         .manifest
         .as_ref()
-        .and_then(|manifest| manifest.mcp.as_ref())
+        .and_then(|manifest| manifest.mcp.as_ref());
+    let mcp = installed_mcp
         .or(tool.mcp.as_ref())
         .ok_or_else(|| format!("{} {version} does not declare an MCP server", tool.id))?;
-    backend_for(store, tool, version, &receipt, mcp)
+    let shared_env = installed_mcp
+        .filter(|mcp| mcp.shared)
+        .map(|mcp| mcp.env.clone());
+    Ok((
+        backend_for(store, tool, version, &receipt, mcp)?,
+        shared_env,
+    ))
 }
 
 fn backend_for(

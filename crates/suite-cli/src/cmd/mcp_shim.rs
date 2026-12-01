@@ -33,7 +33,7 @@ pub(super) fn run(
     let _lease = process::lease(&locked, id, &version)?;
     drop(locked);
     let pinned = pin_started.map(|_| Instant::now());
-    let backend =
+    let (backend, shared_env) =
         snapshot::backend(store, tool, &version).map_err(|error| runtime_error(id, error))?;
     let backend_ready = pinned.map(|_| Instant::now());
     let captured = match snapshot::load(store, id, &version) {
@@ -62,7 +62,7 @@ pub(super) fn run(
     }
 
     let idle_timeout = tool.idle_stop.then_some(Duration::from_secs(600));
-    suite_shim::run(&backend, captured, idle_timeout, |detail| {
+    let on_stale = |detail: &str| {
         let current = activate::pointer(store, id, "current").ok().flatten();
         let next_step = match current {
             Some(current) if current == version => {
@@ -76,8 +76,23 @@ pub(super) fn run(
         if let Err(error) = snapshot::mark_stale(store, id, &version, detail) {
             eprintln!("{id} {version}: cannot record stale MCP snapshot: {error}");
         }
-    })
-    .map_err(|error| runtime_error(id, error))
+    };
+    let result = if let Some(env_allowlist) = shared_env {
+        let shared_version = version.to_string();
+        suite_shim::run_shared(&backend, captured, idle_timeout, on_stale, || {
+            suite_mux::connect_or_start(
+                store.home(),
+                id,
+                &shared_version,
+                &backend.program,
+                &env_allowlist,
+                Duration::from_secs(600),
+            )
+        })
+    } else {
+        suite_shim::run(&backend, captured, idle_timeout, on_stale)
+    };
+    result.map_err(|error| runtime_error(id, error))
 }
 
 fn runtime_error(

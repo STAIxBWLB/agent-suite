@@ -67,6 +67,14 @@ class Session(socketserver.StreamRequestHandler):
         mode_path = Path(str(self.server.server_address) + ".hello-mode")
         if mode_path.exists():
             mode = mode_path.read_text()
+            if mode == "exit-once":
+                mode_path.unlink()
+                mode_path.with_suffix(".exited-pid").write_text(str(os.getpid()))
+                self.server.shutdown()
+                # Keep the connection open until the listener path is gone so
+                # the shim sees EOF only after the backend begins exiting.
+                self.server.socket_removed.wait()
+                return
             if mode == "reject":
                 error = {"jsonrpc": "2.0", "id": None, "error": {
                     "code": -32600, "message": "Socket hello version differs from unreleased.",
@@ -95,6 +103,7 @@ class Server(socketserver.ThreadingUnixStreamServer):
         self.active = 0
         self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.socket_removed = threading.Event()
 
     def process_request(self, request, address):
         with self.lock:
@@ -137,6 +146,7 @@ def main():
     finally:
         server.server_close()
         Path(args.listen).unlink(missing_ok=True)
+        server.socket_removed.set()
 
 
 if __name__ == "__main__":

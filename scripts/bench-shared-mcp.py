@@ -6,6 +6,7 @@ cargo test -p suite-cli --test shared_mcp -- --nocapture
 """
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -217,6 +218,18 @@ def wait_for_idle_exit(socket_path, pid):
     raise RuntimeError(f"backend {pid} did not exit and remove its socket after the last session closed")
 
 
+def assert_starter_lease_released(lease):
+    try:
+        descriptor = lease.open("rb")
+    except FileNotFoundError:
+        return
+    with descriptor:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise AssertionError(f"the shared backend still holds the exited shim's lease {lease}") from error
+
+
 def verify_version_lifetime(binary, cwd, case, suite):
     def start():
         env = client_env(case)
@@ -233,12 +246,22 @@ def verify_version_lifetime(binary, cwd, case, suite):
 
     clients = []
     idle_timeout = 1.0
-    sockets = suite / "run/mcp/shared-fixture"
+    sockets = suite
+    for name in ("run", "mcp", "shared-fixture"):
+        sockets /= name
+        sockets.mkdir(mode=0o700, exist_ok=True)
+    old_path = sockets / "1.0.0.sock"
+    marker = old_path.with_suffix(".sock.hello-mode")
+    marker.write_text("exit-once")
     try:
-        first, last = start(), start()
+        first = start()
         old = context(first)
+        exited_pid = int(marker.with_suffix(".exited-pid").read_text())
+        assert old["pid"] != exited_pid, "the shim must retry against a new shared backend"
+        assert not marker.exists()
+
+        last = start()
         assert old["version"] == "1.0.0" and context(last) == old, old
-        old_path = sockets / "1.0.0.sock"
         assert old_path.is_socket()
 
         catalog = suite / "catalog.toml"
@@ -256,7 +279,13 @@ def verify_version_lifetime(binary, cwd, case, suite):
         current_path = sockets / "2.0.0.sock"
         assert current["version"] == "2.0.0" and current["pid"] != old["pid"], current
         assert current_path.is_socket() and old_path.is_socket()
-        first.close()
+        lease = suite / "leases" / "shared-fixture" / "1.0.0" / str(first.process.pid)
+        assert lease.exists(), "the starting shim must have obtained a lease"
+        diagnostic = first.close()
+        assert first.process.returncode == 0, diagnostic
+        assert "serving this session with a stdio backend" not in diagnostic, diagnostic
+        assert old_path.is_socket() and context(last) == old
+        assert_starter_lease_released(lease)
         time.sleep(idle_timeout * 2)
         assert old_path.is_socket() and context(last) == old
         last.close()
@@ -297,7 +326,7 @@ def main():
             directory.mkdir()
         if args.lifetime:
             verify_version_lifetime(args.binary, directories[0], cases[0], suite)
-            print("AC4: version-bound sessions and idle backend cleanup passed")
+            print("Shared hello retry, starter lease release, and AC4 version lifetime passed")
             return
         socket_path = suite / "run/mcp/shared-fixture/1.0.0.sock"
         report = benchmark(args.binary, directories, cases, args.clients, socket_path, args.fallback)

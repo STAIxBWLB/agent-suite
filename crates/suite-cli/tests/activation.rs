@@ -2512,6 +2512,23 @@ fn undo_skip_lines_never_offer_to_create_a_root() {
     // claude is visited for ~/.claude.json; its skills under ~/.claude get
     // one skipped line.
     let undo = fixture.checked(&["sync", "--undo", "--json"]);
+    // A default undo names the explicit step for skills outside the root.
+    let pi = find(&undo, "pi", "*");
+    assert!(
+        pi["reason"]
+            .as_str()
+            .unwrap()
+            .contains("asuite sync --hosts pi --undo"),
+        "{pi}"
+    );
+    let console = find(&undo, "console", "*");
+    assert!(
+        console["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("nothing to undo"),
+        "{console}"
+    );
     let skill = find(&undo, "skill:claude", "*");
     assert_eq!(skill["change"], "skipped", "{undo}");
     assert_eq!(skill["code"], "host-not-installed");
@@ -2572,5 +2589,9 @@ fn refresh_warning_for_a_pending_console_apply_names_one_apply_step() {
         "{warning}"
     );
     assert!(!warning.contains("then rerun the command"), "{warning}");
+    assert!(
+        !warning.contains("rerun the interrupted command"),
+        "{warning}"
+    );
     assert_eq!(warning.matches("--apply").count(), 1, "{warning}");
 }

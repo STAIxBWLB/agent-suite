@@ -131,10 +131,20 @@ pub fn process_table_from(
         group.processes.push(ProcessInfo {
             pid: record.pid,
             ppid: record.ppid,
-            command: record.command.clone(),
+            // The command line is rebuilt from the redacted arguments, so
+            // neither field leaks an address or origin.
+            command: if record.argv.is_empty() {
+                redact_addresses(&record.command)
+            } else {
+                redact_argv(&record.argv).join(" ")
+            },
             argv: redact_argv(&record.argv),
             rss_bytes: record.rss_bytes,
-            sockets_or_ports: record.sockets_or_ports.clone(),
+            sockets_or_ports: record
+                .sockets_or_ports
+                .iter()
+                .map(|endpoint| redact_addresses(endpoint))
+                .collect(),
         });
     }
     for layer in &mut report.layers {
@@ -499,7 +509,10 @@ fn apply_socket_endpoints(
         .flat_map(|layer| &mut layer.processes)
     {
         match endpoints.get(&process.pid) {
-            Some(Ok(names)) => process.sockets_or_ports.clone_from(names),
+            // lsof endpoints name peers (an overlay address included).
+            Some(Ok(names)) => {
+                process.sockets_or_ports = names.iter().map(|name| redact_addresses(name)).collect()
+            }
             Some(Err(error)) => {
                 process.sockets_or_ports = vec!["unknown".into()];
                 report.warnings.push(format!(
@@ -849,6 +862,73 @@ mod tests {
     use super::{ProcessRecord, apply_socket_endpoints, parse_macos_ps_row, process_table_from};
     use std::path::Path;
     use suite_catalog::catalog::Catalog;
+
+    #[test]
+    fn ps_report_redacts_command_and_socket_endpoints() {
+        let catalog = Catalog::parse(
+            "version = 1
+[[tools]]
+id = 'ahub'
+kind = 'npm'
+source = '@staix/agent-hub'
+pin = '0.50.0'
+binaries = ['ahub']",
+        )
+        .unwrap();
+        let records = [fixture_record(
+            20,
+            1,
+            100,
+            &[
+                "acon",
+                "--origin",
+                "http://100.100.1.2:7000",
+                "--listen",
+                "10.0.0.5:7000",
+            ],
+            &["127.0.0.1:7000->100.100.9.9:5555"],
+        )];
+        let mut report = process_table_from(
+            Path::new("/suite"),
+            Path::new("/hub"),
+            &catalog,
+            &records,
+            &[],
+        );
+        let process = report
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.processes)
+            .find(|process| process.pid == 20)
+            .expect("console process classified");
+        assert_eq!(
+            process.command,
+            "acon --origin <redacted> --listen <redacted>:7000"
+        );
+        assert_eq!(
+            process.sockets_or_ports,
+            ["127.0.0.1:7000-><redacted>:5555"]
+        );
+        apply_socket_endpoints(
+            &mut report,
+            [(
+                20,
+                Ok(vec!["[fd00::7]:443".to_owned(), "*:7000".to_owned()]),
+            )]
+            .into(),
+        );
+        let process = report
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.processes)
+            .find(|process| process.pid == 20)
+            .unwrap();
+        assert_eq!(process.sockets_or_ports, ["[<redacted>]:443", "*:7000"]);
+        let json = serde_json::to_string(&report).unwrap();
+        for leaked in ["100.100", "10.0.0.5", "fd00"] {
+            assert!(!json.contains(leaked), "{json}");
+        }
+    }
 
     #[test]
     fn ps_arguments_redact_private_addresses_and_origin_hosts() {

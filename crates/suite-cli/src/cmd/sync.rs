@@ -226,10 +226,14 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     Ok(true) => {
                         let mut action = Action::new(host, "*").skipped(
                             "host-not-installed",
-                            format!(
-                                "{} does not exist; name console in --hosts to create it",
-                                root.display()
-                            ),
+                            if options.undo {
+                                format!("{} does not exist; nothing to undo", root.display())
+                            } else {
+                                format!(
+                                    "{} does not exist; name console in --hosts to create it",
+                                    root.display()
+                                )
+                            },
                         );
                         action.file = Some(root);
                         actions.push(action);
@@ -354,7 +358,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     // An undo never creates a root, so it names no --hosts step.
                     let reason = if options.undo {
                         format!(
-                            "config root {} does not exist and no owned receipt targets a file of {host} outside it; nothing to undo",
+                            "config root {} does not exist and no owned MCP entry of {host} is outside it; skills outside the root (agy user scope, OPENCODE_CONFIG_DIR) are undone with asuite sync --hosts {host} --undo",
                             root.display()
                         )
                     } else {
@@ -1094,7 +1098,11 @@ pub(super) fn refresh_console(
                 // An apply would refuse too; the reason names the recovery,
                 // whose final rerun is an explicit console apply.
                 let explicit = format!("then run asuite sync --hosts console --tools {id} --apply");
-                let reason = error.to_string();
+                // The refusal's own reason, without Display's generic hint,
+                // so the warning ends with exactly one step.
+                let reason = error
+                    .downcast_ref::<Refusal>()
+                    .map_or_else(|| error.to_string(), |refusal| refusal.reason.clone());
                 let reason = if reason.contains("then rerun the command") {
                     reason.replacen("then rerun the command", &explicit, 1)
                 } else {

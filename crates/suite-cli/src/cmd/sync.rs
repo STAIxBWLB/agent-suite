@@ -320,8 +320,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             && !walk
             && let Some(scan) = owned.as_ref()
         {
-            for (name, file, error) in scan.invalid.get(host).into_iter().flatten() {
-                if selected(name) {
+            for (name, target_file, file, error) in scan.invalid.get(host).into_iter().flatten() {
+                // Only receipts for this profile's files: another profile's
+                // corrupt receipt never blocks the current one.
+                if selected(name) && host_files.contains(&target_file) {
                     let mut action = Action::new(host, name).refused(error.as_ref());
                     action.file = Some(file.clone());
                     actions.push(action);
@@ -358,7 +360,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     actions.push(action);
                     // A skipped host still reports its invalid receipts.
                     if walk && let Some(scan) = owned.as_ref() {
-                        for (_, file, error) in scan.invalid.get(host).into_iter().flatten() {
+                        for (_, _, file, error) in scan.invalid.get(host).into_iter().flatten() {
                             let mut action = Action::new(host, "*").refused(error.as_ref());
                             action.file = Some(file.clone());
                             actions.push(action);
@@ -404,7 +406,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                         );
                     }
                     (Some(_), Some(scan)) => {
-                        for (_, file, error) in scan.invalid.get(host).into_iter().flatten() {
+                        for (_, _, file, error) in scan.invalid.get(host).into_iter().flatten() {
                             let mut action = Action::new(host, "*").refused(error.as_ref());
                             action.file = Some(file.clone());
                             actions.push(action);
@@ -499,9 +501,27 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             }
             actions.push(action);
         }
-        // Skill roots live under the config root; an undo visiting a rootless
-        // host only for an external file leaves them alone.
-        if options.undo && root_missing {
+        // An undo leaves skill roots under a missing config root alone (the
+        // undo would recreate them); roots elsewhere (agy's user-scope skills,
+        // an OPENCODE_CONFIG_DIR) are still undone.
+        if let Some(missing) = root.filter(|_| options.undo && root_missing)
+            && resolve_skill_roots(
+                &environment,
+                &ResolveOptions {
+                    hosts: &[host],
+                    ..ResolveOptions::default()
+                },
+            )
+            .ok()
+            .and_then(|roots| {
+                roots
+                    .roots
+                    .get(host)
+                    .and_then(|roots| roots.first())
+                    .cloned()
+            })
+            .is_some_and(|skills| skills.starts_with(missing))
+        {
             continue;
         }
         match skill_actions(
@@ -550,7 +570,7 @@ struct OwnedReceipts {
     /// Owned entry receipts that read_receipt accepted.
     receipts: Vec<suite_hosts::receipt::Receipt>,
     /// Invalid receipts whose target names a host, by that host.
-    invalid: BTreeMap<String, Vec<(String, PathBuf, Error)>>,
+    invalid: BTreeMap<String, Vec<(String, PathBuf, PathBuf, Error)>>,
     /// Receipts without a readable target, reported once outside any host.
     unattributed: Vec<(PathBuf, Error)>,
 }
@@ -702,6 +722,7 @@ fn scan_owned_receipts(directory: &Path) -> Result<OwnedReceipts> {
             Ok(_) => {}
             Err(error) => scan.invalid.entry(target.host.clone()).or_default().push((
                 target.name.clone(),
+                target.file.clone(),
                 path.clone(),
                 invalid_receipt(&path, error),
             )),

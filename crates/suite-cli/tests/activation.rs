@@ -2357,3 +2357,82 @@ fn named_tools_undo_refuses_an_invalid_receipt_of_a_selected_tool() {
     assert_eq!(action["code"], "invalid-receipt", "{actions}");
     assert_eq!(action["file"], invalid.to_str().unwrap());
 }
+
+#[test]
+fn agy_skill_undo_reaches_user_scope_skills_without_a_project_root() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "skills": ["skills/agy-skill"]})),
+        |root| {
+            let skill = root.join("skills/agy-skill");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), "skill\n").unwrap();
+        },
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let workspace = fixture.home.join("work");
+    fs::create_dir(&workspace).unwrap();
+    let args = |mode: &'static str| {
+        vec![
+            "sync".to_owned(),
+            "--hosts".into(),
+            "agy".into(),
+            "--workspace".into(),
+            workspace.to_str().unwrap().to_owned(),
+            "--tools".into(),
+            "fixture".into(),
+            mode.into(),
+            "--json".into(),
+        ]
+    };
+    let apply: Vec<_> = args("--apply");
+    let applied = fixture.checked(&apply.iter().map(String::as_str).collect::<Vec<_>>());
+    let link = find(&applied, "skill:agy", "agy-skill")["file"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(Path::new(&link).is_symlink(), "{applied}");
+    let agents = workspace.join(".agents");
+    if agents.exists() {
+        fs::remove_dir_all(&agents).unwrap();
+    }
+    let undo: Vec<_> = args("--undo");
+    let undone = fixture.checked(&undo.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(
+        find(&undone, "skill:agy", "agy-skill")["change"],
+        "removed",
+        "{undone}"
+    );
+    assert!(!Path::new(&link).exists());
+}
+
+#[test]
+fn named_undo_ignores_an_invalid_receipt_from_another_profile() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let receipts = fixture.store.home().join("receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    fs::write(
+        receipts.join(format!("entry-{}.json", "3".repeat(64))),
+        json!({"version": 1, "host": "pi", "file": "/other-profile/mcp.json", "name": "fixture", "owner": null})
+            .to_string(),
+    )
+    .unwrap();
+    let undo = fixture.checked(&["sync", "--tools", "fixture", "--undo", "--json"]);
+    assert!(
+        undo.as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["code"] != "invalid-receipt"),
+        "{undo}"
+    );
+}

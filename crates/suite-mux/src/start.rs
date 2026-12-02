@@ -193,13 +193,23 @@ fn connect_or_launch(
     record_backend(&lock, pid)?;
     loop {
         if child.exited()? {
-            let status = child.cancel().map_or_else(
+            let status = child.cancel();
+            // 126/127: the launcher could not be executed (a shell or env
+            // shebang reports it), so the emptied log holds nothing useful.
+            let next = if status
+                .and_then(|status| status.code())
+                .is_some_and(|code| matches!(code, 126 | 127))
+            {
+                launcher_hint(backend)
+            } else {
+                format!("inspect {}", log_path.display())
+            };
+            let status = status.map_or_else(
                 || "exit status unavailable".into(),
                 |status| status.to_string(),
             );
             return Err(io::Error::other(format!(
-                "shared backend exited during startup: {status}; inspect {}",
-                log_path.display()
+                "shared backend exited during startup: {status}; {next}"
             )));
         }
         let startup_error = |error| {
@@ -379,16 +389,31 @@ fn spawn_backend(
         });
     }
     command.spawn().map_err(|error| {
-        path_error(
-            error,
-            "start shared backend",
-            backend.as_path(),
-            &format!(
+        // A failed exec leaves the just-emptied log empty: name the launcher.
+        let next = if exec_failed(&error) {
+            launcher_hint(&backend)
+        } else {
+            format!(
                 "inspect the backend log at {} and retry",
                 log_path.display()
-            ),
-        )
+            )
+        };
+        path_error(error, "start shared backend", backend.as_path(), &next)
     })
+}
+
+fn exec_failed(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::EACCES | libc::ENOEXEC)
+    )
+}
+
+fn launcher_hint(backend: &Path) -> String {
+    format!(
+        "check that the launcher {} exists and is executable, then retry",
+        backend.display()
+    )
 }
 
 fn open_backend_log(path: &Path) -> io::Result<File> {
@@ -775,23 +800,60 @@ mod tests {
         let lease = open_start_lock(&path.with_extension("start.lock")).unwrap();
         lease.try_lock().unwrap();
         let log = path.with_extension("log");
+        let go = home.path().join("go");
         for message in ["first", "second"] {
+            let _ = fs::remove_file(&go);
             fs::write(
                 &launcher,
                 format!(
-                    "#!/bin/sh\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n"
+                    "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n",
+                    go.display()
                 ),
             )
             .unwrap();
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
             let mut backend =
                 spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lease, None).unwrap();
+            // A second, independently opened description writes after the
+            // truncation. Without O_APPEND the backend would write at its own
+            // offset 0 and overwrite this line.
+            let mut other = OpenOptions::new().append(true).open(&log).unwrap();
+            other.write_all(b"other writer\n").unwrap();
+            drop(other);
+            fs::write(&go, b"").unwrap();
             assert!(backend.wait().unwrap().success());
             assert_eq!(
                 fs::read_to_string(&log).unwrap(),
-                format!("{message} stdout\n{message} stderr\n")
+                format!("other writer\n{message} stdout\n{message} stderr\n")
             );
             assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn failed_launcher_exec_names_the_launcher_not_the_log() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let missing = home.path().join("missing-backend");
+        let not_executable = home.path().join("plain-backend");
+        fs::write(&not_executable, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o600)).unwrap();
+        let broken = home.path().join("broken-backend");
+        fs::write(&broken, "#!/nonexistent/interpreter\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        for launcher in [&missing, &not_executable, &broken] {
+            let error = connect_or_launch(
+                &path,
+                launcher,
+                &[],
+                Duration::from_secs(1),
+                None,
+                Instant::now() + START_TIMEOUT,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&launcher.display().to_string()), "{error}");
+            assert!(!error.contains(".log"), "{error}");
         }
     }
 

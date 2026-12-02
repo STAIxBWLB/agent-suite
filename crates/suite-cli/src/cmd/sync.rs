@@ -383,7 +383,12 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                             let workspace = workspace
                                 .as_ref()
                                 .filter(|_| host == "agy")
-                                .map(|dir| format!(" --workspace {}", dir.display()))
+                                .map(|dir| {
+                                    format!(
+                                        " --workspace {}",
+                                        shell_quote(&dir.display().to_string())
+                                    )
+                                })
                                 .unwrap_or_default();
                             reason.push_str(&format!(
                                 "; skills outside it are undone with asuite sync --hosts {host}{workspace} --undo"
@@ -1146,6 +1151,19 @@ pub(super) fn refresh_console(
     warnings
 }
 
+/// Quotes a value for a POSIX shell when it holds anything outside
+/// `[A-Za-z0-9_./-]`, so a printed step can be pasted as is.
+fn shell_quote(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
+    {
+        return value.into();
+    }
+    format!("'{}'", value.replace('\'', "'\\''")).into()
+}
+
 fn skill_actions(
     context: &Context,
     environment: &HostEnvironment<'_>,
@@ -1260,4 +1278,16 @@ fn skill_actions(
         actions.push(action);
     }
     Ok(actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn shell_quote_wraps_paths_outside_the_safe_set() {
+        assert_eq!(shell_quote("/tmp/work-1/a_b.c"), "/tmp/work-1/a_b.c");
+        assert_eq!(shell_quote("/tmp/my work"), "'/tmp/my work'");
+        assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
 }

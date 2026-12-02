@@ -187,18 +187,7 @@ fn connect_or_launch(
         idle_timeout,
         &lock,
         shim_lease,
-    )
-    .map_err(|error| {
-        path_error(
-            error,
-            "start shared backend for",
-            path,
-            &format!(
-                "inspect the backend log at {} and retry",
-                log_path.display()
-            ),
-        )
-    })?;
+    )?;
     let pid = child.id();
     let mut child = StartingChild(Some(child));
     record_backend(&lock, pid)?;
@@ -331,14 +320,25 @@ fn spawn_backend(
     lifetime_lock: &File,
     shim_lease: Option<BorrowedFd<'_>>,
 ) -> io::Result<Child> {
-    let backend = fs::canonicalize(backend)?;
+    let backend = fs::canonicalize(backend).map_err(|error| {
+        path_error(
+            error,
+            "resolve shared backend executable",
+            backend,
+            "check the installed launcher path and permissions, then retry",
+        )
+    })?;
     let cwd = backend.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "shared backend has no package directory",
         )
     })?;
-    let log = open_backend_log(&path.with_extension("log"))?;
+    let log_path = path.with_extension("log");
+    let output = open_backend_log(&log_path).map_err(|error| {
+        path_error(error, "open private shared backend log", &log_path,
+            "replace symlinks or non-regular files, ensure suite-user ownership and chmod 600, then retry")
+    })?;
     let mut command = Command::new(&backend);
     command
         .arg("mcp")
@@ -348,8 +348,8 @@ fn spawn_backend(
         .arg(idle_timeout.as_millis().to_string())
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdout(output.try_clone()?)
+        .stderr(output);
     for name in env_allowlist {
         // Keep PATH available to the launcher, including env-based shebangs.
         if name != "PATH" {
@@ -378,12 +378,22 @@ fn spawn_backend(
             Ok(())
         });
     }
-    command.spawn()
+    command.spawn().map_err(|error| {
+        path_error(
+            error,
+            "start shared backend",
+            backend.as_path(),
+            &format!(
+                "inspect the backend log at {} and retry",
+                log_path.display()
+            ),
+        )
+    })
 }
 
 fn open_backend_log(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
-        .write(true)
+        .append(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
@@ -404,6 +414,9 @@ fn open_backend_log(path: &Path) -> io::Result<File> {
         ));
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // ponytail: writes append directly and can grow for one backend life.
+    // Start with an empty log after the lifetime lock is released. Move to
+    // bounded rotation if single-run growth becomes a measured problem.
     file.set_len(0)?;
     Ok(file)
 }
@@ -712,8 +725,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "wrapper failed\n");
         assert_eq!(fs::metadata(&log_path).unwrap().mode() & 0o777, 0o600);
 
+        assert_lifetime_lock_released(&path);
+    }
+
+    fn assert_lifetime_lock_released(path: &Path) {
         let contender = open_start_lock(&path.with_extension("start.lock")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match contender.try_lock() {
                 Ok(()) => break,
@@ -721,6 +738,86 @@ mod tests {
                 Err(error) => panic!("retake lifetime lock: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn startup_deadline_kills_live_wrapper_and_descendants() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let launcher = home.path().join("backend");
+        fs::write(
+            &launcher,
+            "#!/bin/sh\n/bin/sleep 30 &\nprintf '%s' \"$!\" > descendant\nwait\n",
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = connect_or_launch(
+            &path,
+            &launcher,
+            &[],
+            Duration::from_secs(1),
+            None,
+            Instant::now() + START_TIMEOUT,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // The live wrapper launched a child that held an inherited descriptor.
+        let descendant = fs::read_to_string(home.path().join("descendant")).unwrap();
+        assert!(descendant.parse::<u32>().unwrap() > 0);
+        assert_lifetime_lock_released(&path);
+    }
+
+    #[test]
+    fn next_backend_start_truncates_the_private_append_log() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let launcher = home.path().join("backend");
+        let lease = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        lease.try_lock().unwrap();
+        let log = path.with_extension("log");
+        for message in ["first", "second"] {
+            fs::write(
+                &launcher,
+                format!(
+                    "#!/bin/sh\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut backend =
+                spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lease, None).unwrap();
+            assert!(backend.wait().unwrap().success());
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                format!("{message} stdout\n{message} stderr\n")
+            );
+            assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn backend_log_refusal_names_the_file_and_its_repair() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let log = path.with_extension("log");
+        let original = home.path().join("keep");
+        fs::write(&original, b"untouched").unwrap();
+        symlink(&original, &log).unwrap();
+        let error = connect_or_launch(
+            &path,
+            Path::new("/bin/sh"),
+            &[],
+            Duration::from_secs(1),
+            None,
+            Instant::now() + START_TIMEOUT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&log.display().to_string()), "{error}");
+        assert!(error.contains("chmod 600"), "{error}");
+        assert!(!error.contains("inspect the backend log"), "{error}");
+        assert_eq!(fs::read(original).unwrap(), b"untouched");
     }
 
     #[test]

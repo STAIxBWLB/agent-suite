@@ -995,51 +995,155 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
         .into());
     }
     let own_uid = suite_catalog::process::invoking_uid();
+    let mut arguments = MacosArguments::new();
     let mut records = Vec::new();
     for (line_number, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
-        if let Some(record) = parse_macos_ps_row(line, line_number + 1, own_uid)? {
+        if let Some(record) = parse_macos_ps_row(line, line_number + 1, own_uid, |pid| {
+            arguments.as_mut().and_then(|reader| reader.read(pid))
+        })? {
             records.push(record);
         }
     }
     Ok((records, Vec::new()))
 }
 
+#[cfg(target_os = "macos")]
+struct MacosArguments {
+    buffer: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosArguments {
+    fn new() -> Option<Self> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut limit = 0_i32;
+        let mut size = std::mem::size_of_val(&limit);
+        // SAFETY: mib and the writable limit/size fields live through sysctl.
+        let result = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&raw mut limit).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result != 0 || size != std::mem::size_of_val(&limit) || limit <= 0 {
+            return None;
+        }
+        let limit = usize::try_from(limit).ok()?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(limit).ok()?;
+        buffer.resize(limit, 0);
+        Some(Self { buffer })
+    }
+
+    fn read(&mut self, pid: u32) -> Option<Vec<String>> {
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROCARGS2,
+            libc::c_int::try_from(pid).ok()?,
+        ];
+        let mut size = self.buffer.len();
+        // SAFETY: mib and the writable byte buffer and size live through sysctl.
+        let result = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                self.buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        parse_procargs2(self.buffer.get(..size)?)
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
-fn parse_macos_ps_row(line: &str, row: usize, own_uid: u32) -> Result<Option<ProcessRecord>> {
-    let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields.len() < 5 {
+fn parse_procargs2(bytes: &[u8]) -> Option<Vec<String>> {
+    let argc = usize::try_from(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    let strings = bytes.get(4..)?;
+    let exec_end = strings.iter().position(|&byte| byte == 0)?;
+    if argc == 0 {
+        return Some(Vec::new());
+    }
+    // XNU aligns the exec path to the target's pointer size; supported
+    // Darwin processes are 64-bit. Stop at that boundary, because an
+    // empty argv[0] is indistinguishable from more padding otherwise.
+    let start = (exec_end + 1).next_multiple_of(8);
+    if strings
+        .get(exec_end + 1..start)?
+        .iter()
+        .any(|&byte| byte != 0)
+    {
+        return None;
+    }
+    let mut args = strings.get(start..)?;
+    if argc > args.len() {
+        return None;
+    }
+    let mut argv = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = args.iter().position(|&byte| byte == 0)?;
+        argv.push(String::from_utf8_lossy(&args[..end]).into_owned());
+        args = &args[end + 1..];
+    }
+    Some(argv)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ps_row(
+    line: &str,
+    row: usize,
+    own_uid: u32,
+    read_argv: impl FnOnce(u32) -> Option<Vec<String>>,
+) -> Result<Option<ProcessRecord>> {
+    let mut fields = line.split_whitespace();
+    let [Some(pid), Some(ppid), Some(uid), Some(rss), Some(program)] =
+        std::array::from_fn(|_| fields.next())
+    else {
         return Err(format!(
             "malformed macOS ps row {row} (expected PID, PPID, UID, RSS and command)"
         )
         .into());
-    }
+    };
     // Darwin ps can print an unsigned UID in signed form, such as -2 for nobody.
-    let uid = fields[2]
+    let uid = uid
         .parse::<u32>()
-        .or_else(|_| fields[2].parse::<i32>().map(|uid| uid as u32))
+        .or_else(|_| uid.parse::<i32>().map(|uid| uid as u32))
         .map_err(|error| format!("invalid UID in macOS ps row {row}: {error}"))?;
     if uid != own_uid {
         return Ok(None);
     }
-
-    // ponytail: macOS ps flattens argv, so this cannot recover spaces inside an operand.
-    let argv = fields[4..]
-        .iter()
-        .map(|field| (*field).to_owned())
-        .collect::<Vec<_>>();
-    let numeric = |index: usize, name: &str| {
-        fields[index]
+    let numeric = |field: &str, name: &str| {
+        field
             .parse::<u32>()
             .map_err(|error| format!("invalid {name} in macOS ps row {row}: {error}"))
     };
+    let pid = numeric(pid, "PID")?;
+    let ppid = numeric(ppid, "PPID")?;
+    let rss_bytes = rss
+        .parse::<u64>()
+        .map_err(|error| format!("invalid RSS in macOS ps row {row}: {error}"))?
+        .saturating_mul(1024);
+    // ponytail: the ps fallback flattens operands that contain spaces
+    // when the kernel won't return argv for this PID.
+    let argv = read_argv(pid).unwrap_or_else(|| {
+        std::iter::once(program)
+            .chain(fields)
+            .map(str::to_owned)
+            .collect()
+    });
     Ok(Some(ProcessRecord {
-        pid: numeric(0, "PID")?,
-        ppid: numeric(1, "PPID")?,
+        pid,
+        ppid,
         uid,
-        rss_bytes: fields[3]
-            .parse::<u64>()
-            .map_err(|error| format!("invalid RSS in macOS ps row {row}: {error}"))?
-            .saturating_mul(1024),
+        rss_bytes,
         command: argv.join(" "),
         argv,
         sockets_or_ports: Vec::new(),
@@ -1518,6 +1622,58 @@ binaries = ['ahub']",
     }
 
     #[test]
+    fn procargs2_keeps_spaces_and_empty_operands_and_skips_environment() {
+        let mut bytes = 3_i32.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(b"/bin/sleep\0");
+        bytes.resize(4 + 16, 0);
+        bytes.extend_from_slice(b"/fixture/with space/sleep\0\0one two\0ENV=outside\0");
+        assert_eq!(
+            super::parse_procargs2(&bytes).unwrap(),
+            ["/fixture/with space/sleep", "", "one two"]
+        );
+
+        let mut empty_first = 2_i32.to_ne_bytes().to_vec();
+        empty_first.extend_from_slice(b"/bin/sleep\0");
+        empty_first.resize(4 + 16, 0);
+        empty_first.push(0);
+        empty_first.extend_from_slice(b"30\0FIXTURE=placeholder\0");
+        assert_eq!(super::parse_procargs2(&empty_first).unwrap(), ["", "30"]);
+
+        let mut truncated = 2_i32.to_ne_bytes().to_vec();
+        truncated.extend_from_slice(b"/bin/sleep\0");
+        truncated.resize(4 + 16, 0);
+        truncated.extend_from_slice(b"sleep\0unterminated");
+        assert!(super::parse_procargs2(&truncated).is_none());
+        assert!(super::parse_procargs2(&[0; 3]).is_none());
+        assert!(super::parse_procargs2(&(-1_i32).to_ne_bytes()).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_listing_recovers_argv0_with_a_space() {
+        use std::{os::unix::process::CommandExt, process::Command};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let operand = temporary.path().join("with space").join("sleep");
+        let mut child = Command::new("/bin/sleep")
+            .arg0(&operand)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let records = super::collect_processes();
+        let _ = child.kill();
+        let _ = child.wait();
+        let record = records
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|record| record.pid == pid)
+            .unwrap();
+        assert_eq!(record.argv, [operand.to_str().unwrap(), "30"]);
+    }
+
+    #[test]
     fn macos_ps_skips_nobody_and_keeps_own_uid() {
         let rows = [
             "12 1 -2 64 /usr/sbin/distnoted agent",
@@ -1525,7 +1681,7 @@ binaries = ['ahub']",
         ];
         let mut records = Vec::new();
         for (index, row) in rows.iter().enumerate() {
-            records.extend(parse_macos_ps_row(row, index + 1, 501).unwrap());
+            records.extend(parse_macos_ps_row(row, index + 1, 501, |_| None).unwrap());
         }
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].pid, 42);
@@ -1538,15 +1694,19 @@ binaries = ['ahub']",
         let signed = "bad 1 -2 bad nobody";
         let unsigned = "bad 1 4294967294 bad nobody";
         for row in [signed, unsigned] {
-            assert!(parse_macos_ps_row(row, 1, 501).unwrap().is_none());
             assert!(
-                parse_macos_ps_row(row, 1, u32::MAX - 1)
+                parse_macos_ps_row(row, 1, 501, |_| panic!("foreign PID queried"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                parse_macos_ps_row(row, 1, u32::MAX - 1, |_| None)
                     .unwrap_err()
                     .to_string()
                     .contains("invalid PID")
             );
         }
-        let own = parse_macos_ps_row("12 1 501 bad own", 1, 501).unwrap_err();
+        let own = parse_macos_ps_row("12 1 501 bad own", 1, 501, |_| None).unwrap_err();
         assert!(own.to_string().contains("invalid RSS"));
     }
 

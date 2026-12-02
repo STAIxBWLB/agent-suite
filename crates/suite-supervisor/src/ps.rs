@@ -329,7 +329,7 @@ impl Redactor {
             if let Some(option) = pending.take()
                 && !argument.starts_with("--")
             {
-                result.push(if option == "--origin" || !host_value_is_public(argument) {
+                result.push(if !keep_host_value(option, argument) {
                     REDACTED.to_owned()
                 } else {
                     self.text(argument)
@@ -344,20 +344,26 @@ impl Redactor {
             if let Some((option, value)) = argument.split_once('=')
                 && HOST_OPTIONS.contains(&option)
             {
-                result.push(if option == "--origin" || !host_value_is_public(value) {
+                result.push(if !keep_host_value(option, value) {
                     format!("{option}={REDACTED}")
                 } else {
                     format!("{option}={}", self.text(value))
                 });
                 continue;
             }
-            result.push(self.text(argument));
+            if argument.contains(char::is_whitespace)
+                && HOST_OPTIONS.iter().any(|option| argument.contains(option))
+            {
+                result.push(self.text(&redact_embedded_hosts(argument)));
+            } else {
+                result.push(self.text(argument));
+            }
         }
         result
     }
 
-    /// macOS `ps` splits argv on whitespace, so a home with a space spans
-    /// several arguments. Rejoin such runs so the home is replaced whole.
+    /// The macOS `ps` fallback splits argv on whitespace, so a home with a
+    /// space can span several arguments. Rejoin such runs for redaction.
     fn join_split_homes(&self, argv: &[String]) -> Vec<String> {
         let mut argv = argv.to_vec();
         for home in self.homes.iter().filter(|home| home.contains(' ')) {
@@ -462,6 +468,88 @@ fn strip_url_userinfo(text: &str) -> String {
 }
 
 const HOST_OPTIONS: [&str; 4] = ["--origin", "--host", "--hostname", "--public-url"];
+
+fn keep_host_value(option: &str, value: &str) -> bool {
+    let value = match value.chars().next() {
+        Some(quote @ ('\'' | '"')) => {
+            let Some(inner) = value.get(1..).and_then(|rest| rest.strip_suffix(quote)) else {
+                return false;
+            };
+            inner
+        }
+        _ => value,
+    };
+    option != "--origin"
+        && !value.contains(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | '\\'))
+        && host_value_is_public(value)
+}
+
+/// Rewrite only recognized option values inside an argument such as a shell
+/// command passed to -c. Whitespace and the surrounding text are preserved.
+fn redact_embedded_hosts(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len());
+    let mut rest = argument;
+    let mut pending = None;
+    while !rest.is_empty() {
+        let token = rest.trim_start_matches(char::is_whitespace);
+        out.push_str(&rest[..rest.len() - token.len()]);
+        if token.is_empty() {
+            break;
+        }
+        let end = token.find(char::is_whitespace).unwrap_or(token.len());
+        let word = &token[..end];
+        let value = if let Some(option) = pending.take()
+            && !word.starts_with("--")
+        {
+            Some((option, 0))
+        } else if let Some((option, _)) = word.split_once('=')
+            && HOST_OPTIONS.contains(&option)
+        {
+            Some((option, option.len() + 1))
+        } else {
+            None
+        };
+        if let Some((option, offset)) = value {
+            let raw = &token[offset..];
+            let length = host_value_end(raw);
+            out.push_str(&token[..offset]);
+            out.push_str(if keep_host_value(option, &raw[..length]) {
+                &raw[..length]
+            } else {
+                REDACTED
+            });
+            rest = &raw[length..];
+        } else {
+            pending = HOST_OPTIONS.contains(&word).then_some(word);
+            out.push_str(word);
+            rest = &token[end..];
+        }
+    }
+    out
+}
+
+fn host_value_end(value: &str) -> usize {
+    // A quoted value may contain whitespace. Consume the whole value before
+    // deciding whether to preserve it, including an unterminated quoted value.
+    if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+        let mut escaped = false;
+        for (index, ch) in value[1..].char_indices() {
+            if escaped {
+                escaped = false;
+            } else if quote == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                let end = index + 2;
+                return end
+                    + value[end..]
+                        .find(char::is_whitespace)
+                        .unwrap_or(value.len() - end);
+            }
+        }
+        return value.len();
+    }
+    value.find(char::is_whitespace).unwrap_or(value.len())
+}
 
 /// Whether a `--host`, `--hostname` or `--public-url` value may stay: a
 /// loopback, a wildcard bind or a public IP literal. A hostname is redacted.
@@ -1534,6 +1622,46 @@ binaries = ['ahub']",
         assert_eq!(
             super::redact_addresses(&warning),
             "connect <redacted>. failed; <redacted>. 1.2.3.4.5"
+        );
+    }
+
+    #[test]
+    fn shell_arguments_apply_the_same_host_policy_to_split_and_exact_argv() {
+        let redactor = super::Redactor::new(&[]);
+        let command = "acon  --origin 'https://internal.example' --hostname box --public-url=\"https://203.0.113.10\"";
+        let split = [
+            "-c",
+            "acon",
+            "--origin",
+            "'https://internal.example'",
+            "--hostname",
+            "box",
+            "--public-url=\"https://203.0.113.10\"",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            redactor.argv(&["-c".to_owned(), command.to_owned()]),
+            [
+                "-c",
+                "acon  --origin <redacted> --hostname <redacted> --public-url=\"https://203.0.113.10\""
+            ]
+        );
+        assert_eq!(
+            redactor.argv(&split),
+            [
+                "-c",
+                "acon",
+                "--origin",
+                "<redacted>",
+                "--hostname",
+                "<redacted>",
+                "--public-url=\"https://203.0.113.10\""
+            ]
+        );
+        assert_eq!(
+            redactor
+                .argv(&["acon --origin 'two words' --public-url=https://example.test".to_owned()]),
+            ["acon --origin <redacted> --public-url=<redacted>"]
         );
     }
 

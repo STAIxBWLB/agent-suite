@@ -329,7 +329,7 @@ impl Redactor {
             if let Some(option) = pending.take()
                 && !argument.starts_with("--")
             {
-                result.push(if option == "--origin" || !host_value_is_public(argument) {
+                result.push(if !keep_host_value(option, argument) {
                     REDACTED.to_owned()
                 } else {
                     self.text(argument)
@@ -344,20 +344,26 @@ impl Redactor {
             if let Some((option, value)) = argument.split_once('=')
                 && HOST_OPTIONS.contains(&option)
             {
-                result.push(if option == "--origin" || !host_value_is_public(value) {
+                result.push(if !keep_host_value(option, value) {
                     format!("{option}={REDACTED}")
                 } else {
                     format!("{option}={}", self.text(value))
                 });
                 continue;
             }
-            result.push(self.text(argument));
+            if argument.contains(char::is_whitespace)
+                && HOST_OPTIONS.iter().any(|option| argument.contains(option))
+            {
+                result.push(self.text(&redact_embedded_hosts(argument)));
+            } else {
+                result.push(self.text(argument));
+            }
         }
         result
     }
 
-    /// macOS `ps` splits argv on whitespace, so a home with a space spans
-    /// several arguments. Rejoin such runs so the home is replaced whole.
+    /// The macOS `ps` fallback splits argv on whitespace, so a home with a
+    /// space can span several arguments. Rejoin such runs for redaction.
     fn join_split_homes(&self, argv: &[String]) -> Vec<String> {
         let mut argv = argv.to_vec();
         for home in self.homes.iter().filter(|home| home.contains(' ')) {
@@ -462,6 +468,88 @@ fn strip_url_userinfo(text: &str) -> String {
 }
 
 const HOST_OPTIONS: [&str; 4] = ["--origin", "--host", "--hostname", "--public-url"];
+
+fn keep_host_value(option: &str, value: &str) -> bool {
+    let value = match value.chars().next() {
+        Some(quote @ ('\'' | '"')) => {
+            let Some(inner) = value.get(1..).and_then(|rest| rest.strip_suffix(quote)) else {
+                return false;
+            };
+            inner
+        }
+        _ => value,
+    };
+    option != "--origin"
+        && !value.contains(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | '\\'))
+        && host_value_is_public(value)
+}
+
+/// Rewrite only recognized option values inside an argument such as a shell
+/// command passed to -c. Whitespace and the surrounding text are preserved.
+fn redact_embedded_hosts(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len());
+    let mut rest = argument;
+    let mut pending = None;
+    while !rest.is_empty() {
+        let token = rest.trim_start_matches(char::is_whitespace);
+        out.push_str(&rest[..rest.len() - token.len()]);
+        if token.is_empty() {
+            break;
+        }
+        let end = token.find(char::is_whitespace).unwrap_or(token.len());
+        let word = &token[..end];
+        let value = if let Some(option) = pending.take()
+            && !word.starts_with("--")
+        {
+            Some((option, 0))
+        } else if let Some((option, _)) = word.split_once('=')
+            && HOST_OPTIONS.contains(&option)
+        {
+            Some((option, option.len() + 1))
+        } else {
+            None
+        };
+        if let Some((option, offset)) = value {
+            let raw = &token[offset..];
+            let length = host_value_end(raw);
+            out.push_str(&token[..offset]);
+            out.push_str(if keep_host_value(option, &raw[..length]) {
+                &raw[..length]
+            } else {
+                REDACTED
+            });
+            rest = &raw[length..];
+        } else {
+            pending = HOST_OPTIONS.contains(&word).then_some(word);
+            out.push_str(word);
+            rest = &token[end..];
+        }
+    }
+    out
+}
+
+fn host_value_end(value: &str) -> usize {
+    // A quoted value may contain whitespace. Consume the whole value before
+    // deciding whether to preserve it, including an unterminated quoted value.
+    if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+        let mut escaped = false;
+        for (index, ch) in value[1..].char_indices() {
+            if escaped {
+                escaped = false;
+            } else if quote == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                let end = index + 2;
+                return end
+                    + value[end..]
+                        .find(char::is_whitespace)
+                        .unwrap_or(value.len() - end);
+            }
+        }
+        return value.len();
+    }
+    value.find(char::is_whitespace).unwrap_or(value.len())
+}
 
 /// Whether a `--host`, `--hostname` or `--public-url` value may stay: a
 /// loopback, a wildcard bind or a public IP literal. A hostname is redacted.
@@ -995,51 +1083,157 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
         .into());
     }
     let own_uid = suite_catalog::process::invoking_uid();
+    let mut arguments = MacosArguments::new();
     let mut records = Vec::new();
     for (line_number, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
-        if let Some(record) = parse_macos_ps_row(line, line_number + 1, own_uid)? {
+        if let Some(record) = parse_macos_ps_row(line, line_number + 1, own_uid, |pid| {
+            arguments.as_mut().and_then(|reader| reader.read(pid))
+        })? {
             records.push(record);
         }
     }
     Ok((records, Vec::new()))
 }
 
+#[cfg(target_os = "macos")]
+struct MacosArguments {
+    buffer: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosArguments {
+    fn new() -> Option<Self> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut limit = 0_i32;
+        let mut size = std::mem::size_of_val(&limit);
+        // SAFETY: mib and the writable limit/size fields live through sysctl.
+        let result = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&raw mut limit).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result != 0 || size != std::mem::size_of_val(&limit) || limit <= 0 {
+            return None;
+        }
+        let limit = usize::try_from(limit).ok()?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(limit).ok()?;
+        buffer.resize(limit, 0);
+        Some(Self { buffer })
+    }
+
+    fn read(&mut self, pid: u32) -> Option<Vec<String>> {
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROCARGS2,
+            libc::c_int::try_from(pid).ok()?,
+        ];
+        let mut size = self.buffer.len();
+        // SAFETY: mib and the writable byte buffer and size live through sysctl.
+        let result = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                self.buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // XNU may fill an undersized buffer with the tail of the string area.
+        // Treat a full buffer as truncated rather than parsing it as argv.
+        if result != 0 || size >= self.buffer.len() {
+            return None;
+        }
+        parse_procargs2(self.buffer.get(..size)?)
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
-fn parse_macos_ps_row(line: &str, row: usize, own_uid: u32) -> Result<Option<ProcessRecord>> {
-    let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields.len() < 5 {
+fn parse_procargs2(bytes: &[u8]) -> Option<Vec<String>> {
+    let argc = usize::try_from(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    let strings = bytes.get(4..)?;
+    let exec_end = strings.iter().position(|&byte| byte == 0)?;
+    if argc == 0 {
+        return None;
+    }
+    // XNU aligns the exec path to the target's pointer size; supported
+    // Darwin processes are 64-bit. Stop at that boundary, because an
+    // empty argv[0] is indistinguishable from more padding otherwise.
+    let start = (exec_end + 1).next_multiple_of(8);
+    if strings
+        .get(exec_end + 1..start)?
+        .iter()
+        .any(|&byte| byte != 0)
+    {
+        return None;
+    }
+    let mut args = strings.get(start..)?;
+    if argc > args.len() {
+        return None;
+    }
+    let mut argv = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = args.iter().position(|&byte| byte == 0)?;
+        argv.push(String::from_utf8_lossy(&args[..end]).into_owned());
+        args = &args[end + 1..];
+    }
+    Some(argv)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ps_row(
+    line: &str,
+    row: usize,
+    own_uid: u32,
+    read_argv: impl FnOnce(u32) -> Option<Vec<String>>,
+) -> Result<Option<ProcessRecord>> {
+    let mut fields = line.split_whitespace();
+    let [Some(pid), Some(ppid), Some(uid), Some(rss), Some(program)] =
+        std::array::from_fn(|_| fields.next())
+    else {
         return Err(format!(
             "malformed macOS ps row {row} (expected PID, PPID, UID, RSS and command)"
         )
         .into());
-    }
+    };
     // Darwin ps can print an unsigned UID in signed form, such as -2 for nobody.
-    let uid = fields[2]
+    let uid = uid
         .parse::<u32>()
-        .or_else(|_| fields[2].parse::<i32>().map(|uid| uid as u32))
+        .or_else(|_| uid.parse::<i32>().map(|uid| uid as u32))
         .map_err(|error| format!("invalid UID in macOS ps row {row}: {error}"))?;
     if uid != own_uid {
         return Ok(None);
     }
-
-    // ponytail: macOS ps flattens argv, so this cannot recover spaces inside an operand.
-    let argv = fields[4..]
-        .iter()
-        .map(|field| (*field).to_owned())
-        .collect::<Vec<_>>();
-    let numeric = |index: usize, name: &str| {
-        fields[index]
+    let numeric = |field: &str, name: &str| {
+        field
             .parse::<u32>()
             .map_err(|error| format!("invalid {name} in macOS ps row {row}: {error}"))
     };
+    let pid = numeric(pid, "PID")?;
+    let ppid = numeric(ppid, "PPID")?;
+    let rss_bytes = rss
+        .parse::<u64>()
+        .map_err(|error| format!("invalid RSS in macOS ps row {row}: {error}"))?
+        .saturating_mul(1024);
+    // ponytail: the ps fallback flattens operands that contain spaces
+    // when the kernel won't return argv for this PID.
+    let argv = read_argv(pid).unwrap_or_else(|| {
+        std::iter::once(program)
+            .chain(fields)
+            .map(str::to_owned)
+            .collect()
+    });
     Ok(Some(ProcessRecord {
-        pid: numeric(0, "PID")?,
-        ppid: numeric(1, "PPID")?,
+        pid,
+        ppid,
         uid,
-        rss_bytes: fields[3]
-            .parse::<u64>()
-            .map_err(|error| format!("invalid RSS in macOS ps row {row}: {error}"))?
-            .saturating_mul(1024),
+        rss_bytes,
         command: argv.join(" "),
         argv,
         sockets_or_ports: Vec::new(),
@@ -1432,6 +1626,46 @@ binaries = ['ahub']",
     }
 
     #[test]
+    fn shell_arguments_apply_the_same_host_policy_to_split_and_exact_argv() {
+        let redactor = super::Redactor::new(&[]);
+        let command = "acon  --origin 'https://internal.example' --hostname box --public-url=\"https://203.0.113.10\"";
+        let split = [
+            "-c",
+            "acon",
+            "--origin",
+            "'https://internal.example'",
+            "--hostname",
+            "box",
+            "--public-url=\"https://203.0.113.10\"",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            redactor.argv(&["-c".to_owned(), command.to_owned()]),
+            [
+                "-c",
+                "acon  --origin <redacted> --hostname <redacted> --public-url=\"https://203.0.113.10\""
+            ]
+        );
+        assert_eq!(
+            redactor.argv(&split),
+            [
+                "-c",
+                "acon",
+                "--origin",
+                "<redacted>",
+                "--hostname",
+                "<redacted>",
+                "--public-url=\"https://203.0.113.10\""
+            ]
+        );
+        assert_eq!(
+            redactor
+                .argv(&["acon --origin 'two words' --public-url=https://example.test".to_owned()]),
+            ["acon --origin <redacted> --public-url=<redacted>"]
+        );
+    }
+
+    #[test]
     fn userinfo_is_removed_from_arbitrary_url_arguments() {
         let argv = [
             "--remote=https://alice:token@example.test/x",
@@ -1518,6 +1752,61 @@ binaries = ['ahub']",
     }
 
     #[test]
+    fn procargs2_keeps_spaces_and_empty_operands_and_skips_environment() {
+        let mut bytes = 3_i32.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(b"/bin/sleep\0");
+        bytes.resize(4 + 16, 0);
+        bytes.extend_from_slice(b"/fixture/with space/sleep\0\0one two\0ENV=outside\0");
+        assert_eq!(
+            super::parse_procargs2(&bytes).unwrap(),
+            ["/fixture/with space/sleep", "", "one two"]
+        );
+
+        let mut empty_first = 2_i32.to_ne_bytes().to_vec();
+        empty_first.extend_from_slice(b"/bin/sleep\0");
+        empty_first.resize(4 + 16, 0);
+        empty_first.push(0);
+        empty_first.extend_from_slice(b"30\0FIXTURE=placeholder\0");
+        assert_eq!(super::parse_procargs2(&empty_first).unwrap(), ["", "30"]);
+
+        let mut truncated = 2_i32.to_ne_bytes().to_vec();
+        truncated.extend_from_slice(b"/bin/sleep\0");
+        truncated.resize(4 + 16, 0);
+        truncated.extend_from_slice(b"sleep\0unterminated");
+        assert!(super::parse_procargs2(&truncated).is_none());
+        assert!(super::parse_procargs2(&[0; 3]).is_none());
+        assert!(super::parse_procargs2(&(-1_i32).to_ne_bytes()).is_none());
+        let mut zero_argc = 0_i32.to_ne_bytes().to_vec();
+        zero_argc.extend_from_slice(b"/bin/sleep\0");
+        assert!(super::parse_procargs2(&zero_argc).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_listing_recovers_argv0_with_a_space() {
+        use std::{os::unix::process::CommandExt, process::Command};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let operand = temporary.path().join("with space").join("sleep");
+        let mut child = Command::new("/bin/sleep")
+            .arg0(&operand)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let records = super::collect_processes();
+        let _ = child.kill();
+        let _ = child.wait();
+        let record = records
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|record| record.pid == pid)
+            .unwrap();
+        assert_eq!(record.argv, [operand.to_str().unwrap(), "30"]);
+    }
+
+    #[test]
     fn macos_ps_skips_nobody_and_keeps_own_uid() {
         let rows = [
             "12 1 -2 64 /usr/sbin/distnoted agent",
@@ -1525,7 +1814,7 @@ binaries = ['ahub']",
         ];
         let mut records = Vec::new();
         for (index, row) in rows.iter().enumerate() {
-            records.extend(parse_macos_ps_row(row, index + 1, 501).unwrap());
+            records.extend(parse_macos_ps_row(row, index + 1, 501, |_| None).unwrap());
         }
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].pid, 42);
@@ -1538,15 +1827,19 @@ binaries = ['ahub']",
         let signed = "bad 1 -2 bad nobody";
         let unsigned = "bad 1 4294967294 bad nobody";
         for row in [signed, unsigned] {
-            assert!(parse_macos_ps_row(row, 1, 501).unwrap().is_none());
             assert!(
-                parse_macos_ps_row(row, 1, u32::MAX - 1)
+                parse_macos_ps_row(row, 1, 501, |_| panic!("foreign PID queried"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                parse_macos_ps_row(row, 1, u32::MAX - 1, |_| None)
                     .unwrap_err()
                     .to_string()
                     .contains("invalid PID")
             );
         }
-        let own = parse_macos_ps_row("12 1 501 bad own", 1, 501).unwrap_err();
+        let own = parse_macos_ps_row("12 1 501 bad own", 1, 501, |_| None).unwrap_err();
         assert!(own.to_string().contains("invalid RSS"));
     }
 

@@ -257,7 +257,7 @@ fn passwd_home_with_buffer(initial_size: usize) -> Option<PathBuf> {
 
     const MAX_BUFFER_SIZE: usize = 1024 * 1024;
     let mut buffer = Vec::new();
-    let mut size = initial_size;
+    let mut size = initial_size.max(1);
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     while size <= MAX_BUFFER_SIZE {
@@ -425,12 +425,13 @@ fn redact_account_segments(text: &str) -> String {
         let system_home = prefix == "/home/"
             && name == "linuxbrew"
             && previous.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '=' | ':' | '\'' | '"'));
-        if name.is_empty() || name == "Shared" || name.starts_with('.') || system_home {
+        let nested = previous.is_some_and(path_char);
+        if name.is_empty() || name == "Shared" || (nested && name.starts_with('.')) || system_home {
             out.push_str(prefix);
             rest = &rest[name_start..];
             continue;
         }
-        if previous.is_none_or(|previous| !path_char(previous)) {
+        if !nested {
             out.push('~');
         } else {
             out.push_str(prefix);
@@ -1395,6 +1396,8 @@ binaries = ['ahub']",
                 "/System/Volumes/Data/Users/<user>/x",
             ),
             ("/var/home/bob/x", "/var/home/<user>/x"),
+            ("/home/.alice/x", "~/x"),
+            ("/Users/..alice/x", "~/x"),
             ("/var/home/linuxbrew/bin", "/var/home/<user>/bin"),
             ("/mnt/c/Users/Bob/x", "/mnt/c/Users/<user>/x"),
         ] {
@@ -1410,6 +1413,7 @@ binaries = ['ahub']",
     #[test]
     fn passwd_home_retries_with_a_larger_buffer() {
         let home = super::passwd_home();
+        assert_eq!(super::passwd_home_with_buffer(0), home);
         assert_eq!(super::passwd_home_with_buffer(1), home);
         assert!(super::passwd_home_with_buffer(1024 * 1024 + 1).is_none());
         assert!(home.is_none_or(|path| path.is_absolute()));

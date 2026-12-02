@@ -246,35 +246,52 @@ fn account_homes() -> Vec<PathBuf> {
 }
 
 fn passwd_home() -> Option<PathBuf> {
-    let output = |program: &str, args: &[&str]| {
-        std::process::Command::new(program)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
+    passwd_home_with_buffer(1024)
+}
+
+fn passwd_home_with_buffer(initial_size: usize) -> Option<PathBuf> {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
     };
-    let name = output("id", &["-un"])?.trim().to_owned();
-    if name.is_empty() {
-        return None;
+
+    let mut buffer = Vec::new();
+    let mut size = initial_size;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    loop {
+        buffer
+            .try_reserve_exact(size.checked_sub(buffer.len())?)
+            .ok()?;
+        buffer.resize(size, 0);
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut found = std::ptr::null_mut();
+        // SAFETY: the writable record and buffer remain live through the lookup.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE {
+            size = size.checked_mul(2)?;
+            continue;
+        }
+        if status != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: a successful lookup with a non-null result initialized record.
+        let home = unsafe { record.assume_init() }.pw_dir;
+        if home.is_null() {
+            return None;
+        }
+        // SAFETY: pw_dir is a NUL-terminated string backed by the live buffer.
+        let bytes = unsafe { CStr::from_ptr(home) }.to_bytes();
+        return (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes)));
     }
-    let home = if cfg!(target_os = "macos") {
-        output(
-            "dscl",
-            &[".", "-read", &format!("/Users/{name}"), "NFSHomeDirectory"],
-        )?
-        .split_once(':')?
-        .1
-        .trim()
-        .to_owned()
-    } else {
-        output("getent", &["passwd", &name])?
-            .trim()
-            .split(':')
-            .nth(5)?
-            .to_owned()
-    };
-    (!home.is_empty()).then(|| PathBuf::from(home))
 }
 
 fn path_char(character: char) -> bool {
@@ -296,7 +313,7 @@ impl Redactor {
 
     /// Free text: a socket endpoint, a command line or a warning.
     fn text(&self, text: &str) -> String {
-        let mut text = redact_addresses(text);
+        let mut text = redact_addresses(&strip_url_userinfo(text));
         for home in &self.homes {
             text = replace_home(&text, home);
         }
@@ -382,41 +399,58 @@ fn replace_home(text: &str, home: &str) -> String {
     out
 }
 
-/// Hides the account segment of `/Users/<name>` and `/home/<name>` paths
-/// that no known home covers: `~` where the path starts, `<user>` inside a
-/// longer path (`/private/Users/<user>`).
+/// Hides account segments at the start of absolute home paths, including
+/// the Darwin /private/Users spelling kept by older redaction output.
 fn redact_account_segments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    loop {
-        let found = ["/Users/", "/home/"]
-            .iter()
-            .filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
-            .min();
-        let Some((at, prefix)) = found else {
-            break;
-        };
+    while let Some((at, prefix)) = ["/private/Users/", "/Users/", "/home/"]
+        .iter()
+        .filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
+        .min()
+    {
         let name_start = at + prefix.len();
         let name_len = rest[name_start..]
             .find(|character: char| !path_char(character))
             .unwrap_or(rest.len() - name_start);
         let name = &rest[name_start..name_start + name_len];
         let previous = rest[..at].chars().last().or_else(|| out.chars().last());
+        let starts_path =
+            previous.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '=' | ':' | '\'' | '"'));
         out.push_str(&rest[..at]);
-        if name.is_empty() || name == "Shared" {
+        if !starts_path
+            || name.is_empty()
+            || name == "Shared"
+            || (prefix == "/home/" && name == "linuxbrew")
+        {
             out.push_str(prefix);
-            rest = &rest[name_start..];
-            continue;
-        }
-        if previous.is_none_or(|previous| !path_char(previous)) {
-            out.push('~');
+            out.push_str(name);
+        } else if prefix == "/private/Users/" {
+            out.push_str("/private/Users/<user>");
         } else {
-            out.push_str(prefix);
-            out.push_str("<user>");
+            out.push('~');
         }
-        rest = &rest[name_start + name.len()..];
+        rest = &rest[name_start + name_len..];
     }
     out.push_str(rest);
+    out
+}
+
+fn strip_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (scheme_end, _) in text.match_indices("://") {
+        let start = scheme_end + 3;
+        let authority = text[start..]
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"'))
+            .next()
+            .unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            out.push_str(&text[copied..start]);
+            copied = start + userinfo.len() + 1;
+        }
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -461,10 +495,12 @@ fn redact_addresses(argument: &str) -> String {
                 .find(|&position| !is_part(bytes[position]))
                 .unwrap_or(bytes.len());
             let token = &argument[index..end];
+            let address_token = token.trim_end_matches('.');
+            let punctuation = &token[address_token.len()..];
             // A trailing ":port" belongs to the address token for IPv4.
-            let (address, rest) = match token.split_once(':') {
+            let (address, rest) = match address_token.split_once(':') {
                 Some((host, port)) if host.contains('.') => (host, Some(port)),
-                _ => (token, None),
+                _ => (address_token, None),
             };
             if private_address(address) {
                 out.push_str("<redacted>");
@@ -472,6 +508,7 @@ fn redact_addresses(argument: &str) -> String {
                     out.push(':');
                     out.push_str(port);
                 }
+                out.push_str(punctuation);
                 index = end;
                 continue;
             }
@@ -1325,6 +1362,67 @@ binaries = ['ahub']",
                 "80",
             ])),
             ["acon", "--public-url=<redacted>", "--host", "--port", "80"]
+        );
+    }
+
+    #[test]
+    fn nested_home_directories_and_linuxbrew_are_preserved() {
+        use super::Redactor;
+        let redactor = Redactor::new(&[]);
+        assert_eq!(
+            redactor.text(r#"--config=/home/alice/app "/Users/alice/app" file:/home/alice/x"#),
+            r#"--config=~/app "~/app" file:~/x"#
+        );
+        assert_eq!(
+            redactor
+                .text("/store/profile/home/.claude/plugins/x /home/linuxbrew/.linuxbrew/bin/node"),
+            "/store/profile/home/.claude/plugins/x /home/linuxbrew/.linuxbrew/bin/node"
+        );
+        let brew = Redactor::new(&[std::path::PathBuf::from("/home/linuxbrew")]);
+        assert_eq!(
+            brew.text("/home/linuxbrew/.linuxbrew/bin/node"),
+            "~/.linuxbrew/bin/node"
+        );
+    }
+
+    #[test]
+    fn passwd_home_retries_with_a_larger_buffer() {
+        let home = super::passwd_home();
+        assert_eq!(super::passwd_home_with_buffer(1), home);
+        assert!(home.is_none_or(|path| path.is_absolute()));
+    }
+
+    #[test]
+    fn sentence_period_is_preserved_without_matching_a_version() {
+        // Non-routable synthetic literals exercise the private address ranges.
+        let v4 = std::net::Ipv4Addr::from([100, 64, 0, 1]);
+        let v6 = std::net::Ipv6Addr::from([0xfd00, 0, 0, 0, 0, 0, 0, 1]);
+        let warning = format!("connect {v4}. failed; {v6}. 1.2.3.4.5");
+        assert_eq!(
+            super::redact_addresses(&warning),
+            "connect <redacted>. failed; <redacted>. 1.2.3.4.5"
+        );
+    }
+
+    #[test]
+    fn userinfo_is_removed_from_arbitrary_url_arguments() {
+        let argv = [
+            "--remote=https://alice:token@example.test/x",
+            "ssh://alice:tok'en@example.test",
+            "--host=https://alice:token@example.test",
+            "https://example.test/x?ref=alice@example.test",
+            "https://alice:token@example.test,ssh://bob:token@example.test",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            super::Redactor::new(&[]).argv(&argv),
+            [
+                "--remote=https://example.test/x",
+                "ssh://example.test",
+                "--host=<redacted>",
+                "https://example.test/x?ref=alice@example.test",
+                "https://example.test,ssh://example.test"
+            ]
         );
     }
 

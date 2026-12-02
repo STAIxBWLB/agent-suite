@@ -1060,6 +1060,7 @@ dependencies = [
 name = "suite-supervisor"
 version = "0.1.3"
 dependencies = [
+ "libc",
  "semver",
  "serde",
  "serde_json",

@@ -194,13 +194,18 @@ fn connect_or_launch(
     loop {
         if child.exited()? {
             let status = child.cancel();
-            // 126/127: the launcher could not be executed (a shell or env
-            // shebang reports it), so the emptied log holds nothing useful.
+            // 126/127 come after a successful exec: an env or sh shebang
+            // could not run its interpreter (and wrote why to the log), or
+            // the backend chose that status. Name both checks.
             let next = if status
                 .and_then(|status| status.code())
                 .is_some_and(|code| matches!(code, 126 | 127))
             {
-                launcher_hint(backend)
+                format!(
+                    "{}; inspect {}",
+                    launcher_check(backend),
+                    log_path.display()
+                )
             } else {
                 format!("inspect {}", log_path.display())
             };
@@ -409,11 +414,15 @@ fn exec_failed(error: &io::Error) -> bool {
     )
 }
 
-fn launcher_hint(backend: &Path) -> String {
+fn launcher_check(backend: &Path) -> String {
     format!(
-        "check that the launcher {} exists and is executable, then retry",
+        "check that the launcher {} and its interpreter exist and are executable",
         backend.display()
     )
+}
+
+fn launcher_hint(backend: &Path) -> String {
+    format!("{}, then retry", launcher_check(backend))
 }
 
 fn open_backend_log(path: &Path) -> io::Result<File> {
@@ -806,7 +815,7 @@ mod tests {
             fs::write(
                 &launcher,
                 format!(
-                    "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n",
+                    "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ]; do i=$((i+1)); [ $i -gt 500 ] && exit 1; sleep 0.01; done\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n",
                     go.display()
                 ),
             )
@@ -834,6 +843,8 @@ mod tests {
     fn failed_launcher_exec_names_the_launcher_not_the_log() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        // The missing launcher fails at canonicalize, before the log is
+        // opened; the other two reach the spawn errno path.
         let missing = home.path().join("missing-backend");
         let not_executable = home.path().join("plain-backend");
         fs::write(&not_executable, "#!/bin/sh\n").unwrap();
@@ -855,6 +866,34 @@ mod tests {
             assert!(error.contains(&launcher.display().to_string()), "{error}");
             assert!(!error.contains(".log"), "{error}");
         }
+        // env runs, cannot find the interpreter and exits 127 after writing
+        // the cause to the log: name the launcher and the log.
+        let env_launcher = home.path().join("env-backend");
+        fs::write(
+            &env_launcher,
+            "#!/usr/bin/env fixture-missing-interpreter\n",
+        )
+        .unwrap();
+        fs::set_permissions(&env_launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = connect_or_launch(
+            &path,
+            &env_launcher,
+            &[],
+            Duration::from_secs(1),
+            None,
+            Instant::now() + START_TIMEOUT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("127"), "{error}");
+        assert!(
+            error.contains(&env_launcher.display().to_string()),
+            "{error}"
+        );
+        assert!(
+            error.contains(&path.with_extension("log").display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]

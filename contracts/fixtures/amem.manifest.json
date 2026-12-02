@@ -1,8 +1,9 @@
 {
   "name": "@staix/agent-mem",
-  "version": "0.43.0",
+  "version": "0.45.0",
   "mcp": {
     "server": "amem",
+    "skills": true,
     "tools": [
       {
         "name": "amem_search",
@@ -44,5 +45,6 @@
         "readOnly": true
       }
     ]
-  }
+  },
+  "instructionBlock": "instructions/amem-agents.md"
 }

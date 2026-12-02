@@ -1,6 +1,6 @@
 {
   "name": "@staix/vault-mem",
-  "version": "0.16.0",
+  "version": "0.18.0",
   "mcp": {
     "server": "vmem",
     "tools": [
@@ -155,5 +155,6 @@
       "vmem_spec_update",
       "vmem_spec_delete"
     ]
-  }
+  },
+  "instructionBlock": "vault-instructions.md"
 }

@@ -1,6 +1,6 @@
 {
   "name": "ares",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "mcp": {
     "server": "ares",
     "tools": [
@@ -237,6 +237,10 @@
         "readOnly": false
       },
       {
+        "name": "ares_runners_set",
+        "readOnly": false
+      },
+      {
         "name": "ares_executor_set",
         "readOnly": false
       },
@@ -302,6 +306,10 @@
       },
       {
         "name": "ares_lit_card_import",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_export_refs",
         "readOnly": false
       },
       {
@@ -377,5 +385,6 @@
         "readOnly": true
       }
     ]
-  }
+  },
+  "instructionBlock": "src/instructions.md"
 }

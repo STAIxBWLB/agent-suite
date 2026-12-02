@@ -132,7 +132,7 @@ pub fn process_table_from(
             pid: record.pid,
             ppid: record.ppid,
             command: record.command.clone(),
-            argv: record.argv.clone(),
+            argv: redact_argv(&record.argv),
             rss_bytes: record.rss_bytes,
             sockets_or_ports: record.sockets_or_ports.clone(),
         });
@@ -190,6 +190,82 @@ fn path_basename(value: &str) -> &str {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(value)
+}
+
+/// Process arguments as `asuite ps --json` reports them: private overlay
+/// and LAN addresses and `--origin` hosts are replaced, so the report can go
+/// into a public issue (AGENTS.md).
+fn redact_argv(argv: &[String]) -> Vec<String> {
+    const REDACTED: &str = "<redacted>";
+    let mut result = Vec::with_capacity(argv.len());
+    let mut origin_value = false;
+    for argument in argv {
+        if origin_value {
+            result.push(REDACTED.to_owned());
+            origin_value = false;
+            continue;
+        }
+        if argument == "--origin" {
+            origin_value = true;
+            result.push(argument.clone());
+            continue;
+        }
+        if argument.starts_with("--origin=") {
+            result.push(format!("--origin={REDACTED}"));
+            continue;
+        }
+        result.push(redact_addresses(argument));
+    }
+    result
+}
+
+/// Replaces private IPv4 addresses (10/8, 172.16/12, 192.168/16, the
+/// 100.64/10 overlay range) and unique-local IPv6 (fc00::/7) inside an
+/// argument.
+fn redact_addresses(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len());
+    let bytes = argument.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let is_part = |byte: u8| byte.is_ascii_hexdigit() || byte == b'.' || byte == b':';
+        if is_part(bytes[index]) && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric()) {
+            let end = (index..bytes.len())
+                .find(|&position| !is_part(bytes[position]))
+                .unwrap_or(bytes.len());
+            let token = &argument[index..end];
+            // A trailing ":port" belongs to the address token for IPv4.
+            let (address, rest) = match token.split_once(':') {
+                Some((host, port)) if host.contains('.') => (host, Some(port)),
+                _ => (token, None),
+            };
+            if private_address(address) {
+                out.push_str("<redacted>");
+                if let Some(port) = rest {
+                    out.push(':');
+                    out.push_str(port);
+                }
+                index = end;
+                continue;
+            }
+            out.push_str(token);
+            index = end;
+            continue;
+        }
+        let character = argument[index..].chars().next().unwrap_or_default();
+        out.push(character);
+        index += character.len_utf8().max(1);
+    }
+    out
+}
+
+fn private_address(token: &str) -> bool {
+    if let Ok(address) = token.parse::<std::net::Ipv4Addr>() {
+        let [a, b, ..] = address.octets();
+        return address.is_private() || (a == 100 && (64..128).contains(&b));
+    }
+    token
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok_and(|address| (address.segments()[0] & 0xfe00) == 0xfc00)
 }
 
 fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
@@ -773,6 +849,42 @@ mod tests {
     use super::{ProcessRecord, apply_socket_endpoints, parse_macos_ps_row, process_table_from};
     use std::path::Path;
     use suite_catalog::catalog::Catalog;
+
+    #[test]
+    fn ps_arguments_redact_private_addresses_and_origin_hosts() {
+        let argv: Vec<String> = [
+            "acon",
+            "--listen",
+            "100.100.1.2:7000",
+            "--origin",
+            "console.example.internal",
+            "--origin=https://box.example.internal",
+            "http://192.168.1.20:8080/x",
+            "--peer=fd12:3456::1",
+            "--public",
+            "8.8.8.8",
+            "v1.2.3",
+        ]
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+        assert_eq!(
+            super::redact_argv(&argv),
+            [
+                "acon",
+                "--listen",
+                "<redacted>:7000",
+                "--origin",
+                "<redacted>",
+                "--origin=<redacted>",
+                "http://<redacted>:8080/x",
+                "--peer=<redacted>",
+                "--public",
+                "8.8.8.8",
+                "v1.2.3",
+            ]
+        );
+    }
 
     #[test]
     fn inline_code_options_stop_script_detection() {

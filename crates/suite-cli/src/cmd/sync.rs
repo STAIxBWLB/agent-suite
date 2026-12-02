@@ -315,18 +315,20 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         };
         let selected =
             |name: &str| walk || placements.values().any(|(_, mcp, _)| mcp.server == name);
-        // A named --tools undo refuses on an invalid receipt of a selected tool.
+        // An undo refuses an invalid receipt of a selected tool (every tool
+        // for --tools all) once, before the host may be skipped. Only
+        // receipts for this profile's files count: another profile's corrupt
+        // receipt (an earlier CODEX_HOME) never blocks the current one.
+        let mut reported_invalid = BTreeSet::new();
         if options.undo
-            && !walk
             && let Some(scan) = owned.as_ref()
         {
             for (name, target_file, file, error) in scan.invalid.get(host).into_iter().flatten() {
-                // Only receipts for this profile's files: another profile's
-                // corrupt receipt never blocks the current one.
                 if selected(name) && host_files.contains(&target_file) {
                     let mut action = Action::new(host, name).refused(error.as_ref());
                     action.file = Some(file.clone());
                     actions.push(action);
+                    reported_invalid.insert(name.clone());
                 }
             }
         }
@@ -349,23 +351,21 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             match missing(root) {
                 Ok(false) => {}
                 Ok(true) => {
-                    let mut action = Action::new(host, "*").skipped(
-                        "host-not-installed",
+                    // An undo never creates a root, so it names no --hosts step.
+                    let reason = if options.undo {
+                        format!(
+                            "config root {} does not exist and no owned receipt targets a file of {host} outside it; nothing to undo",
+                            root.display()
+                        )
+                    } else {
                         format!(
                             "config root {} does not exist; name {host} in --hosts to create it",
                             root.display()
-                        ),
-                    );
+                        )
+                    };
+                    let mut action = Action::new(host, "*").skipped("host-not-installed", reason);
                     action.file = Some(root.clone());
                     actions.push(action);
-                    // A skipped host still reports its invalid receipts.
-                    if walk && let Some(scan) = owned.as_ref() {
-                        for (_, _, file, error) in scan.invalid.get(host).into_iter().flatten() {
-                            let mut action = Action::new(host, "*").refused(error.as_ref());
-                            action.file = Some(file.clone());
-                            actions.push(action);
-                        }
-                    }
                     continue;
                 }
                 Err(error) => {
@@ -406,11 +406,6 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                         );
                     }
                     (Some(_), Some(scan)) => {
-                        for (_, _, file, error) in scan.invalid.get(host).into_iter().flatten() {
-                            let mut action = Action::new(host, "*").refused(error.as_ref());
-                            action.file = Some(file.clone());
-                            actions.push(action);
-                        }
                         let known: BTreeSet<_> =
                             entries.values().map(|(_, server)| server.clone()).collect();
                         let files: Vec<_> = paths
@@ -447,6 +442,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 ordered.sort_by_key(|(_, (_, server))| std::cmp::Reverse(depths[server]));
             }
             for (_, (label, server)) in ordered {
+                // Already refused once for its invalid receipt.
+                if reported_invalid.contains(&server) {
+                    continue;
+                }
                 let mut action = Action::new(host, &label);
                 action.file = first_file.clone();
                 // Never undo against a file under a missing root: the config
@@ -502,10 +501,12 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             actions.push(action);
         }
         // An undo leaves skill roots under a missing config root alone (the
-        // undo would recreate them); roots elsewhere (agy's user-scope skills,
-        // an OPENCODE_CONFIG_DIR) are still undone.
+        // undo would recreate them) and reports one skipped line. Roots
+        // elsewhere (agy's user-scope skills, an OPENCODE_CONFIG_DIR) are
+        // undone when the host is visited: named in --hosts, or reached by an
+        // owned receipt; a default undo skips a rootless host before this.
         if let Some(missing) = root.filter(|_| options.undo && root_missing)
-            && resolve_skill_roots(
+            && let Some(skills) = resolve_skill_roots(
                 &environment,
                 &ResolveOptions {
                     hosts: &[host],
@@ -520,8 +521,18 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     .and_then(|roots| roots.first())
                     .cloned()
             })
-            .is_some_and(|skills| skills.starts_with(missing))
+            .filter(|skills| skills.starts_with(missing))
         {
+            let mut action = Action::new(&format!("skill:{host}"), "*").skipped(
+                "host-not-installed",
+                format!(
+                    "skill root {} is under the missing config root {}; nothing to undo",
+                    skills.display(),
+                    missing.display()
+                ),
+            );
+            action.file = Some(skills);
+            actions.push(action);
             continue;
         }
         match skill_actions(
@@ -1064,9 +1075,9 @@ pub(super) fn refresh_console(
         })();
         if let Some(receipt) = &conflict {
             warnings.push(format!(
-                "{}: console refresh skipped because the manifest changed during an interrupted undo; keep a copy if the edit matters, restore the manifest from the before image in receipt {}, then run asuite sync --hosts console --tools {id} --undo",
+                "{}: console refresh skipped because the manifest changed during an interrupted undo; keep a copy if the edit matters, {}, then run asuite sync --hosts console --tools {id} --undo",
                 file.display(),
-                receipt.display()
+                console::restore_before_step(receipt)
             ));
         }
         if pending {
@@ -1081,11 +1092,15 @@ pub(super) fn refresh_console(
                 .is_some_and(|refusal| refusal.code == "pending-operation");
             warnings.push(if pending {
                 // An apply would refuse too; the reason names the recovery,
-                // and the refresh is redone with an explicit console apply.
-                format!(
-                    "{}: {error}; after that, run asuite sync --hosts console --tools {id} --apply",
-                    file.display()
-                )
+                // whose final rerun is an explicit console apply.
+                let explicit = format!("then run asuite sync --hosts console --tools {id} --apply");
+                let reason = error.to_string();
+                let reason = if reason.contains("then rerun the command") {
+                    reason.replacen("then rerun the command", &explicit, 1)
+                } else {
+                    format!("{reason}; {explicit}")
+                };
+                format!("{}: {reason}", file.display())
             } else {
                 format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display())
             });

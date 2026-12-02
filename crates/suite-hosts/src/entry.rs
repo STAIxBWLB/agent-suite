@@ -399,10 +399,17 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
             && let Some(pending) = &previous.pending
         {
             if pending.kind != Operation::Apply || previous.intent != plan.intent {
+                let cause = if pending.kind == Operation::Apply {
+                    "an interrupted apply with different options (tool version, launcher or --direct) is pending"
+                } else {
+                    "an interrupted undo is pending"
+                };
                 return Err(refuse(
                     "pending-operation",
                     &path,
-                    "retry the interrupted operation first",
+                    format!(
+                        "{cause}; rerun that command with its original options first, then this one"
+                    ),
                 ));
             }
             let backup = recovery(&path, &previous.target, pending)?;
@@ -516,17 +523,17 @@ fn at_result(
     if actual == pending.result {
         return Ok(true);
     }
-    // Another writer changed the file mid-operation. Offer the receipt's
-    // after image only when it is one of the journal's images; otherwise
-    // other entries changed the file since, and restoring it would drop them.
-    // An undo's journal records the whole live file at its start, which
-    // includes later entries and edits, so only an apply gets this step.
+    // Another writer changed the file mid-operation. An apply journal's
+    // result is the receipt's after image, so an apply always gets the
+    // restore step; the second step is reached only for an undo, whose
+    // journal records the whole live file at its start (later entries and
+    // edits included), so restoring an older image would drop them.
     let after = receipt::image_digest(after)?;
     let step = if pending.kind == Operation::Apply
         && (after == pending.start || after == pending.result)
     {
         format!(
-            "keep a copy if the edit matters, restore the file from the after image in receipt {}, then rerun the command",
+            "keep a copy if the edit matters, restore the file from the after image (base64) in receipt {}; in a file the host shares, that also replaces anything the host wrote since; then rerun the command with its original options",
             path.display()
         )
     } else {
@@ -652,7 +659,7 @@ pub fn undo_entry(
                     return Err(refuse(
                         "pending-operation",
                         &path,
-                        "rerun the interrupted apply (asuite sync --apply for this host and tool), then the undo",
+                        "rerun the interrupted apply with its original options (asuite sync --apply for this host and tool, with the same --direct and --workspace), then the undo",
                     ));
                 }
                 let backup = recovery(&path, &stored.target, pending)?;

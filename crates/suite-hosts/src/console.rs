@@ -103,6 +103,16 @@ pub fn undo_at_result(root: &Path, directory: &Path, tool: &str) -> Result<bool>
     Ok(receipt::image_digest(&live)? == pending.result)
 }
 
+/// The step that restores a console manifest to its receipt's before image.
+/// Receipt images are base64; a first install has no before image, so the
+/// restore means deleting the manifest.
+pub fn restore_before_step(receipt: &Path) -> String {
+    format!(
+        "restore the manifest from the before image (base64) in receipt {}, or delete the manifest when that image is absent (a first install)",
+        receipt.display()
+    )
+}
+
 /// Another writer changed the manifest during an interrupted operation.
 /// Restoring the receipt's after image (an apply's result) or before image
 /// (an undo's result) lets the operation be finished.
@@ -113,10 +123,16 @@ fn foreign_edit(
 ) -> Box<dyn std::error::Error + Send + Sync> {
     // The image that matches the journal's result: an apply's after image,
     // an undo's before image (then undo only clears the receipt).
-    let (image, next) = match kind {
-        Operation::Apply => ("after", "rerun the command"),
+    let (restore, next) = match kind {
+        Operation::Apply => (
+            format!(
+                "restore the manifest from the after image (base64) in receipt {}",
+                receipt_path.display()
+            ),
+            "rerun the command",
+        ),
         Operation::Undo => (
-            "before",
+            restore_before_step(receipt_path),
             "rerun asuite sync --hosts console --undo with --tools naming the package that provides this slot",
         ),
     };
@@ -124,14 +140,13 @@ fn foreign_edit(
         "pending-operation",
         file,
         format!(
-            "{} changed during an interrupted console {}; keep a copy if the edit matters, restore the manifest from the {image} image in receipt {}, then {next}",
+            "{} changed during an interrupted console {}; keep a copy if the edit matters, {restore}, then {next}",
             file.display(),
             if *kind == Operation::Apply {
                 "apply"
             } else {
                 "undo"
-            },
-            receipt_path.display()
+            }
         ),
     )
 }

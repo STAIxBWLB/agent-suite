@@ -2512,13 +2512,10 @@ fn undo_skip_lines_never_offer_to_create_a_root() {
     // claude is visited for ~/.claude.json; its skills under ~/.claude get
     // one skipped line.
     let undo = fixture.checked(&["sync", "--undo", "--json"]);
-    // A default undo names the explicit step for skills outside the root.
+    // pi keeps its skills under its root, so no explicit step is named.
     let pi = find(&undo, "pi", "*");
     assert!(
-        pi["reason"]
-            .as_str()
-            .unwrap()
-            .contains("asuite sync --hosts pi --undo"),
+        !pi["reason"].as_str().unwrap().contains("asuite sync"),
         "{pi}"
     );
     let console = find(&undo, "console", "*");
@@ -2541,6 +2538,48 @@ fn undo_skip_lines_never_offer_to_create_a_root() {
         "{pi}"
     );
     assert!(!fixture.home.join(".pi").exists());
+}
+
+#[test]
+fn default_undo_names_the_skill_step_per_host() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--json"]);
+    let workspace = fixture.home.join("work");
+    let opencode_dir = fixture.home.join("opencode-dir");
+    fs::create_dir(&workspace).unwrap();
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env("OPENCODE_CONFIG_DIR", &opencode_dir)
+        .args(["sync", "--undo", "--json", "--workspace"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let undo: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let agy = find(&undo, "agy", "*");
+    let step = format!(
+        "asuite sync --hosts agy --workspace {} --undo",
+        workspace.canonicalize().unwrap().display()
+    );
+    assert!(agy["reason"].as_str().unwrap().ends_with(&step), "{agy}");
+    let opencode = find(&undo, "opencode", "*");
+    assert!(
+        opencode["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("asuite sync --hosts opencode --undo"),
+        "{opencode}"
+    );
+    let pi = find(&undo, "pi", "*");
+    assert!(
+        !pi["reason"].as_str().unwrap().contains("asuite sync"),
+        "{pi}"
+    );
 }
 
 #[test]

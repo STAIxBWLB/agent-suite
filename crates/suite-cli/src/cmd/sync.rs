@@ -355,12 +355,41 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             match missing(root) {
                 Ok(false) => {}
                 Ok(true) => {
-                    // An undo never creates a root, so it names no --hosts step.
+                    // An undo never creates a root. It names the explicit
+                    // step only for a host whose skill root lies outside it
+                    // (agy's user scope, an OPENCODE_CONFIG_DIR elsewhere).
                     let reason = if options.undo {
-                        format!(
-                            "config root {} does not exist and no owned MCP entry of {host} is outside it; skills outside the root (agy user scope, OPENCODE_CONFIG_DIR) are undone with asuite sync --hosts {host} --undo",
-                            root.display()
+                        let skills_outside = resolve_skill_roots(
+                            &environment,
+                            &ResolveOptions {
+                                hosts: &[host],
+                                ..ResolveOptions::default()
+                            },
                         )
+                        .ok()
+                        .and_then(|roots| {
+                            roots
+                                .roots
+                                .get(host)
+                                .and_then(|roots| roots.first())
+                                .cloned()
+                        })
+                        .is_some_and(|skills| !skills.starts_with(root));
+                        let mut reason = format!(
+                            "config root {} does not exist and no owned MCP entry of {host} is outside it",
+                            root.display()
+                        );
+                        if skills_outside {
+                            let workspace = workspace
+                                .as_ref()
+                                .filter(|_| host == "agy")
+                                .map(|dir| format!(" --workspace {}", dir.display()))
+                                .unwrap_or_default();
+                            reason.push_str(&format!(
+                                "; skills outside it are undone with asuite sync --hosts {host}{workspace} --undo"
+                            ));
+                        }
+                        reason
                     } else {
                         format!(
                             "config root {} does not exist; name {host} in --hosts to create it",

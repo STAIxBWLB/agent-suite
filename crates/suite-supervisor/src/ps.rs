@@ -60,9 +60,17 @@ pub struct ProcessInfo {
 pub fn process_table(store: &Store, hub_home: &Path, catalog: &Catalog) -> Result<ProcessReport> {
     let inspect = || -> Result<ProcessReport> {
         let (records, denied_pids) = collect_processes()?;
-        let mut report =
-            process_table_from(store.home(), hub_home, catalog, &records, &denied_pids);
-        attach_socket_endpoints(&mut report);
+        let homes = account_homes();
+        let home = homes.as_slice();
+        let mut report = process_table_from(
+            store.home(),
+            hub_home,
+            catalog,
+            home,
+            &records,
+            &denied_pids,
+        );
+        attach_socket_endpoints(&mut report, home);
         Ok(report)
     };
     inspect().map_err(|error| {
@@ -74,9 +82,11 @@ pub fn process_table_from(
     suite_home: &Path,
     hub_home: &Path,
     catalog: &Catalog,
+    home: &[PathBuf],
     records: &[ProcessRecord],
     denied_pids: &[u32],
 ) -> ProcessReport {
+    let redact = Redactor::new(home);
     let mut report = ProcessReport {
         layers: LAYERS
             .iter()
@@ -134,16 +144,16 @@ pub fn process_table_from(
             // The command line is rebuilt from the redacted arguments, so
             // neither field leaks an address or origin.
             command: if record.argv.is_empty() {
-                redact_addresses(&record.command)
+                redact.text(&record.command)
             } else {
-                redact_argv(&record.argv).join(" ")
+                redact.argv(&record.argv).join(" ")
             },
-            argv: redact_argv(&record.argv),
+            argv: redact.argv(&record.argv),
             rss_bytes: record.rss_bytes,
             sockets_or_ports: record
                 .sockets_or_ports
                 .iter()
-                .map(|endpoint| redact_addresses(endpoint))
+                .map(|endpoint| redact.text(endpoint))
                 .collect(),
         });
     }
@@ -202,31 +212,239 @@ fn path_basename(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-/// Process arguments as `asuite ps --json` reports them: private overlay
-/// and LAN addresses and `--origin` hosts are replaced, so the report can go
-/// into a public issue (AGENTS.md).
-fn redact_argv(argv: &[String]) -> Vec<String> {
-    const REDACTED: &str = "<redacted>";
-    let mut result = Vec::with_capacity(argv.len());
-    let mut origin_value = false;
-    for argument in argv {
-        if origin_value {
-            result.push(REDACTED.to_owned());
-            origin_value = false;
-            continue;
+const REDACTED: &str = "<redacted>";
+
+/// Redacts the output copy of a process row (never the argv used for
+/// classification) so `asuite ps --json` can go into a public issue
+/// (AGENTS.md): private overlay and LAN addresses, `--origin` hosts, the
+/// values of `--host`, `--hostname` and `--public-url` unless they name a
+/// loopback, a wildcard bind or a public IP literal, and the home directory
+/// (shown as `~`, hiding the account name).
+struct Redactor {
+    /// Known home directories, longest first.
+    homes: Vec<String>,
+}
+
+/// The home directories an account name can hide in: `$HOME`, its canonical
+/// form and the passwd home of the effective user (an agent sandbox or
+/// profile `HOME` differs from the home the hub and console run under).
+fn account_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(canonical) = home.canonicalize() {
+            homes.push(canonical);
         }
-        if argument == "--origin" {
-            origin_value = true;
-            result.push(argument.clone());
-            continue;
-        }
-        if argument.starts_with("--origin=") {
-            result.push(format!("--origin={REDACTED}"));
-            continue;
-        }
-        result.push(redact_addresses(argument));
+        homes.push(home);
     }
-    result
+    if let Some(home) = passwd_home() {
+        if let Ok(canonical) = home.canonicalize() {
+            homes.push(canonical);
+        }
+        homes.push(home);
+    }
+    homes
+}
+
+fn passwd_home() -> Option<PathBuf> {
+    let output = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+    };
+    let name = output("id", &["-un"])?.trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let home = if cfg!(target_os = "macos") {
+        output(
+            "dscl",
+            &[".", "-read", &format!("/Users/{name}"), "NFSHomeDirectory"],
+        )?
+        .split_once(':')?
+        .1
+        .trim()
+        .to_owned()
+    } else {
+        output("getent", &["passwd", &name])?
+            .trim()
+            .split(':')
+            .nth(5)?
+            .to_owned()
+    };
+    (!home.is_empty()).then(|| PathBuf::from(home))
+}
+
+fn path_char(character: char) -> bool {
+    character.is_alphanumeric() || "._-".contains(character)
+}
+
+impl Redactor {
+    fn new(homes: &[PathBuf]) -> Self {
+        let mut homes: Vec<String> = homes
+            .iter()
+            .filter_map(|home| home.to_str())
+            .map(|home| home.trim_end_matches('/').to_owned())
+            .filter(|home| home.len() > 1)
+            .collect();
+        homes.sort_by_key(|home| std::cmp::Reverse(home.len()));
+        homes.dedup();
+        Self { homes }
+    }
+
+    /// Free text: a socket endpoint, a command line or a warning.
+    fn text(&self, text: &str) -> String {
+        let mut text = redact_addresses(text);
+        for home in &self.homes {
+            text = replace_home(&text, home);
+        }
+        redact_account_segments(&text)
+    }
+    fn argv(&self, argv: &[String]) -> Vec<String> {
+        let argv = self.join_split_homes(argv);
+        let mut result = Vec::with_capacity(argv.len());
+        let mut pending: Option<&str> = None;
+        for argument in &argv {
+            if let Some(option) = pending.take()
+                && !argument.starts_with("--")
+            {
+                result.push(if option == "--origin" || !host_value_is_public(argument) {
+                    REDACTED.to_owned()
+                } else {
+                    self.text(argument)
+                });
+                continue;
+            }
+            if let Some(option) = HOST_OPTIONS.iter().find(|option| *argument == **option) {
+                pending = Some(option);
+                result.push(argument.clone());
+                continue;
+            }
+            if let Some((option, value)) = argument.split_once('=')
+                && HOST_OPTIONS.contains(&option)
+            {
+                result.push(if option == "--origin" || !host_value_is_public(value) {
+                    format!("{option}={REDACTED}")
+                } else {
+                    format!("{option}={}", self.text(value))
+                });
+                continue;
+            }
+            result.push(self.text(argument));
+        }
+        result
+    }
+
+    /// macOS `ps` splits argv on whitespace, so a home with a space spans
+    /// several arguments. Rejoin such runs so the home is replaced whole.
+    fn join_split_homes(&self, argv: &[String]) -> Vec<String> {
+        let mut argv = argv.to_vec();
+        for home in self.homes.iter().filter(|home| home.contains(' ')) {
+            let pieces: Vec<&str> = home.split(' ').collect();
+            let mut index = 0;
+            while index + pieces.len() <= argv.len() {
+                let last = pieces.len() - 1;
+                let matches = argv[index].ends_with(pieces[0])
+                    && (1..last).all(|piece| argv[index + piece] == pieces[piece])
+                    && argv[index + last]
+                        .strip_prefix(pieces[last])
+                        .is_some_and(|rest| {
+                            rest.chars().next().is_none_or(|next| !path_char(next))
+                        });
+                if matches {
+                    let joined = argv[index..=index + last].join(" ");
+                    argv.splice(index..=index + last, [joined]);
+                }
+                index += 1;
+            }
+        }
+        argv
+    }
+}
+
+/// Replaces a home directory with `~` where it starts a path (at the start
+/// or after a non-path character) and ends at a segment boundary.
+fn replace_home(text: &str, home: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find(home) {
+        let before = rest[..found].chars().last().or_else(|| out.chars().last());
+        let after = &rest[found + home.len()..];
+        let bounded = before.is_none_or(|previous| !path_char(previous) && previous != '/')
+            && after.chars().next().is_none_or(|next| !path_char(next));
+        out.push_str(&rest[..found]);
+        out.push_str(if bounded { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Hides the account segment of `/Users/<name>` and `/home/<name>` paths
+/// that no known home covers: `~` where the path starts, `<user>` inside a
+/// longer path (`/private/Users/<user>`).
+fn redact_account_segments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let found = ["/Users/", "/home/"]
+            .iter()
+            .filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
+            .min();
+        let Some((at, prefix)) = found else {
+            break;
+        };
+        let name_start = at + prefix.len();
+        let name_len = rest[name_start..]
+            .find(|character: char| !path_char(character))
+            .unwrap_or(rest.len() - name_start);
+        let name = &rest[name_start..name_start + name_len];
+        let previous = rest[..at].chars().last().or_else(|| out.chars().last());
+        out.push_str(&rest[..at]);
+        if name.is_empty() || name == "Shared" {
+            out.push_str(prefix);
+            rest = &rest[name_start..];
+            continue;
+        }
+        if previous.is_none_or(|previous| !path_char(previous)) {
+            out.push('~');
+        } else {
+            out.push_str(prefix);
+            out.push_str("<user>");
+        }
+        rest = &rest[name_start + name.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+const HOST_OPTIONS: [&str; 4] = ["--origin", "--host", "--hostname", "--public-url"];
+
+/// Whether a `--host`, `--hostname` or `--public-url` value may stay: a
+/// loopback, a wildcard bind or a public IP literal. A hostname is redacted.
+fn host_value_is_public(value: &str) -> bool {
+    let authority = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    // Userinfo can carry a credential: never keep such a value.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else if authority.matches(':').count() == 1 {
+        authority.split(':').next().unwrap_or_default()
+    } else {
+        authority
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(address) => address.is_loopback() || address.is_unspecified() || !private_address(host),
+        Err(_) => false,
+    }
 }
 
 /// Replaces private IPv4 addresses (10/8, 172.16/12, 192.168/16, the
@@ -273,9 +491,13 @@ fn private_address(token: &str) -> bool {
         let [a, b, ..] = address.octets();
         return address.is_private() || (a == 100 && (64..128).contains(&b));
     }
-    token
-        .parse::<std::net::Ipv6Addr>()
-        .is_ok_and(|address| (address.segments()[0] & 0xfe00) == 0xfc00)
+    token.parse::<std::net::Ipv6Addr>().is_ok_and(|address| {
+        // An IPv4-mapped address (::ffff:10.0.0.5) hides a private IPv4.
+        address
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| private_address(&mapped.to_string()))
+            || (address.segments()[0] & 0xfe00) == 0xfc00
+    })
 }
 
 fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
@@ -462,7 +684,7 @@ fn normalize(path: &Path) -> PathBuf {
     }
 }
 
-fn attach_socket_endpoints(report: &mut ProcessReport) {
+fn attach_socket_endpoints(report: &mut ProcessReport, home: &[PathBuf]) {
     let pids = report
         .layers
         .iter()
@@ -496,13 +718,15 @@ fn attach_socket_endpoints(report: &mut ProcessReport) {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    apply_socket_endpoints(report, endpoints);
+    apply_socket_endpoints(report, home, endpoints);
 }
 
 fn apply_socket_endpoints(
     report: &mut ProcessReport,
+    home: &[PathBuf],
     endpoints: BTreeMap<u32, std::result::Result<Vec<String>, String>>,
 ) {
+    let redact = Redactor::new(home);
     for process in report
         .layers
         .iter_mut()
@@ -511,13 +735,15 @@ fn apply_socket_endpoints(
         match endpoints.get(&process.pid) {
             // lsof endpoints name peers (an overlay address included).
             Some(Ok(names)) => {
-                process.sockets_or_ports = names.iter().map(|name| redact_addresses(name)).collect()
+                process.sockets_or_ports = names.iter().map(|name| redact.text(name)).collect()
             }
             Some(Err(error)) => {
                 process.sockets_or_ports = vec!["unknown".into()];
+                // lsof stderr can name addresses and home paths.
                 report.warnings.push(format!(
-                    "Process {}: socket endpoints unknown: {error}",
-                    process.pid
+                    "Process {}: socket endpoints unknown: {}",
+                    process.pid,
+                    redact.text(error)
                 ));
             }
             None => {}
@@ -892,6 +1118,7 @@ binaries = ['ahub']",
             Path::new("/suite"),
             Path::new("/hub"),
             &catalog,
+            &[],
             &records,
             &[],
         );
@@ -911,6 +1138,7 @@ binaries = ['ahub']",
         );
         apply_socket_endpoints(
             &mut report,
+            &[],
             [(
                 20,
                 Ok(vec!["[fd00::7]:443".to_owned(), "*:7000".to_owned()]),
@@ -949,7 +1177,7 @@ binaries = ['ahub']",
         .map(|value| (*value).to_owned())
         .collect();
         assert_eq!(
-            super::redact_argv(&argv),
+            super::Redactor::new(&[]).argv(&argv),
             [
                 "acon",
                 "--listen",
@@ -963,6 +1191,148 @@ binaries = ['ahub']",
                 "8.8.8.8",
                 "v1.2.3",
             ]
+        );
+    }
+
+    #[test]
+    fn ps_report_hides_home_account_and_hostnames() {
+        let catalog = Catalog::parse(
+            "version = 1
+[[tools]]
+id = 'ahub'
+kind = 'npm'
+source = '@staix/agent-hub'
+pin = '0.50.0'
+binaries = ['ahub']",
+        )
+        .unwrap();
+        let home = Path::new("/home/fixture-user");
+        let records = [fixture_record(
+            20,
+            1,
+            100,
+            &[
+                "acon",
+                "--config",
+                "/home/fixture-user/.config/acon.toml",
+                "--host",
+                "box.example.internal",
+                "--hostname=gw.example.internal",
+                "--public-url",
+                "https://console.example.internal:8443/x",
+                "--public-url=http://[::ffff:10.0.0.5]:80/",
+                "--host=127.0.0.1",
+                "--hostname",
+                "0.0.0.0",
+                "--host=::",
+                "--public-url=http://8.8.8.8:80/",
+                "v1.2.3",
+            ],
+            &["/home/fixture-user/.agenthub/hub.sock"],
+        )];
+        let mut report = process_table_from(
+            Path::new("/suite"),
+            Path::new("/hub"),
+            &catalog,
+            &[home.to_path_buf()],
+            &records,
+            &[],
+        );
+        apply_socket_endpoints(
+            &mut report,
+            &[home.to_path_buf()],
+            [(
+                20,
+                Err("lsof: /home/fixture-user/x: ::ffff:100.64.1.2".into()),
+            )]
+            .into(),
+        );
+        let process = report
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.processes)
+            .find(|process| process.pid == 20)
+            .expect("console process classified");
+        assert_eq!(
+            process.argv,
+            [
+                "acon",
+                "--config",
+                "~/.config/acon.toml",
+                "--host",
+                "<redacted>",
+                "--hostname=<redacted>",
+                "--public-url",
+                "<redacted>",
+                "--public-url=<redacted>",
+                "--host=127.0.0.1",
+                "--hostname",
+                "0.0.0.0",
+                "--host=::",
+                "--public-url=http://8.8.8.8:80/",
+                "v1.2.3",
+            ]
+        );
+        assert_eq!(
+            report.warnings,
+            ["Process 20: socket endpoints unknown: lsof: ~/x: <redacted>"]
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        for leaked in ["fixture-user", "example.internal", "10.0.0.5", "100.64"] {
+            assert!(!json.contains(leaked), "{json}");
+        }
+    }
+
+    #[test]
+    fn account_segments_hide_when_home_differs_or_is_split() {
+        use super::Redactor;
+        use std::path::PathBuf;
+        let strings = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        // A sandbox HOME differs from the home the process was started under.
+        let sandbox = Redactor::new(&[PathBuf::from("/home/fixture-sandbox")]);
+        assert_eq!(
+            sandbox.argv(&strings(&[
+                "acon",
+                "--config=/home/fixture-user/a.toml",
+                "/Users/fixture-user"
+            ])),
+            ["acon", "--config=~/a.toml", "~"]
+        );
+        assert_eq!(
+            sandbox.text("/private/Users/fixture-user/y /Users/Shared/z"),
+            "/private/Users/<user>/y /Users/Shared/z"
+        );
+        // macOS ps splits a home with a space over two arguments.
+        let spaced = Redactor::new(&[PathBuf::from("/Users/fixture user")]);
+        assert_eq!(
+            spaced.argv(&strings(&[
+                "acon",
+                "--config",
+                "/Users/fixture",
+                "user/.config/a.toml",
+                "user"
+            ])),
+            ["acon", "--config", "~/.config/a.toml", "user"]
+        );
+        // Userinfo is never kept, and a missing value leaves the next flag.
+        let none = Redactor::new(&[]);
+        assert_eq!(
+            none.argv(&strings(&[
+                "acon",
+                "--public-url=http://fixture:secret@127.0.0.1:80/",
+                "--host",
+                "--port",
+                "80",
+            ])),
+            ["acon", "--public-url=<redacted>", "--host", "--port", "80"]
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_is_redacted_when_private() {
+        assert_eq!(
+            super::redact_addresses("::ffff:10.0.0.5 ::ffff:100.64.0.1 ::ffff:8.8.8.8"),
+            "<redacted> <redacted> ::ffff:8.8.8.8"
         );
     }
 
@@ -1124,8 +1494,13 @@ pin = '0.50.0'
 binaries = ['ahub']",
         )
         .unwrap();
-        let mut report = process_table_from(Path::new("/suite"), &hub, &catalog, &records, &[]);
-        apply_socket_endpoints(&mut report, [(10, Err("permission denied".into()))].into());
+        let mut report =
+            process_table_from(Path::new("/suite"), &hub, &catalog, &[], &records, &[]);
+        apply_socket_endpoints(
+            &mut report,
+            &[],
+            [(10, Err("permission denied".into()))].into(),
+        );
         for (layer, pid, rss) in [(0, 10, 100), (1, 11, 200), (4, 12, 300), (5, 13, 400)] {
             let layer = &report.layers[layer];
             assert_eq!(
@@ -1134,7 +1509,11 @@ binaries = ['ahub']",
             );
         }
         assert_eq!(report.layers[0].processes[0].sockets_or_ports, ["unknown"]);
-        assert_eq!(report.layers[0].processes[0].argv[3], program);
+        // The output copy hides the temp dir's account segment.
+        assert_eq!(
+            report.layers[0].processes[0].argv[3],
+            super::Redactor::new(&[]).text(program)
+        );
         assert!(report.warnings[0].contains("socket endpoints unknown"));
     }
 
@@ -1330,6 +1709,7 @@ binaries = ["amem"]
             Path::new("/suite"),
             Path::new("/hub"),
             &catalog,
+            &[],
             &records,
             &[99],
         );

@@ -28,7 +28,6 @@ const HELLO_PROBE_ID: &str = "asuite:shared-hello";
 const HELLO_PROBE: &[u8] =
     b"{\"jsonrpc\":\"2.0\",\"id\":\"asuite:shared-hello\",\"method\":\"ping\"}\n";
 const MAX_PROBE_RESPONSE: usize = 65536;
-const BACKEND_LOG_CAP: usize = 1024 * 1024;
 
 /// Connect to an authenticated version-bound backend and send one session hello.
 ///
@@ -321,7 +320,14 @@ fn spawn_backend(
     lifetime_lock: &File,
     shim_lease: Option<BorrowedFd<'_>>,
 ) -> io::Result<Child> {
-    let backend = fs::canonicalize(backend)?;
+    let backend = fs::canonicalize(backend).map_err(|error| {
+        path_error(
+            error,
+            "resolve shared backend executable",
+            backend,
+            "check the installed launcher path and permissions, then retry",
+        )
+    })?;
     let cwd = backend.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -329,7 +335,10 @@ fn spawn_backend(
         )
     })?;
     let log_path = path.with_extension("log");
-    let output = start_log_drain(&log_path, shim_lease)?;
+    let output = open_backend_log(&log_path).map_err(|error| {
+        path_error(error, "open private shared backend log", &log_path,
+            "replace symlinks or non-regular files, ensure suite-user ownership and chmod 600, then retry")
+    })?;
     let mut command = Command::new(&backend);
     command
         .arg("mcp")
@@ -382,56 +391,9 @@ fn spawn_backend(
     })
 }
 
-fn start_log_drain(path: &Path, shim_lease: Option<BorrowedFd<'_>>) -> io::Result<io::PipeWriter> {
-    let log = open_backend_log(path).map_err(|error| {
-        path_error(error, "open private shared backend log", path,
-            "replace symlinks or non-regular files, ensure suite-user ownership and chmod 600, then retry")
-    })?;
-    let (reader, writer) = io::pipe()?;
-    let mut command = Command::new("/bin/sh");
-    // The shell keeps the read end alive between head and cat. Drain all
-    // later output so exceeding the cap never changes backend behavior.
-    command
-        .args([
-            "-c",
-            r#"/usr/bin/head -c "$1"; exec /bin/cat >/dev/null"#,
-            "asuite-log",
-        ])
-        .arg(BACKEND_LOG_CAP.to_string())
-        .stdin(reader)
-        .stdout(log)
-        .stderr(Stdio::null());
-    let lease_fd = shim_lease.map(|lease| lease.as_raw_fd());
-    // SAFETY: setsid and fcntl are async-signal-safe. The lease is borrowed
-    // through this spawn. All other private suite descriptors are CLOEXEC.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(fd) = lease_fd
-                && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = command.spawn().map_err(|error| {
-        path_error(
-            error,
-            "start bounded backend log drain for",
-            path,
-            "check /bin/sh, /usr/bin/head and /bin/cat, then retry",
-        )
-    })?;
-    StartingChild(Some(child)).detach()?;
-    Ok(writer)
-}
-
 fn open_backend_log(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
-        .write(true)
+        .append(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
@@ -452,6 +414,9 @@ fn open_backend_log(path: &Path) -> io::Result<File> {
         ));
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // ponytail: writes append directly and can grow for one backend life.
+    // Start with an empty log after the lifetime lock is released. Move to
+    // bounded rotation if single-run growth becomes a measured problem.
     file.set_len(0)?;
     Ok(file)
 }
@@ -757,10 +722,7 @@ mod tests {
         let log_path = path.with_extension("log");
         assert!(error.to_string().contains("exit status: 42"));
         assert!(error.to_string().contains(&log_path.display().to_string()));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while fs::read_to_string(&log_path).unwrap() != "wrapper failed\n" {
-            pause(deadline).unwrap();
-        }
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "wrapper failed\n");
         assert_eq!(fs::metadata(&log_path).unwrap().mode() & 0o777, 0o600);
 
         assert_lifetime_lock_released(&path);
@@ -806,27 +768,31 @@ mod tests {
     }
 
     #[test]
-    fn backend_log_caps_output_without_stopping_the_backend() {
+    fn next_backend_start_truncates_the_private_append_log() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
         let launcher = home.path().join("backend");
-        fs::write(
-            &launcher,
-            "#!/bin/sh\nset -e\n/bin/dd if=/dev/zero bs=1024 count=2048 2>/dev/null\nprintf 'finished' > completed\n",
-        ).unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let lock = open_start_lock(&path.with_extension("start.lock")).unwrap();
-        lock.try_lock().unwrap();
-        let mut backend =
-            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock, None).unwrap();
-        assert!(backend.wait().unwrap().success());
-        assert_eq!(
-            fs::read(home.path().join("completed")).unwrap(),
-            b"finished"
-        );
-        let metadata = fs::metadata(path.with_extension("log")).unwrap();
-        assert_eq!(metadata.len(), BACKEND_LOG_CAP as u64);
-        assert_eq!(metadata.mode() & 0o777, 0o600);
+        let lease = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        lease.try_lock().unwrap();
+        let log = path.with_extension("log");
+        for message in ["first", "second"] {
+            fs::write(
+                &launcher,
+                format!(
+                    "#!/bin/sh\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut backend =
+                spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lease, None).unwrap();
+            assert!(backend.wait().unwrap().success());
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                format!("{message} stdout\n{message} stderr\n")
+            );
+            assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

@@ -255,11 +255,12 @@ fn passwd_home_with_buffer(initial_size: usize) -> Option<PathBuf> {
         os::unix::ffi::OsStrExt,
     };
 
+    const MAX_BUFFER_SIZE: usize = 1024 * 1024;
     let mut buffer = Vec::new();
     let mut size = initial_size;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    loop {
+    while size <= MAX_BUFFER_SIZE {
         buffer
             .try_reserve_exact(size.checked_sub(buffer.len())?)
             .ok()?;
@@ -292,6 +293,7 @@ fn passwd_home_with_buffer(initial_size: usize) -> Option<PathBuf> {
         let bytes = unsafe { CStr::from_ptr(home) }.to_bytes();
         return (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes)));
     }
+    None
 }
 
 fn path_char(character: char) -> bool {
@@ -399,38 +401,42 @@ fn replace_home(text: &str, home: &str) -> String {
     out
 }
 
-/// Hides account segments at the start of absolute home paths, including
-/// the Darwin /private/Users spelling kept by older redaction output.
+/// Hides the account segment of `/Users/<name>` and `/home/<name>` paths
+/// that no known home covers: `~` where the path starts, `<user>` inside a
+/// longer path (`/private/Users/<user>`).
 fn redact_account_segments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some((at, prefix)) = ["/private/Users/", "/Users/", "/home/"]
-        .iter()
-        .filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
-        .min()
-    {
+    loop {
+        let found = ["/Users/", "/home/"]
+            .iter()
+            .filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
+            .min();
+        let Some((at, prefix)) = found else {
+            break;
+        };
         let name_start = at + prefix.len();
         let name_len = rest[name_start..]
             .find(|character: char| !path_char(character))
             .unwrap_or(rest.len() - name_start);
         let name = &rest[name_start..name_start + name_len];
         let previous = rest[..at].chars().last().or_else(|| out.chars().last());
-        let starts_path =
-            previous.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '=' | ':' | '\'' | '"'));
         out.push_str(&rest[..at]);
-        if !starts_path
-            || name.is_empty()
-            || name == "Shared"
-            || (prefix == "/home/" && name == "linuxbrew")
-        {
+        let system_home = prefix == "/home/"
+            && name == "linuxbrew"
+            && previous.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '=' | ':' | '\'' | '"'));
+        if name.is_empty() || name == "Shared" || name.starts_with('.') || system_home {
             out.push_str(prefix);
-            out.push_str(name);
-        } else if prefix == "/private/Users/" {
-            out.push_str("/private/Users/<user>");
-        } else {
-            out.push('~');
+            rest = &rest[name_start..];
+            continue;
         }
-        rest = &rest[name_start + name_len..];
+        if previous.is_none_or(|previous| !path_char(previous)) {
+            out.push('~');
+        } else {
+            out.push_str(prefix);
+            out.push_str("<user>");
+        }
+        rest = &rest[name_start + name.len()..];
     }
     out.push_str(rest);
     out
@@ -1378,6 +1384,22 @@ binaries = ['ahub']",
                 .text("/store/profile/home/.claude/plugins/x /home/linuxbrew/.linuxbrew/bin/node"),
             "/store/profile/home/.claude/plugins/x /home/linuxbrew/.linuxbrew/bin/node"
         );
+        for (input, expected) in [
+            ("file:///Users/bob/proj", "file://~/proj"),
+            ("--dirs=/tmp,/Users/bob/x", "--dirs=/tmp,~/x"),
+            ("cd /tmp;/home/bob/run", "cd /tmp;~/run"),
+            ("(/home/bob/x)", "(~/x)"),
+            ("x >/home/bob/log", "x >~/log"),
+            (
+                "/System/Volumes/Data/Users/bob/x",
+                "/System/Volumes/Data/Users/<user>/x",
+            ),
+            ("/var/home/bob/x", "/var/home/<user>/x"),
+            ("/var/home/linuxbrew/bin", "/var/home/<user>/bin"),
+            ("/mnt/c/Users/Bob/x", "/mnt/c/Users/<user>/x"),
+        ] {
+            assert_eq!(redactor.text(input), expected);
+        }
         let brew = Redactor::new(&[std::path::PathBuf::from("/home/linuxbrew")]);
         assert_eq!(
             brew.text("/home/linuxbrew/.linuxbrew/bin/node"),
@@ -1389,6 +1411,7 @@ binaries = ['ahub']",
     fn passwd_home_retries_with_a_larger_buffer() {
         let home = super::passwd_home();
         assert_eq!(super::passwd_home_with_buffer(1), home);
+        assert!(super::passwd_home_with_buffer(1024 * 1024 + 1).is_none());
         assert!(home.is_none_or(|path| path.is_absolute()));
     }
 

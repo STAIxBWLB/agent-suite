@@ -1057,7 +1057,9 @@ impl MacosArguments {
                 0,
             )
         };
-        if result != 0 {
+        // XNU may fill an undersized buffer with the tail of the string area.
+        // Treat a full buffer as truncated rather than parsing it as argv.
+        if result != 0 || size >= self.buffer.len() {
             return None;
         }
         parse_procargs2(self.buffer.get(..size)?)
@@ -1070,7 +1072,7 @@ fn parse_procargs2(bytes: &[u8]) -> Option<Vec<String>> {
     let strings = bytes.get(4..)?;
     let exec_end = strings.iter().position(|&byte| byte == 0)?;
     if argc == 0 {
-        return Some(Vec::new());
+        return None;
     }
     // XNU aligns the exec path to the target's pointer size; supported
     // Darwin processes are 64-bit. Stop at that boundary, because an
@@ -1646,6 +1648,9 @@ binaries = ['ahub']",
         assert!(super::parse_procargs2(&truncated).is_none());
         assert!(super::parse_procargs2(&[0; 3]).is_none());
         assert!(super::parse_procargs2(&(-1_i32).to_ne_bytes()).is_none());
+        let mut zero_argc = 0_i32.to_ne_bytes().to_vec();
+        zero_argc.extend_from_slice(b"/bin/sleep\0");
+        assert!(super::parse_procargs2(&zero_argc).is_none());
     }
 
     #[cfg(target_os = "macos")]

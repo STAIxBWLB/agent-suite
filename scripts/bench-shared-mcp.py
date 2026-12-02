@@ -205,11 +205,72 @@ def verify_fallback(binary, cwd, case, suite):
     assert socket_path.read_text() == "non-socket sentinel\n"
 
 
+def wait_for_idle_exit(socket_path, pid):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        # A detached backend can remain as a zombie until its adopter reaps it.
+        exited = not result.stdout.strip() or result.stdout.strip().startswith("Z")
+        if exited and not socket_path.exists():
+            return
+        time.sleep(0.025)
+    raise RuntimeError(f"backend {pid} did not exit and remove its socket after the last session closed")
+
+
+def verify_version_lifetime(binary, cwd, case, suite):
+    def start():
+        env = client_env(case)
+        env["ASUITE_FIXTURE_IDLE_SECONDS"] = str(idle_timeout)
+        client = Client(binary, "shared-fixture", cwd, env, case["mode"])
+        clients.append(client)
+        client.initialize()
+        return client
+
+    def context(client):
+        result = client.context_response(client.context_request())
+        assert result["shared"] is True, (result, client.close())
+        return result
+
+    clients = []
+    idle_timeout = 0.25
+    sockets = suite / "run/mcp/shared-fixture"
+    try:
+        first, last = start(), start()
+        old = context(first)
+        assert old["version"] == "1.0.0" and context(last) == old, old
+        old_path = sockets / "1.0.0.sock"
+        assert old_path.is_socket()
+
+        catalog = suite / "catalog.toml"
+        catalog.write_text(catalog.read_text().replace('pin = "1.0.0"', 'pin = "2.0.0"', 1))
+        subprocess.run([str(binary), "update", "shared-fixture"], check=True, capture_output=True)
+        assert context(first) == old
+        assert context(last) == old
+
+        new = start()
+        current = context(new)
+        current_path = sockets / "2.0.0.sock"
+        assert current["version"] == "2.0.0" and current["pid"] != old["pid"], current
+        assert current_path.is_socket() and old_path.is_socket()
+        first.close()
+        time.sleep(idle_timeout * 2)
+        assert old_path.is_socket() and context(last) == old
+        last.close()
+        wait_for_idle_exit(old_path, old["pid"])
+        assert current_path.is_socket() and context(new) == current
+        new.close()
+        wait_for_idle_exit(current_path, current["pid"])
+    finally:
+        for client in clients:
+            client.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve())
     parser.add_argument("--clients", type=int, default=50)
     parser.add_argument("--fallback", action="store_true")
+    parser.add_argument("--lifetime", action="store_true")
     args = parser.parse_args()
     cases = json.loads(CASES.read_text())
     if args.clients < len(cases):
@@ -230,6 +291,10 @@ def main():
         directories = [root / case["cwd"].lstrip("/") for case in cases]
         for directory in directories:
             directory.mkdir()
+        if args.lifetime:
+            verify_version_lifetime(args.binary, directories[0], cases[0], suite)
+            print("AC4: version-bound sessions and idle backend cleanup passed")
+            return
         socket_path = suite / "run/mcp/shared-fixture/1.0.0.sock"
         report = benchmark(args.binary, directories, cases, args.clients, socket_path, args.fallback)
         if args.fallback:

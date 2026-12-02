@@ -11,7 +11,7 @@ import threading
 import time
 
 
-INFO = {"name": "fixture", "version": "1.0.0"}
+INFO = {"name": "fixture", "version": "FIXTURE_PACKAGE_VERSION"}
 STAT = "io.modelcontextprotocol/"
 
 
@@ -76,11 +76,11 @@ class Session(socketserver.StreamRequestHandler):
             return
         hello = json.loads(raw)
         assert set(hello) == {"v", "tool", "version", "cwd", "env", "pid"}
-        assert hello["v"] == 1 and hello["tool"] == "shared-fixture" and hello["version"] == "1.0.0"
+        assert hello["v"] == 1 and hello["tool"] == "shared-fixture" and hello["version"] == INFO["version"]
         assert Path(hello["cwd"]).is_absolute()
         assert isinstance(hello["env"], dict) and all(type(value) is str for value in hello["env"].values())
         assert type(hello["pid"]) is int and hello["pid"] > 0
-        context = dict(cwd=hello["cwd"], env=hello["env"], pid=os.getpid(), shared=True)
+        context = dict(cwd=hello["cwd"], env=hello["env"], pid=os.getpid(), shared=True, version=INFO["version"])
         exchange(self.rfile, self.wfile, context, self.server.shutdown)
 
 
@@ -90,7 +90,7 @@ class Server(socketserver.ThreadingUnixStreamServer):
     def __init__(self, path, timeout):
         super().__init__(path, Session)
         self.timeout = 0.1
-        self.idle_timeout = min(timeout, 5)
+        self.idle_timeout = min(timeout, float(os.environ.get("ASUITE_FIXTURE_IDLE_SECONDS", "5")))
         self.last_idle = time.monotonic()
         self.active = 0
         self.lock = threading.Lock()
@@ -128,7 +128,7 @@ def main():
     args = parser.parse_args()
     if args.listen is None:
         env = {key: os.environ[key] for key in ["FIXTURE"] if key in os.environ}
-        exchange(sys.stdin.buffer, sys.stdout.buffer, dict(cwd=os.getcwd(), env=env, pid=os.getpid(), shared=False))
+        exchange(sys.stdin.buffer, sys.stdout.buffer, dict(cwd=os.getcwd(), env=env, pid=os.getpid(), shared=False, version=INFO["version"]))
         return
     assert args.idle_exit_ms is not None and args.idle_exit_ms > 0
     server = Server(args.listen, args.idle_exit_ms / 1000)

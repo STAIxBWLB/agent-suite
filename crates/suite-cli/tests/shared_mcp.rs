@@ -116,8 +116,7 @@ mcp = { server = "plain-fixture" }
     if lifetime {
         test.arg("--lifetime");
     } else {
-        let clients = std::env::var("ASUITE_SHARED_BENCH_CLIENTS").unwrap_or_else(|_| "2".into());
-        test.args(["--clients", &clients, "--fallback"]);
+        test.args(["--clients", "50", "--fallback"]);
     }
     let measured = checked(test.output().unwrap());
     print!("{}", String::from_utf8_lossy(&measured.stdout));

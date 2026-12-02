@@ -2,7 +2,7 @@
 """Verify shared MCP sessions and report RSS for concurrent shims plus their backend.
 
 A prepared fixture can be measured directly, or staged using the integration test:
-ASUITE_SHARED_BENCH_CLIENTS=50 cargo test -p suite-cli --test shared_mcp -- --nocapture
+cargo test -p suite-cli --test shared_mcp -- --nocapture
 """
 
 import argparse
@@ -232,7 +232,7 @@ def verify_version_lifetime(binary, cwd, case, suite):
         return result
 
     clients = []
-    idle_timeout = 0.25
+    idle_timeout = 1.0
     sockets = suite / "run/mcp/shared-fixture"
     try:
         first, last = start(), start()
@@ -243,7 +243,11 @@ def verify_version_lifetime(binary, cwd, case, suite):
 
         catalog = suite / "catalog.toml"
         catalog.write_text(catalog.read_text().replace('pin = "1.0.0"', 'pin = "2.0.0"', 1))
-        subprocess.run([str(binary), "update", "shared-fixture"], check=True, capture_output=True)
+        update = subprocess.run(
+            [str(binary), "update", "shared-fixture"], capture_output=True, text=True,
+        )
+        if update.returncode:
+            raise RuntimeError(f"asuite update shared-fixture failed ({update.returncode}): {update.stderr.strip()}")
         assert context(first) == old
         assert context(last) == old
 

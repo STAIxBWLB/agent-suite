@@ -1,5 +1,5 @@
-Fixtures retain name, version and mcp from the indicated tool's manifest --json.
+Fixtures come from the indicated npm package's manifest --json and retain name, version, mcp and instructionBlock.
 
-amem.manifest.json  STAIxBWLB/agent-mem v0.43.0 5e3fb097f440754aa4e0f9f49fb66bf6be270d85
-vmem.manifest.json  STAIxBWLB/vault-mem v0.16.0 19e4b8e8cadf7a5ba8e9842fd24d907656d0068f
-ares.manifest.json  STAIxBWLB/agent-research v0.6.0 1c0f81d49ca88755c0e42f98f12813e78c11ebab
+amem.manifest.json  STAIxBWLB/agent-mem v0.45.0 9d7918e726b1a30542620ba4c2b8f295ec0dd7eb  @staix/agent-mem@0.45.0
+vmem.manifest.json  STAIxBWLB/vault-mem v0.18.0 344dfec95c048106ea9bc3d598feb22c95591a4e  @staix/vault-mem@0.18.0
+ares.manifest.json  STAIxBWLB/agent-research v0.7.0 bed17822a48c87cd6f5771a65c78c20cd0752075  @staix/agent-research@0.7.0

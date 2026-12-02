@@ -123,17 +123,22 @@ mod tests {
 
     #[test]
     fn installed_manifest_shapes_parse() {
-        for (name, data) in [
+        let catalog =
+            crate::catalog::Catalog::parse(include_str!("../../../catalog/v1.toml")).unwrap();
+        for (name, instruction_block, data) in [
             (
                 "amem",
+                "instructions/amem-agents.md",
                 include_bytes!("../../../contracts/fixtures/amem.manifest.json").as_slice(),
             ),
             (
                 "vmem",
+                "vault-instructions.md",
                 include_bytes!("../../../contracts/fixtures/vmem.manifest.json").as_slice(),
             ),
             (
                 "ares",
+                "src/instructions.md",
                 include_bytes!("../../../contracts/fixtures/ares.manifest.json").as_slice(),
             ),
         ] {
@@ -141,6 +146,13 @@ mod tests {
                 .validate(&serde_json::from_slice(data).unwrap())
                 .unwrap();
             let manifest = Manifest::parse(data).unwrap();
+            let tool = catalog.get(name).unwrap();
+            assert_eq!(tool.pin.as_ref(), Some(&manifest.version), "{name}");
+            assert_eq!(
+                manifest.instruction_block.as_deref(),
+                Some(instruction_block),
+                "{name}"
+            );
             let mcp = manifest.mcp.unwrap();
             assert_eq!(mcp.server, name);
             assert!(!mcp.tools.is_empty());

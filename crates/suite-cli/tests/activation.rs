@@ -2436,3 +2436,162 @@ fn named_undo_ignores_an_invalid_receipt_from_another_profile() {
         "{undo}"
     );
 }
+
+#[test]
+fn undo_reports_an_invalid_receipt_once_and_filters_other_profiles() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let config = fixture.home.join(".claude.json");
+    fs::write(&config, b"{}\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    let target = Target {
+        host: "claude".into(),
+        file: config.clone(),
+        name: "fixture".into(),
+    };
+    let receipt = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let mut broken: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    broken["owner"] = Value::Null;
+    fs::write(&receipt, broken.to_string()).unwrap();
+    // Another profile's corrupt receipt (an earlier CODEX_HOME).
+    let other = fixture
+        .store
+        .home()
+        .join("receipts")
+        .join(format!("entry-{}.json", "4".repeat(64)));
+    fs::write(
+        &other,
+        json!({"version": 1, "host": "codex", "file": "/old-codex-home/config.toml", "name": "fixture", "owner": null})
+            .to_string(),
+    )
+    .unwrap();
+    let output = fixture.run(&["sync", "--hosts", "claude,codex", "--undo", "--json"]);
+    assert!(!output.status.success());
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let claude: Vec<_> = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["target"] == "claude" && action["tool"] == "fixture")
+        .collect();
+    assert_eq!(claude.len(), 1, "{actions}");
+    assert_eq!(claude[0]["code"], "invalid-receipt");
+    assert!(
+        actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|action| action["file"] != other.to_str().unwrap()),
+        "{actions}"
+    );
+}
+
+#[test]
+fn undo_skip_lines_never_offer_to_create_a_root() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}, "skills": ["skills/s"]})),
+        |root| {
+            fs::create_dir_all(root.join("skills/s")).unwrap();
+            fs::write(root.join("skills/s/SKILL.md"), "s\n").unwrap();
+        },
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fs::write(fixture.home.join(".claude.json"), b"{}\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    fs::remove_dir_all(fixture.home.join(".claude")).unwrap();
+    // claude is visited for ~/.claude.json; its skills under ~/.claude get
+    // one skipped line.
+    let undo = fixture.checked(&["sync", "--undo", "--json"]);
+    // A default undo names the explicit step for skills outside the root.
+    let pi = find(&undo, "pi", "*");
+    assert!(
+        pi["reason"]
+            .as_str()
+            .unwrap()
+            .contains("asuite sync --hosts pi --undo"),
+        "{pi}"
+    );
+    let console = find(&undo, "console", "*");
+    assert!(
+        console["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("nothing to undo"),
+        "{console}"
+    );
+    let skill = find(&undo, "skill:claude", "*");
+    assert_eq!(skill["change"], "skipped", "{undo}");
+    assert_eq!(skill["code"], "host-not-installed");
+    assert!(!fixture.home.join(".claude").exists());
+    let explicit = fixture.checked(&["sync", "--hosts", "pi", "--undo", "--json"]);
+    let pi = find(&explicit, "pi", "fixture");
+    assert_eq!(pi["code"], "host-not-installed", "{explicit}");
+    assert!(
+        !pi["reason"].as_str().unwrap().contains("--hosts to create"),
+        "{pi}"
+    );
+    assert!(!fixture.home.join(".pi").exists());
+}
+
+#[test]
+fn refresh_warning_for_a_pending_console_apply_names_one_apply_step() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fs::create_dir_all(fixture._temp.path().join("hub/console")).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        fixture.stage_with(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "consolePlugin": {"path": "plugin.js", "api": 1}})),
+            |root| fs::write(root.join("plugin.js"), version).unwrap(),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "console", "--apply", "--json"]);
+    let manifest = fixture
+        ._temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("hub/console/plugins/fixture.json");
+    let target = Target {
+        host: "console".into(),
+        file: manifest.clone(),
+        name: "fixture".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing console receipt");
+    };
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Apply,
+        start: suite_hosts::receipt::image_digest(&stored.before).unwrap(),
+        result: suite_hosts::receipt::image_digest(&stored.after).unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    fs::write(&manifest, "{\"tool\":\"fixture\",\"edited\":1}\n").unwrap();
+    fixture.set_catalog(&tool_catalog("2.0.0"));
+    let updated = fixture.checked(&["update", "fixture", "--json"]);
+    let warning = updated["console_warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("then run asuite sync --hosts console --tools fixture --apply"),
+        "{warning}"
+    );
+    assert!(!warning.contains("then rerun the command"), "{warning}");
+    assert!(
+        !warning.contains("rerun the interrupted command"),
+        "{warning}"
+    );
+    assert_eq!(warning.matches("--apply").count(), 1, "{warning}");
+}

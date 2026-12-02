@@ -131,10 +131,20 @@ pub fn process_table_from(
         group.processes.push(ProcessInfo {
             pid: record.pid,
             ppid: record.ppid,
-            command: record.command.clone(),
-            argv: record.argv.clone(),
+            // The command line is rebuilt from the redacted arguments, so
+            // neither field leaks an address or origin.
+            command: if record.argv.is_empty() {
+                redact_addresses(&record.command)
+            } else {
+                redact_argv(&record.argv).join(" ")
+            },
+            argv: redact_argv(&record.argv),
             rss_bytes: record.rss_bytes,
-            sockets_or_ports: record.sockets_or_ports.clone(),
+            sockets_or_ports: record
+                .sockets_or_ports
+                .iter()
+                .map(|endpoint| redact_addresses(endpoint))
+                .collect(),
         });
     }
     for layer in &mut report.layers {
@@ -190,6 +200,82 @@ fn path_basename(value: &str) -> &str {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(value)
+}
+
+/// Process arguments as `asuite ps --json` reports them: private overlay
+/// and LAN addresses and `--origin` hosts are replaced, so the report can go
+/// into a public issue (AGENTS.md).
+fn redact_argv(argv: &[String]) -> Vec<String> {
+    const REDACTED: &str = "<redacted>";
+    let mut result = Vec::with_capacity(argv.len());
+    let mut origin_value = false;
+    for argument in argv {
+        if origin_value {
+            result.push(REDACTED.to_owned());
+            origin_value = false;
+            continue;
+        }
+        if argument == "--origin" {
+            origin_value = true;
+            result.push(argument.clone());
+            continue;
+        }
+        if argument.starts_with("--origin=") {
+            result.push(format!("--origin={REDACTED}"));
+            continue;
+        }
+        result.push(redact_addresses(argument));
+    }
+    result
+}
+
+/// Replaces private IPv4 addresses (10/8, 172.16/12, 192.168/16, the
+/// 100.64/10 overlay range) and unique-local IPv6 (fc00::/7) inside an
+/// argument.
+fn redact_addresses(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len());
+    let bytes = argument.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let is_part = |byte: u8| byte.is_ascii_hexdigit() || byte == b'.' || byte == b':';
+        if is_part(bytes[index]) && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric()) {
+            let end = (index..bytes.len())
+                .find(|&position| !is_part(bytes[position]))
+                .unwrap_or(bytes.len());
+            let token = &argument[index..end];
+            // A trailing ":port" belongs to the address token for IPv4.
+            let (address, rest) = match token.split_once(':') {
+                Some((host, port)) if host.contains('.') => (host, Some(port)),
+                _ => (token, None),
+            };
+            if private_address(address) {
+                out.push_str("<redacted>");
+                if let Some(port) = rest {
+                    out.push(':');
+                    out.push_str(port);
+                }
+                index = end;
+                continue;
+            }
+            out.push_str(token);
+            index = end;
+            continue;
+        }
+        let character = argument[index..].chars().next().unwrap_or_default();
+        out.push(character);
+        index += character.len_utf8().max(1);
+    }
+    out
+}
+
+fn private_address(token: &str) -> bool {
+    if let Ok(address) = token.parse::<std::net::Ipv4Addr>() {
+        let [a, b, ..] = address.octets();
+        return address.is_private() || (a == 100 && (64..128).contains(&b));
+    }
+    token
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok_and(|address| (address.segments()[0] & 0xfe00) == 0xfc00)
 }
 
 fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
@@ -423,7 +509,10 @@ fn apply_socket_endpoints(
         .flat_map(|layer| &mut layer.processes)
     {
         match endpoints.get(&process.pid) {
-            Some(Ok(names)) => process.sockets_or_ports.clone_from(names),
+            // lsof endpoints name peers (an overlay address included).
+            Some(Ok(names)) => {
+                process.sockets_or_ports = names.iter().map(|name| redact_addresses(name)).collect()
+            }
             Some(Err(error)) => {
                 process.sockets_or_ports = vec!["unknown".into()];
                 report.warnings.push(format!(
@@ -773,6 +862,109 @@ mod tests {
     use super::{ProcessRecord, apply_socket_endpoints, parse_macos_ps_row, process_table_from};
     use std::path::Path;
     use suite_catalog::catalog::Catalog;
+
+    #[test]
+    fn ps_report_redacts_command_and_socket_endpoints() {
+        let catalog = Catalog::parse(
+            "version = 1
+[[tools]]
+id = 'ahub'
+kind = 'npm'
+source = '@staix/agent-hub'
+pin = '0.50.0'
+binaries = ['ahub']",
+        )
+        .unwrap();
+        let records = [fixture_record(
+            20,
+            1,
+            100,
+            &[
+                "acon",
+                "--origin",
+                "http://100.100.1.2:7000",
+                "--listen",
+                "10.0.0.5:7000",
+            ],
+            &["127.0.0.1:7000->100.100.9.9:5555"],
+        )];
+        let mut report = process_table_from(
+            Path::new("/suite"),
+            Path::new("/hub"),
+            &catalog,
+            &records,
+            &[],
+        );
+        let process = report
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.processes)
+            .find(|process| process.pid == 20)
+            .expect("console process classified");
+        assert_eq!(
+            process.command,
+            "acon --origin <redacted> --listen <redacted>:7000"
+        );
+        assert_eq!(
+            process.sockets_or_ports,
+            ["127.0.0.1:7000-><redacted>:5555"]
+        );
+        apply_socket_endpoints(
+            &mut report,
+            [(
+                20,
+                Ok(vec!["[fd00::7]:443".to_owned(), "*:7000".to_owned()]),
+            )]
+            .into(),
+        );
+        let process = report
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.processes)
+            .find(|process| process.pid == 20)
+            .unwrap();
+        assert_eq!(process.sockets_or_ports, ["[<redacted>]:443", "*:7000"]);
+        let json = serde_json::to_string(&report).unwrap();
+        for leaked in ["100.100", "10.0.0.5", "fd00"] {
+            assert!(!json.contains(leaked), "{json}");
+        }
+    }
+
+    #[test]
+    fn ps_arguments_redact_private_addresses_and_origin_hosts() {
+        let argv: Vec<String> = [
+            "acon",
+            "--listen",
+            "100.100.1.2:7000",
+            "--origin",
+            "console.example.internal",
+            "--origin=https://box.example.internal",
+            "http://192.168.1.20:8080/x",
+            "--peer=fd12:3456::1",
+            "--public",
+            "8.8.8.8",
+            "v1.2.3",
+        ]
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+        assert_eq!(
+            super::redact_argv(&argv),
+            [
+                "acon",
+                "--listen",
+                "<redacted>:7000",
+                "--origin",
+                "<redacted>",
+                "--origin=<redacted>",
+                "http://<redacted>:8080/x",
+                "--peer=<redacted>",
+                "--public",
+                "8.8.8.8",
+                "v1.2.3",
+            ]
+        );
+    }
 
     #[test]
     fn inline_code_options_stop_script_detection() {

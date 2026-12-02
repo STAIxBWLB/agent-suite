@@ -78,6 +78,11 @@ pub fn status(
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
     let receipts = owned_receipts(store, &mut findings);
+    // Without readable receipts a drifted entry looks like skew, and a sync
+    // repair cannot succeed: print inspection commands for host states.
+    let receipts_unreadable = findings
+        .iter()
+        .any(|finding| finding.code == "host-receipts-unreadable");
     let console_root = console::root(hub)?;
     let mut tools = Vec::new();
     for tool in &catalog.tools {
@@ -171,7 +176,10 @@ pub fn status(
                     current.is_some(),
                     &target,
                     receipt,
-                    &host_paths,
+                    HostContext {
+                        paths: &host_paths,
+                        receipts_unreadable,
+                    },
                     &mut findings,
                 ) {
                     hosts.push(alignment);
@@ -282,13 +290,18 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
     receipts
 }
 
+struct HostContext<'a> {
+    paths: &'a HostPaths,
+    receipts_unreadable: bool,
+}
+
 fn host_alignment(
     store: &Store,
     tool: &Tool,
     active: bool,
     target: &Target,
     receipt: Option<&(PathBuf, Receipt)>,
-    host_paths: &HostPaths,
+    context: HostContext<'_>,
     findings: &mut Vec<Finding>,
 ) -> Option<Alignment> {
     let file = &target.file;
@@ -370,39 +383,7 @@ fn host_alignment(
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-skew" {
-        let workspace = if target.host == "agy" {
-            TABLE.hosts[&target.host]
-                .files
-                .iter()
-                .filter(|definition| definition.scope == Scope::Project)
-                .find_map(|definition| {
-                    let suffix = Path::new(&definition.path);
-                    if !file.ends_with(suffix) {
-                        return None;
-                    }
-                    suffix
-                        .components()
-                        .try_fold(file.as_path(), |path, _| path.parent())
-                })
-                .map(|workspace| format!(" --workspace {}", shell_quote(workspace)))
-        } else if host_paths
-            .paths
-            .get(&target.host)
-            .is_some_and(|paths| paths.contains(file))
-        {
-            Some(String::new())
-        } else {
-            None
-        };
-        let repair = workspace.map_or_else(
-            || format!("ls -ld -- {}", shell_quote(file)),
-            |workspace| {
-                format!(
-                    "asuite sync --hosts {} --tools {}{workspace} --apply",
-                    target.host, tool.id
-                )
-            },
-        );
+        let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
         findings.push(finding(
             state,
             format!("{} {} entry in {}", tool.id, target.host, file.display()),
@@ -414,6 +395,52 @@ fn host_alignment(
         file: file.clone(),
         state,
     })
+}
+
+/// The repair printed for `host-entry-skew`: a sync that can succeed in the
+/// reported state, else an inspection command.
+fn skew_repair(
+    tool: &str,
+    target: &Target,
+    host_paths: &HostPaths,
+    receipts_unreadable: bool,
+) -> String {
+    let file = &target.file;
+    let workspace = if receipts_unreadable {
+        None
+    } else if target.host == "agy" {
+        TABLE.hosts[&target.host]
+            .files
+            .iter()
+            .filter(|definition| definition.scope == Scope::Project)
+            .find_map(|definition| {
+                let suffix = Path::new(&definition.path);
+                if !file.ends_with(suffix) {
+                    return None;
+                }
+                suffix
+                    .components()
+                    .try_fold(file.as_path(), |path, _| path.parent())
+            })
+            .map(|workspace| format!(" --workspace {}", shell_quote(workspace)))
+    } else if host_paths
+        .paths
+        .get(&target.host)
+        .is_some_and(|paths| paths.contains(file))
+    {
+        Some(String::new())
+    } else {
+        None
+    };
+    workspace.map_or_else(
+        || format!("ls -ld -- {}", shell_quote(file)),
+        |workspace| {
+            format!(
+                "asuite sync --hosts {} --tools {tool}{workspace} --apply",
+                target.host
+            )
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -435,7 +462,17 @@ fn console_alignment(
 ) -> Option<Alignment> {
     let path = root.join(format!("{slot}.json"));
     let module_root = store.version_dir(&tool.id, version);
-    let inspect = || -> Result<Option<&'static str>> {
+    let mut conflict = None;
+    let mut inspect = || -> Result<Option<&'static str>> {
+        if let Some(receipt) =
+            console::pending_undo_conflict(root, &store.home().join("receipts"), slot)?
+        {
+            conflict = Some(receipt);
+            return Ok(Some("console-undo-conflict"));
+        }
+        if console::pending_undo(root, &store.home().join("receipts"), slot)? {
+            return Ok(Some("console-undo-pending"));
+        }
         let package = store.package_dir(&tool.id);
         let owned =
             console::owned_by_package(root, &store.home().join("receipts"), slot, &package)?;
@@ -484,7 +521,29 @@ fn console_alignment(
             "unreadable"
         }
     };
-    if state == "console-tool-slot-mismatch" {
+    if state == "console-undo-conflict"
+        && let Some(receipt) = &conflict
+    {
+        findings.push(finding(
+            state,
+            format!(
+                "Console manifest {} changed during an interrupted undo. Keep a copy if the edit matters, restore the manifest from the before image in receipt {}, then run asuite sync --hosts console --tools {} --undo.",
+                path.display(),
+                receipt.display(),
+                tool.id
+            ),
+            format!("ls -ld -- {} {}", shell_quote(&path), shell_quote(receipt)),
+        ));
+    } else if state == "console-undo-pending" {
+        findings.push(finding(
+            state,
+            format!(
+                "An interrupted undo of console manifest {} is pending. Finish it before applying again.",
+                path.display()
+            ),
+            format!("asuite sync --hosts console --tools {} --undo", tool.id),
+        ));
+    } else if state == "console-tool-slot-mismatch" {
         findings.push(finding(
             state,
             format!(
@@ -519,4 +578,60 @@ fn console_alignment(
 
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(host: &str, file: &str) -> Target {
+        Target {
+            host: host.into(),
+            file: file.into(),
+            name: "fixture".into(),
+        }
+    }
+
+    #[test]
+    fn skew_repair_names_a_runnable_sync_or_an_inspection() {
+        let mut paths = HostPaths::default();
+        paths
+            .paths
+            .insert("kimi".into(), vec![PathBuf::from("/h/.kimi-code/mcp.json")]);
+        let user = target("kimi", "/h/.kimi-code/mcp.json");
+        assert_eq!(
+            skew_repair("fixture", &user, &paths, false),
+            "asuite sync --hosts kimi --tools fixture --apply"
+        );
+        // Unreadable receipts: a sync cannot succeed, so inspect instead.
+        assert_eq!(
+            skew_repair("fixture", &user, &paths, true),
+            "ls -ld -- '/h/.kimi-code/mcp.json'"
+        );
+        // A file outside the resolved paths falls back to inspection.
+        assert_eq!(
+            skew_repair(
+                "fixture",
+                &target("kimi", "/elsewhere/mcp.json"),
+                &paths,
+                false
+            ),
+            "ls -ld -- '/elsewhere/mcp.json'"
+        );
+        let agy = TABLE.hosts["agy"]
+            .files
+            .iter()
+            .find(|definition| definition.scope == Scope::Project)
+            .unwrap();
+        let file = Path::new("/work/it's").join(&agy.path);
+        assert_eq!(
+            skew_repair(
+                "fixture",
+                &target("agy", file.to_str().unwrap()),
+                &paths,
+                false
+            ),
+            "asuite sync --hosts agy --tools fixture --workspace '/work/it'\"'\"'s' --apply"
+        );
+    }
 }

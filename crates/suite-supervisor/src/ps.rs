@@ -213,13 +213,28 @@ fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
                     let (_, tail) = remaining.split_first()?;
                     args = tail;
                 }
-                "-e" | "--eval" | "-p" | "--print" => return None,
+                option if evaluates_code(option) => return None,
                 option if option.starts_with('-') => args = remaining,
                 _ => return Some((argument.as_str(), remaining)),
             }
         }
     }
     Some((executable, args))
+}
+
+/// Whether an interpreter option runs inline code, so the next argument is
+/// not a script: `-e`, `--eval[=..]`, `-p`, `--print[=..]` and short clusters
+/// such as `-pe`.
+fn evaluates_code(option: &str) -> bool {
+    if let Some(long) = option.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        return matches!(name, "eval" | "print");
+    }
+    option.strip_prefix('-').is_some_and(|cluster| {
+        !cluster.is_empty()
+            && cluster.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && cluster.bytes().any(|byte| matches!(byte, b'e' | b'p'))
+    })
 }
 
 fn strip_launch_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
@@ -373,9 +388,8 @@ fn attach_socket_endpoints(report: &mut ProcessReport) {
         pids.iter()
             .map(|pid| {
                 let result = match &names {
-                    Ok(names) => {
-                        linux_process_sockets(*pid, names).map_err(|error| error.to_string())
-                    }
+                    // A process that exited after collection has no endpoints.
+                    Ok(names) => socket_result(linux_process_sockets(*pid, names)),
                     Err(error) => Err(error.to_string()),
                 };
                 (*pid, result)
@@ -451,6 +465,22 @@ fn linux_process_sockets(
     Ok(sockets.into_iter().collect())
 }
 
+/// A process that exited after collection has no endpoints: NotFound is
+/// not a warning.
+#[cfg(any(target_os = "linux", test))]
+fn socket_result(result: std::io::Result<Vec<String>>) -> std::result::Result<Vec<String>, String> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result.map_err(|error| error.to_string()),
+    }
+}
+
+/// Whether a permission-denied PID is reported: own-UID or unknown owner.
+#[cfg(any(target_os = "linux", test))]
+fn report_denied(owner: Option<u32>, own_uid: u32) -> bool {
+    owner.is_none_or(|owner| owner == own_uid)
+}
+
 #[cfg(target_os = "linux")]
 fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
     let mut records = Vec::new();
@@ -469,7 +499,20 @@ fn collect_processes() -> Result<(Vec<ProcessRecord>, Vec<u32>)> {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                denied.push(pid);
+                // hidepid hides other users' processes; stat still names the
+                // owner, so only own-UID PIDs are reported.
+                let owner = {
+                    use std::os::unix::fs::MetadataExt;
+                    match fs::metadata(entry.path()) {
+                        Ok(metadata) => Some(metadata.uid()),
+                        // The process exited between the read and the stat.
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => None,
+                    }
+                };
+                if report_denied(owner, own_uid) {
+                    denied.push(pid);
+                }
             }
             Err(error) => return Err(format!("inspect process {pid}: {error}").into()),
         }
@@ -730,6 +773,62 @@ mod tests {
     use super::{ProcessRecord, apply_socket_endpoints, parse_macos_ps_row, process_table_from};
     use std::path::Path;
     use suite_catalog::catalog::Catalog;
+
+    #[test]
+    fn inline_code_options_stop_script_detection() {
+        for option in [
+            "-e",
+            "--eval",
+            "--eval=1",
+            "-p",
+            "--print",
+            "--print=x",
+            "-pe",
+            "-ep",
+        ] {
+            assert!(super::evaluates_code(option), "{option}");
+            let argv: Vec<String> = ["node", option, "/x/main.ts"]
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect();
+            assert_eq!(super::launch_target(&argv), None, "{option}");
+        }
+        for option in [
+            "--inspect",
+            "--evaluate-later",
+            "-i",
+            "--max-old-space-size=4096",
+        ] {
+            assert!(!super::evaluates_code(option), "{option}");
+        }
+    }
+
+    #[test]
+    fn exited_processes_and_foreign_hidden_pids_are_not_warnings() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            super::socket_result(Err(Error::from(ErrorKind::NotFound))),
+            Ok(Vec::new())
+        );
+        assert!(super::socket_result(Err(Error::from(ErrorKind::PermissionDenied))).is_err());
+        assert!(super::report_denied(Some(501), 501));
+        assert!(super::report_denied(None, 501));
+        assert!(!super::report_denied(Some(0), 501));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_root_matches_the_macos_alias_only_path() {
+        let root = Path::new("/private/var/folders/suite");
+        assert_eq!(
+            super::strip_launch_root(Path::new("/var/folders/suite/bin/x"), root),
+            Some(Path::new("bin/x"))
+        );
+        assert_eq!(
+            super::strip_launch_root(Path::new("/elsewhere/bin/x"), root),
+            None
+        );
+    }
 
     #[test]
     fn macos_ps_skips_nobody_and_keeps_own_uid() {

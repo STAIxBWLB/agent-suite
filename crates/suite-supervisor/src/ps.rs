@@ -60,9 +60,17 @@ pub struct ProcessInfo {
 pub fn process_table(store: &Store, hub_home: &Path, catalog: &Catalog) -> Result<ProcessReport> {
     let inspect = || -> Result<ProcessReport> {
         let (records, denied_pids) = collect_processes()?;
-        let mut report =
-            process_table_from(store.home(), hub_home, catalog, &records, &denied_pids);
-        attach_socket_endpoints(&mut report);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = home.as_deref();
+        let mut report = process_table_from(
+            store.home(),
+            hub_home,
+            catalog,
+            home,
+            &records,
+            &denied_pids,
+        );
+        attach_socket_endpoints(&mut report, home);
         Ok(report)
     };
     inspect().map_err(|error| {
@@ -74,9 +82,11 @@ pub fn process_table_from(
     suite_home: &Path,
     hub_home: &Path,
     catalog: &Catalog,
+    home: Option<&Path>,
     records: &[ProcessRecord],
     denied_pids: &[u32],
 ) -> ProcessReport {
+    let redact = Redactor::new(home);
     let mut report = ProcessReport {
         layers: LAYERS
             .iter()
@@ -134,16 +144,16 @@ pub fn process_table_from(
             // The command line is rebuilt from the redacted arguments, so
             // neither field leaks an address or origin.
             command: if record.argv.is_empty() {
-                redact_addresses(&record.command)
+                redact.text(&record.command)
             } else {
-                redact_argv(&record.argv).join(" ")
+                redact.argv(&record.argv).join(" ")
             },
-            argv: redact_argv(&record.argv),
+            argv: redact.argv(&record.argv),
             rss_bytes: record.rss_bytes,
             sockets_or_ports: record
                 .sockets_or_ports
                 .iter()
-                .map(|endpoint| redact_addresses(endpoint))
+                .map(|endpoint| redact.text(endpoint))
                 .collect(),
         });
     }
@@ -202,31 +212,106 @@ fn path_basename(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-/// Process arguments as `asuite ps --json` reports them: private overlay
-/// and LAN addresses and `--origin` hosts are replaced, so the report can go
-/// into a public issue (AGENTS.md).
-fn redact_argv(argv: &[String]) -> Vec<String> {
-    const REDACTED: &str = "<redacted>";
-    let mut result = Vec::with_capacity(argv.len());
-    let mut origin_value = false;
-    for argument in argv {
-        if origin_value {
-            result.push(REDACTED.to_owned());
-            origin_value = false;
-            continue;
-        }
-        if argument == "--origin" {
-            origin_value = true;
-            result.push(argument.clone());
-            continue;
-        }
-        if argument.starts_with("--origin=") {
-            result.push(format!("--origin={REDACTED}"));
-            continue;
-        }
-        result.push(redact_addresses(argument));
+const REDACTED: &str = "<redacted>";
+
+/// Redacts the output copy of a process row (never the argv used for
+/// classification) so `asuite ps --json` can go into a public issue
+/// (AGENTS.md): private overlay and LAN addresses, `--origin` hosts, the
+/// values of `--host`, `--hostname` and `--public-url` unless they name a
+/// loopback, a wildcard bind or a public IP literal, and the home directory
+/// (shown as `~`, hiding the account name).
+struct Redactor {
+    home: Option<String>,
+}
+
+impl Redactor {
+    fn new(home: Option<&Path>) -> Self {
+        let home = home
+            .and_then(Path::to_str)
+            .map(|home| home.trim_end_matches('/').to_owned())
+            .filter(|home| !home.is_empty());
+        Self { home }
     }
-    result
+
+    /// Free text: a socket endpoint, a command line or a warning.
+    fn text(&self, text: &str) -> String {
+        let text = redact_addresses(text);
+        let Some(home) = &self.home else {
+            return text;
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(found) = rest.find(home.as_str()) {
+            let after = &rest[found + home.len()..];
+            let bounded = after
+                .chars()
+                .next()
+                .is_none_or(|next| !(next.is_alphanumeric() || "._-".contains(next)));
+            out.push_str(&rest[..found]);
+            out.push_str(if bounded { "~" } else { home });
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn argv(&self, argv: &[String]) -> Vec<String> {
+        let mut result = Vec::with_capacity(argv.len());
+        let mut pending: Option<&str> = None;
+        for argument in argv {
+            if let Some(option) = pending.take() {
+                result.push(if option == "--origin" || !host_value_is_public(argument) {
+                    REDACTED.to_owned()
+                } else {
+                    self.text(argument)
+                });
+                continue;
+            }
+            if let Some(option) = HOST_OPTIONS.iter().find(|option| argument == *option) {
+                pending = Some(option);
+                result.push(argument.clone());
+                continue;
+            }
+            if let Some((option, value)) = argument.split_once('=')
+                && HOST_OPTIONS.contains(&option)
+            {
+                result.push(if option == "--origin" || !host_value_is_public(value) {
+                    format!("{option}={REDACTED}")
+                } else {
+                    format!("{option}={}", self.text(value))
+                });
+                continue;
+            }
+            result.push(self.text(argument));
+        }
+        result
+    }
+}
+
+const HOST_OPTIONS: [&str; 4] = ["--origin", "--host", "--hostname", "--public-url"];
+
+/// Whether a `--host`, `--hostname` or `--public-url` value may stay: a
+/// loopback, a wildcard bind or a public IP literal. A hostname is redacted.
+fn host_value_is_public(value: &str) -> bool {
+    let authority = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else if authority.matches(':').count() == 1 {
+        authority.split(':').next().unwrap_or_default()
+    } else {
+        authority
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(address) => address.is_loopback() || address.is_unspecified() || !private_address(host),
+        Err(_) => false,
+    }
 }
 
 /// Replaces private IPv4 addresses (10/8, 172.16/12, 192.168/16, the
@@ -273,9 +358,13 @@ fn private_address(token: &str) -> bool {
         let [a, b, ..] = address.octets();
         return address.is_private() || (a == 100 && (64..128).contains(&b));
     }
-    token
-        .parse::<std::net::Ipv6Addr>()
-        .is_ok_and(|address| (address.segments()[0] & 0xfe00) == 0xfc00)
+    token.parse::<std::net::Ipv6Addr>().is_ok_and(|address| {
+        // An IPv4-mapped address (::ffff:10.0.0.5) hides a private IPv4.
+        address
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| private_address(&mapped.to_string()))
+            || (address.segments()[0] & 0xfe00) == 0xfc00
+    })
 }
 
 fn launch_target(argv: &[String]) -> Option<(&str, &[String])> {
@@ -462,7 +551,7 @@ fn normalize(path: &Path) -> PathBuf {
     }
 }
 
-fn attach_socket_endpoints(report: &mut ProcessReport) {
+fn attach_socket_endpoints(report: &mut ProcessReport, home: Option<&Path>) {
     let pids = report
         .layers
         .iter()
@@ -496,13 +585,15 @@ fn attach_socket_endpoints(report: &mut ProcessReport) {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    apply_socket_endpoints(report, endpoints);
+    apply_socket_endpoints(report, home, endpoints);
 }
 
 fn apply_socket_endpoints(
     report: &mut ProcessReport,
+    home: Option<&Path>,
     endpoints: BTreeMap<u32, std::result::Result<Vec<String>, String>>,
 ) {
+    let redact = Redactor::new(home);
     for process in report
         .layers
         .iter_mut()
@@ -511,13 +602,15 @@ fn apply_socket_endpoints(
         match endpoints.get(&process.pid) {
             // lsof endpoints name peers (an overlay address included).
             Some(Ok(names)) => {
-                process.sockets_or_ports = names.iter().map(|name| redact_addresses(name)).collect()
+                process.sockets_or_ports = names.iter().map(|name| redact.text(name)).collect()
             }
             Some(Err(error)) => {
                 process.sockets_or_ports = vec!["unknown".into()];
+                // lsof stderr can name addresses and home paths.
                 report.warnings.push(format!(
-                    "Process {}: socket endpoints unknown: {error}",
-                    process.pid
+                    "Process {}: socket endpoints unknown: {}",
+                    process.pid,
+                    redact.text(error)
                 ));
             }
             None => {}
@@ -892,6 +985,7 @@ binaries = ['ahub']",
             Path::new("/suite"),
             Path::new("/hub"),
             &catalog,
+            None,
             &records,
             &[],
         );
@@ -911,6 +1005,7 @@ binaries = ['ahub']",
         );
         apply_socket_endpoints(
             &mut report,
+            None,
             [(
                 20,
                 Ok(vec!["[fd00::7]:443".to_owned(), "*:7000".to_owned()]),
@@ -949,7 +1044,7 @@ binaries = ['ahub']",
         .map(|value| (*value).to_owned())
         .collect();
         assert_eq!(
-            super::redact_argv(&argv),
+            super::Redactor::new(None).argv(&argv),
             [
                 "acon",
                 "--listen",
@@ -963,6 +1058,103 @@ binaries = ['ahub']",
                 "8.8.8.8",
                 "v1.2.3",
             ]
+        );
+    }
+
+    #[test]
+    fn ps_report_hides_home_account_and_hostnames() {
+        let catalog = Catalog::parse(
+            "version = 1
+[[tools]]
+id = 'ahub'
+kind = 'npm'
+source = '@staix/agent-hub'
+pin = '0.50.0'
+binaries = ['ahub']",
+        )
+        .unwrap();
+        let home = Path::new("/home/fixture-user");
+        let records = [fixture_record(
+            20,
+            1,
+            100,
+            &[
+                "acon",
+                "--config",
+                "/home/fixture-user/.config/acon.toml",
+                "--host",
+                "box.example.internal",
+                "--hostname=gw.example.internal",
+                "--public-url",
+                "https://console.example.internal:8443/x",
+                "--public-url=http://[::ffff:10.0.0.5]:80/",
+                "--host=127.0.0.1",
+                "--hostname",
+                "0.0.0.0",
+                "--host=::",
+                "--public-url=http://8.8.8.8:80/",
+                "v1.2.3",
+            ],
+            &["/home/fixture-user/.agenthub/hub.sock"],
+        )];
+        let mut report = process_table_from(
+            Path::new("/suite"),
+            Path::new("/hub"),
+            &catalog,
+            Some(home),
+            &records,
+            &[],
+        );
+        apply_socket_endpoints(
+            &mut report,
+            Some(home),
+            [(
+                20,
+                Err("lsof: /home/fixture-user/x: ::ffff:100.64.1.2".into()),
+            )]
+            .into(),
+        );
+        let process = report
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.processes)
+            .find(|process| process.pid == 20)
+            .expect("console process classified");
+        assert_eq!(
+            process.argv,
+            [
+                "acon",
+                "--config",
+                "~/.config/acon.toml",
+                "--host",
+                "<redacted>",
+                "--hostname=<redacted>",
+                "--public-url",
+                "<redacted>",
+                "--public-url=<redacted>",
+                "--host=127.0.0.1",
+                "--hostname",
+                "0.0.0.0",
+                "--host=::",
+                "--public-url=http://8.8.8.8:80/",
+                "v1.2.3",
+            ]
+        );
+        assert_eq!(
+            report.warnings,
+            ["Process 20: socket endpoints unknown: lsof: ~/x: <redacted>"]
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        for leaked in ["fixture-user", "example.internal", "10.0.0.5", "100.64"] {
+            assert!(!json.contains(leaked), "{json}");
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_is_redacted_when_private() {
+        assert_eq!(
+            super::redact_addresses("::ffff:10.0.0.5 ::ffff:100.64.0.1 ::ffff:8.8.8.8"),
+            "<redacted> <redacted> ::ffff:8.8.8.8"
         );
     }
 
@@ -1124,8 +1316,13 @@ pin = '0.50.0'
 binaries = ['ahub']",
         )
         .unwrap();
-        let mut report = process_table_from(Path::new("/suite"), &hub, &catalog, &records, &[]);
-        apply_socket_endpoints(&mut report, [(10, Err("permission denied".into()))].into());
+        let mut report =
+            process_table_from(Path::new("/suite"), &hub, &catalog, None, &records, &[]);
+        apply_socket_endpoints(
+            &mut report,
+            None,
+            [(10, Err("permission denied".into()))].into(),
+        );
         for (layer, pid, rss) in [(0, 10, 100), (1, 11, 200), (4, 12, 300), (5, 13, 400)] {
             let layer = &report.layers[layer];
             assert_eq!(
@@ -1330,6 +1527,7 @@ binaries = ["amem"]
             Path::new("/suite"),
             Path::new("/hub"),
             &catalog,
+            None,
             &records,
             &[99],
         );

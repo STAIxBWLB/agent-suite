@@ -1,13 +1,13 @@
 use crate::{
     hello::hello_frame,
     peercred::{effective_uid, peer_uid},
-    socket::{path_error, prepare_socket_path},
+    socket::{path_error, prepare_socket_path, validate_socket_path},
 };
 use std::{
     fs::{self, File, Metadata, OpenOptions, TryLockError},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -16,7 +16,7 @@ use std::{
         },
     },
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -40,28 +40,52 @@ pub fn connect_or_start(
     backend: &Path,
     env_allowlist: &[String],
     idle_timeout: Duration,
+    shim_lease: BorrowedFd<'_>,
 ) -> io::Result<UnixStream> {
     let deadline = Instant::now() + START_TIMEOUT;
     let try_shared = || {
         let path = prepare_socket_path(&std::path::absolute(suite_home)?, tool, version)?;
         let mut handshake = hello_frame(tool, version, env_allowlist)?;
         handshake.extend_from_slice(HELLO_PROBE);
-        let mut stream = connect_or_launch(&path, backend, env_allowlist, idle_timeout, deadline)?;
-        stream.set_nonblocking(true).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("enable nonblocking hello probe: {error}"),
-            )
-        })?;
-        send_handshake(&mut stream, &handshake, deadline)?;
-        confirm_hello(&mut stream, deadline)?;
-        stream.set_nonblocking(false).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("restore blocking shared relay: {error}"),
-            )
-        })?;
-        Ok(stream)
+        loop {
+            let mut stream = connect_or_launch(
+                &path,
+                backend,
+                env_allowlist,
+                idle_timeout,
+                Some(shim_lease),
+                deadline,
+            )?;
+            stream.set_nonblocking(true).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("enable nonblocking hello probe: {error}"),
+                )
+            })?;
+            let confirmed = send_handshake(&mut stream, &handshake, deadline)
+                .and_then(|()| confirm_hello(&mut stream, deadline));
+            if let Err(error) = confirmed {
+                // No host frames have been sent. The previous backend may
+                // have exited between connect and its hello reply.
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                ) && pause(deadline).is_ok()
+                {
+                    continue;
+                }
+                return Err(error);
+            }
+            stream.set_nonblocking(false).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("restore blocking shared relay: {error}"),
+                )
+            })?;
+            return Ok(stream);
+        }
     };
     try_shared().map_err(|error| {
         path_error(
@@ -78,6 +102,7 @@ fn connect_or_launch(
     backend: &Path,
     env_allowlist: &[String],
     idle_timeout: Duration,
+    shim_lease: Option<BorrowedFd<'_>>,
     deadline: Instant,
 ) -> io::Result<UnixStream> {
     if let Connection::Ready(stream) = connect_existing(path, deadline)? {
@@ -100,7 +125,8 @@ fn connect_or_launch(
         }
     }
 
-    let lock = open_start_lock(&path.with_extension("start.lock"))?;
+    let lock_path = path.with_extension("start.lock");
+    let lock = open_start_lock(&lock_path)?;
     loop {
         if let Connection::Ready(stream) = connect_existing(path, deadline)? {
             return Ok(stream);
@@ -109,13 +135,22 @@ fn connect_or_launch(
             Ok(()) => break,
             Err(TryLockError::WouldBlock) => {
                 if let Some(pid) = departed_backend(&lock)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "shared backend PID {pid} exited but {} is still held; retry after the process that inherited its lock exits",
-                            path.with_extension("start.lock").display()
-                        ),
-                    ));
+                    // Exit and descriptor closure can race the PID check.
+                    match lock.try_lock() {
+                        Ok(()) => break,
+                        Err(TryLockError::WouldBlock) => {
+                            let command_path =
+                                lock_path.display().to_string().replace('\'', "'\"'\"'");
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                format!(
+                                    "shared backend PID {pid} exited but {} is still held; run lsof -- '{command_path}' to identify the holder, then retry after it exits",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                        Err(TryLockError::Error(error)) => return Err(error),
+                    }
                 }
                 pause(deadline)?;
             }
@@ -144,26 +179,58 @@ fn connect_or_launch(
     }
 
     remaining(deadline)?;
-    let child = spawn_backend(path, backend, env_allowlist, idle_timeout, &lock)?;
+    let log_path = path.with_extension("log");
+    let child = spawn_backend(
+        path,
+        backend,
+        env_allowlist,
+        idle_timeout,
+        &lock,
+        shim_lease,
+    )
+    .map_err(|error| {
+        path_error(
+            error,
+            "start shared backend for",
+            path,
+            &format!(
+                "inspect the backend log at {} and retry",
+                log_path.display()
+            ),
+        )
+    })?;
     let pid = child.id();
     let mut child = StartingChild(Some(child));
     record_backend(&lock, pid)?;
     loop {
-        if let Some(status) = child
-            .0
-            .as_mut()
-            .expect("starting child is present")
-            .try_wait()?
-        {
+        if child.exited()? {
+            let status = child.cancel().map_or_else(
+                || "exit status unavailable".into(),
+                |status| status.to_string(),
+            );
             return Err(io::Error::other(format!(
-                "shared backend exited during startup: {status}"
+                "shared backend exited during startup: {status}; inspect {}",
+                log_path.display()
             )));
         }
-        if let Connection::Ready(stream) = connect_existing(path, deadline)? {
+        let startup_error = |error| {
+            path_error(
+                error,
+                "wait for shared backend on",
+                path,
+                &format!(
+                    "inspect the backend log at {} and retry",
+                    log_path.display()
+                ),
+            )
+        };
+        if let Connection::Ready(stream) =
+            connect_existing(path, deadline).map_err(startup_error)?
+        {
             child.detach()?;
             return Ok(stream);
         }
-        pause(deadline)?;
+        pause(deadline).map_err(startup_error)?;
     }
 }
 
@@ -194,6 +261,48 @@ fn departed_backend(lock: &File) -> io::Result<Option<libc::pid_t>> {
 struct StartingChild(Option<Child>);
 
 impl StartingChild {
+    fn exited(&self) -> io::Result<bool> {
+        let child = self.0.as_ref().expect("starting child is present");
+        // SAFETY: zeros are valid in siginfo_t, and waitid writes the result
+        // when this child has exited. WNOWAIT keeps its PID reserved for
+        // group cleanup even when a wrapper has already exited.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: the PID identifies our child and info is writable.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        // SAFETY: waitid succeeded, and si_pid is zero if the child is still alive.
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+
+    fn cancel(&mut self) -> Option<ExitStatus> {
+        let mut child = self.0.take()?;
+        let killed = libc::pid_t::try_from(child.id())
+            .ok()
+            .filter(|pgid| *pgid > 0)
+            .is_some_and(|pgid| {
+                // SAFETY: spawn_backend placed this unreaped child in its
+                // own process group. Negative PID addresses just that group.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) == 0 }
+            });
+        if !killed && child.kill().is_err() {
+            return child.try_wait().ok().flatten();
+        }
+        child.wait().ok()
+    }
+
     fn detach(mut self) -> io::Result<()> {
         // If thread creation fails, the captured guard kills and reaps the child.
         // Otherwise the shim reaps it when the backend exits normally.
@@ -210,10 +319,7 @@ impl StartingChild {
 
 impl Drop for StartingChild {
     fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-        }
-        self.reap();
+        self.cancel();
     }
 }
 
@@ -223,6 +329,7 @@ fn spawn_backend(
     env_allowlist: &[String],
     idle_timeout: Duration,
     lifetime_lock: &File,
+    shim_lease: Option<BorrowedFd<'_>>,
 ) -> io::Result<Child> {
     let backend = fs::canonicalize(backend)?;
     let cwd = backend.parent().ok_or_else(|| {
@@ -231,6 +338,7 @@ fn spawn_backend(
             "shared backend has no package directory",
         )
     })?;
+    let log = open_backend_log(&path.with_extension("log"))?;
     let mut command = Command::new(&backend);
     command
         .arg("mcp")
@@ -240,8 +348,8 @@ fn spawn_backend(
         .arg(idle_timeout.as_millis().to_string())
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(log.try_clone()?)
+        .stderr(log);
     for name in env_allowlist {
         // Keep PATH available to the launcher, including env-based shebangs.
         if name != "PATH" {
@@ -249,13 +357,19 @@ fn spawn_backend(
         }
     }
     let lock_fd = lifetime_lock.as_raw_fd();
+    let lease_fd = shim_lease.map(|lease| lease.as_raw_fd());
     // Keep the same locked file description alive in the backend. Contending
     // shims can connect while it runs, but a full backlog cannot authorize unlinking.
     // SAFETY: setsid and fcntl are async-signal-safe; the borrowed file
-    // keeps lock_fd open in the parent through spawn.
+    // keeps lock_fd open in the parent through spawn, as does shim_lease.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = lease_fd
+                && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            {
                 return Err(io::Error::last_os_error());
             }
             if libc::fcntl(lock_fd, libc::F_SETFD, 0) < 0 {
@@ -265,6 +379,33 @@ fn spawn_backend(
         });
     }
     command.spawn()
+}
+
+fn open_backend_log(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "shared backend log {} must be a private regular file owned by the suite user with no other links; check its ownership and permissions",
+                path.display()
+            ),
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 fn open_start_lock(path: &Path) -> io::Result<File> {
@@ -469,16 +610,8 @@ fn confirm_hello(stream: &mut UnixStream, deadline: Instant) -> io::Result<()> {
 fn connect_bounded(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     // SAFETY: sockaddr_un is a plain C struct for which zeroes are valid.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    validate_socket_path(path)?;
     let bytes = path.as_os_str().as_bytes();
-    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Unix socket path {} is too long or contains NUL; shorten AGENT_SUITE_HOME",
-                path.display()
-            ),
-        ));
-    }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (output, byte) in address.sun_path.iter_mut().zip(bytes) {
         *output = *byte as libc::c_char;
@@ -554,6 +687,43 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn startup_failure_kills_wrapper_descendants_and_preserves_private_log() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
+        let launcher = home.path().join("backend");
+        fs::write(
+            &launcher,
+            "#!/bin/sh\n/bin/sleep 30 &\nprintf 'wrapper failed\\n' >&2\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = connect_or_launch(
+            &path,
+            &launcher,
+            &[],
+            Duration::from_secs(1),
+            None,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        let log_path = path.with_extension("log");
+        assert!(error.to_string().contains("exit status: 42"));
+        assert!(error.to_string().contains(&log_path.display().to_string()));
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "wrapper failed\n");
+        assert_eq!(fs::metadata(&log_path).unwrap().mode() & 0o777, 0o600);
+
+        let contender = open_start_lock(&path.with_extension("start.lock")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match contender.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => pause(deadline).unwrap(),
+                Err(error) => panic!("retake lifetime lock: {error}"),
+            }
+        }
+    }
+
+    #[test]
     fn shared_backend_starts_in_its_own_process_group_and_session() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let launcher = home.path().join("backend");
@@ -567,6 +737,7 @@ mod tests {
             &[],
             Duration::from_secs(1),
             &lock,
+            None,
         )
         .unwrap();
         let pid = libc::pid_t::try_from(child.id()).unwrap();
@@ -607,6 +778,7 @@ mod tests {
             &[],
             Duration::from_secs(1),
             &lock,
+            None,
         )
         .unwrap();
         assert!(child.wait().unwrap().success());
@@ -632,7 +804,7 @@ mod tests {
         fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
         let backend = StartingChild(Some(
-            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock).unwrap(),
+            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock, None).unwrap(),
         ));
         drop(lock);
         let contender = open_start_lock(&path.with_extension("start.lock")).unwrap();
@@ -666,6 +838,7 @@ mod tests {
             &home.path().join("missing-backend"),
             &[],
             Duration::from_secs(1),
+            None,
             Instant::now() + Duration::from_millis(100),
         )
         .unwrap_err();
@@ -698,6 +871,7 @@ mod tests {
                 &home.path().join("missing-backend"),
                 &[],
                 Duration::from_secs(1),
+                None,
                 Instant::now() + Duration::from_secs(1),
             )
         };
@@ -733,7 +907,7 @@ mod tests {
         fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
         let holder = StartingChild(Some(
-            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock).unwrap(),
+            spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock, None).unwrap(),
         ));
         let mut exited = Command::new("/bin/sh")
             .args(["-c", "exit 0"])
@@ -749,11 +923,13 @@ mod tests {
             &home.path().join("missing-backend"),
             &[],
             Duration::from_secs(1),
+            None,
             Instant::now() + Duration::from_secs(1),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(error.to_string().contains(&format!("PID {pid} exited")));
+        assert!(error.to_string().contains("run lsof --"));
         assert!(!path.exists());
         drop(holder);
         open_start_lock(&path.with_extension("start.lock"))
@@ -773,6 +949,7 @@ mod tests {
             &home.path().join("missing-backend"),
             &[],
             Duration::from_secs(1),
+            None,
             Instant::now() + Duration::from_millis(30),
         )
         .unwrap_err();

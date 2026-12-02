@@ -2,6 +2,7 @@ use super::Context;
 use semver::Version;
 use std::{
     collections::BTreeMap,
+    os::fd::AsFd,
     time::{Duration, Instant},
 };
 use suite_catalog::{Result, activate, catalog::Catalog, process, snapshot, store::Store};
@@ -30,7 +31,7 @@ pub(super) fn run(
     let locked = store.lock()?;
     let version = activate::pointer(store, id, "current")?
         .ok_or_else(|| format!("{id} has no active version; run asuite install {id}"))?;
-    let _lease = process::lease(&locked, id, &version)?;
+    let lease = process::lease(&locked, id, &version)?;
     drop(locked);
     let pinned = pin_started.map(|_| Instant::now());
     let (backend, shared_env) =
@@ -87,6 +88,7 @@ pub(super) fn run(
                 &backend.program,
                 &env_allowlist,
                 Duration::from_secs(600),
+                lease.as_fd(),
             )
         })
     } else {

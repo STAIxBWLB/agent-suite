@@ -2,6 +2,7 @@ use crate::peercred::{effective_uid, peer_uid};
 use std::{
     fs, io,
     os::unix::{
+        ffi::OsStrExt,
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
@@ -124,6 +125,12 @@ pub fn prepare_socket_path(suite_home: &Path, tool: &str, version: &str) -> io::
             ));
         }
     }
+    let path = suite_home
+        .join("run")
+        .join("mcp")
+        .join(tool)
+        .join(format!("{version}.sock"));
+    validate_socket_path(&path)?;
     let uid = effective_uid();
     let metadata = fs::metadata(suite_home).map_err(|error| {
         path_error(
@@ -160,7 +167,23 @@ pub fn prepare_socket_path(suite_home: &Path, tool: &str, version: &str) -> io::
         ensure_private_directory(&directory, uid)?;
     }
 
-    Ok(directory.join(format!("{version}.sock")))
+    Ok(path)
+}
+
+pub(crate) fn validate_socket_path(path: &Path) -> io::Result<()> {
+    // SAFETY: sockaddr_un is a plain C struct for which zero is valid.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path {} is too long or contains NUL; shorten AGENT_SUITE_HOME",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
@@ -269,6 +292,13 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains(&socket.display().to_string()));
         assert!(error.to_string().contains("shorten AGENT_SUITE_HOME"));
+        assert!(!home.path().join("run").exists());
+        let long_home = home.path().join("d".repeat(140));
+        fs::create_dir(&long_home).unwrap();
+        let error = prepare_socket_path(&long_home, "fixture", "1.0.0").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("shorten AGENT_SUITE_HOME"));
+        assert!(!long_home.join("run").exists());
     }
 
     #[test]

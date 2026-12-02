@@ -2283,3 +2283,77 @@ fn default_undo_does_not_recreate_a_removed_config_root() {
     );
     assert!(!root.exists());
 }
+
+#[test]
+fn undo_ignores_receipts_from_another_profile_of_a_rootless_host() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    // R1: ~/.claude.json from a run without CLAUDE_CONFIG_DIR.
+    fs::write(fixture.home.join(".claude.json"), b"{}\n").unwrap();
+    fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    // R2: D/.claude.json with CLAUDE_CONFIG_DIR=D.
+    let profile = fixture.home.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let with_profile = |args: &[&str]| {
+        fixture
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let applied = with_profile(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(profile.join(".claude.json").exists());
+    fs::remove_dir_all(&profile).unwrap();
+    let undo = with_profile(&["sync", "--undo", "--json"]);
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stdout)
+    );
+    let actions: Value = serde_json::from_slice(&undo.stdout).unwrap();
+    assert_eq!(
+        find(&actions, "claude", "*")["code"],
+        "host-not-installed",
+        "{actions}"
+    );
+    assert!(!profile.exists());
+}
+
+#[test]
+fn named_tools_undo_refuses_an_invalid_receipt_of_a_selected_tool() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    let receipts = fixture.store.home().join("receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let invalid = receipts.join(format!("entry-{}.json", "2".repeat(64)));
+    fs::write(
+        &invalid,
+        json!({"version": 1, "host": "pi", "file": fixture.home.join(".pi/agent/mcp.json"), "name": "fixture", "owner": null})
+            .to_string(),
+    )
+    .unwrap();
+    let output = fixture.run(&["sync", "--tools", "fixture", "--undo", "--json"]);
+    assert!(!output.status.success());
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let action = find(&actions, "pi", "fixture");
+    assert_eq!(action["code"], "invalid-receipt", "{actions}");
+    assert_eq!(action["file"], invalid.to_str().unwrap());
+}

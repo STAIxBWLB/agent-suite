@@ -276,10 +276,9 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             && owned.is_none()
             && let Some(dir) = directory
         {
+            // A failed scan refuses any undo: it decides which hosts are skipped.
             let scan = scan_owned_receipts(dir).unwrap_or_else(|error| {
-                if walk {
-                    actions.push(Action::new("receipts", "*").refused(error.as_ref()));
-                }
+                actions.push(Action::new("receipts", "*").refused(error.as_ref()));
                 OwnedReceipts::default()
             });
             if walk {
@@ -300,16 +299,41 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             .roots
             .get(host)
             .and_then(|roots| roots.current.first());
-        let reachable =
-            |file: &Path| root.is_none_or(|root| !file.starts_with(root)) && file.exists();
+        // Only the host's resolved current or legacy files count, so a
+        // receipt left from another profile never makes the undo visit.
+        let host_files: Vec<&PathBuf> = paths
+            .paths
+            .get(host)
+            .into_iter()
+            .chain(paths.legacy_paths.get(host))
+            .flatten()
+            .collect();
+        let reachable = |file: &Path| {
+            host_files.iter().any(|known| known.as_path() == file)
+                && root.is_none_or(|root| !file.starts_with(root))
+                && file.exists()
+        };
+        let selected =
+            |name: &str| walk || placements.values().any(|(_, mcp, _)| mcp.server == name);
+        // A named --tools undo refuses on an invalid receipt of a selected tool.
+        if options.undo
+            && !walk
+            && let Some(scan) = owned.as_ref()
+        {
+            for (name, file, error) in scan.invalid.get(host).into_iter().flatten() {
+                if selected(name) {
+                    let mut action = Action::new(host, name).refused(error.as_ref());
+                    action.file = Some(file.clone());
+                    actions.push(action);
+                }
+            }
+        }
+        let root_missing = root.is_some_and(|root| missing(root).unwrap_or(false));
         let owned_here = owned.as_ref().is_some_and(|scan| {
             scan.receipts.iter().any(|receipt| {
                 receipt.target.host == host
                     && reachable(&receipt.target.file)
-                    && (walk
-                        || placements
-                            .values()
-                            .any(|(_, mcp, _)| mcp.server == receipt.target.name))
+                    && selected(&receipt.target.name)
             })
         });
         let undo_visits = options.undo && owned_here;
@@ -334,7 +358,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     actions.push(action);
                     // A skipped host still reports its invalid receipts.
                     if walk && let Some(scan) = owned.as_ref() {
-                        for (file, error) in scan.invalid.get(host).into_iter().flatten() {
+                        for (_, file, error) in scan.invalid.get(host).into_iter().flatten() {
                             let mut action = Action::new(host, "*").refused(error.as_ref());
                             action.file = Some(file.clone());
                             actions.push(action);
@@ -380,7 +404,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                         );
                     }
                     (Some(_), Some(scan)) => {
-                        for (file, error) in scan.invalid.get(host).into_iter().flatten() {
+                        for (_, file, error) in scan.invalid.get(host).into_iter().flatten() {
                             let mut action = Action::new(host, "*").refused(error.as_ref());
                             action.file = Some(file.clone());
                             actions.push(action);
@@ -423,6 +447,18 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             for (_, (label, server)) in ordered {
                 let mut action = Action::new(host, &label);
                 action.file = first_file.clone();
+                // Never undo against a file under a missing root: the config
+                // lock would recreate it.
+                if root_missing
+                    && let (Some(root), Some(file)) = (root, first_file.as_ref())
+                    && file.starts_with(root)
+                {
+                    actions.push(action.skipped(
+                        "host-not-installed",
+                        format!("config root {} does not exist", root.display()),
+                    ));
+                    continue;
+                }
                 let result = directory
                     .ok_or_else(|| suite_path_error(&paths))
                     .and_then(|dir| undo_entry(&paths, host, &server, dir, Some(OWNER)))
@@ -462,6 +498,11 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 Err(error) => action = action.refused(error.as_ref()),
             }
             actions.push(action);
+        }
+        // Skill roots live under the config root; an undo visiting a rootless
+        // host only for an external file leaves them alone.
+        if options.undo && root_missing {
+            continue;
         }
         match skill_actions(
             context,
@@ -509,7 +550,7 @@ struct OwnedReceipts {
     /// Owned entry receipts that read_receipt accepted.
     receipts: Vec<suite_hosts::receipt::Receipt>,
     /// Invalid receipts whose target names a host, by that host.
-    invalid: BTreeMap<String, Vec<(PathBuf, Error)>>,
+    invalid: BTreeMap<String, Vec<(String, PathBuf, Error)>>,
     /// Receipts without a readable target, reported once outside any host.
     unattributed: Vec<(PathBuf, Error)>,
 }
@@ -659,11 +700,11 @@ fn scan_owned_receipts(directory: &Path) -> Result<OwnedReceipts> {
                 scan.receipts.push(receipt);
             }
             Ok(_) => {}
-            Err(error) => scan
-                .invalid
-                .entry(target.host.clone())
-                .or_default()
-                .push((path.clone(), invalid_receipt(&path, error))),
+            Err(error) => scan.invalid.entry(target.host.clone()).or_default().push((
+                target.name.clone(),
+                path.clone(),
+                invalid_receipt(&path, error),
+            )),
         }
     }
     Ok(scan)
@@ -1018,8 +1059,12 @@ pub(super) fn refresh_console(
                 .downcast_ref::<Refusal>()
                 .is_some_and(|refusal| refusal.code == "pending-operation");
             warnings.push(if pending {
-                // An apply would refuse too; the reason names the recovery.
-                format!("{}: {error}", file.display())
+                // An apply would refuse too; the reason names the recovery,
+                // and the refresh is redone with an explicit console apply.
+                format!(
+                    "{}: {error}; after that, run asuite sync --hosts console --tools {id} --apply",
+                    file.display()
+                )
             } else {
                 format!("{}: {error}; run asuite sync --hosts console --tools {id} to review, then add --apply to repair", file.display())
             });

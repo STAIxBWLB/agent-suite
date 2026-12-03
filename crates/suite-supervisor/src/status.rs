@@ -323,6 +323,11 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
             if !TABLE.hosts.contains_key(&target.host) {
                 return Ok(None);
             }
+            // Sync reads and clears only the target's own path; a copy
+            // elsewhere would report a sync that never completes.
+            if receipt::receipt_path(&directory, &target)? != path {
+                return Err("receipt is not at the path for its target".into());
+            }
             Ok(receipt::read_receipt(&path, &target)?
                 .1
                 .filter(|receipt| receipt.owner.as_deref() == Some("asuite")))
@@ -560,9 +565,14 @@ fn pending_finding(state: &'static str, label: &str, path: &Path, receipt: &Rece
         Some(Operation::Undo) => "asuite sync --undo",
         _ => "asuite sync --apply",
     };
+    let rerun = if command == "asuite sync --undo" {
+        "Rerun it with its original host and tool selection"
+    } else {
+        "Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent)"
+    };
     let detail = if state == "host-entry-pending" {
         format!(
-            "{label} {} entry in {file} has an interrupted {command} pending in its receipt. Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent) before syncing again.",
+            "{label} {} entry in {file} has an interrupted {command} pending in its receipt. {rerun} before syncing again.",
             target.host
         )
     } else {

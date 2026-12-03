@@ -1528,6 +1528,17 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
     let (image, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
     suite_hosts::receipt::write_receipt(&path, &image, Some(&clean)).unwrap();
 
+    // A copy of the pending receipt under another name is not the target's
+    // receipt: it is reported invalid and does not hold the entry pending.
+    let copy = fixture.store.home().join("receipts/entry-copy.json");
+    let (missing, _) = suite_hosts::receipt::read_receipt(&copy, &target).unwrap();
+    suite_hosts::receipt::write_receipt(&copy, &missing, Some(&stored)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+    assert!(code(&status, "host-receipt-invalid").is_some());
+    assert!(code(&status, "host-entry-pending").is_none());
+    fs::remove_file(&copy).unwrap();
+
     // A journal under a name no active manifest uses (renamed by an update)
     // is still reported.
     let old = Target {

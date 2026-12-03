@@ -65,7 +65,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                 "hint",
             );
         }
-        for alignment in tool.hosts.iter().chain(tool.console.iter()) {
+        for alignment in tool.hosts.iter().chain(&tool.skills).chain(&tool.console) {
             human.note(
                 &format!(
                     "{}  {}  {}",

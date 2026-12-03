@@ -206,6 +206,14 @@ fn identify(path: &Path, metadata: &fs::Metadata) -> Result<Link> {
 }
 
 fn inspect(path: &Path, owned: Option<&Link>) -> Result<Option<Link>> {
+    inspect_for_plan(path, owned, None)
+}
+
+fn inspect_for_plan(
+    path: &Path,
+    owned: Option<&Link>,
+    handover: Option<(&str, &str)>,
+) -> Result<Option<Link>> {
     if path.file_name().is_some_and(|name| name == ".system") {
         return Err(refuse(
             "system-reserved-skill",
@@ -241,13 +249,15 @@ fn inspect(path: &Path, owned: Option<&Link>) -> Result<Option<Link>> {
                     .strip_prefix('.')
                     .and_then(|name| name.strip_suffix("-skill.json"))
                     .unwrap_or(marker);
-                return Err(refuse(
-                    "skill-tool-marker",
-                    path,
-                    format!(
+                let reason = match handover {
+                    Some((tool, instructions)) if tool == owner => {
+                        format!("{owner} installed this skill; to hand it over, {instructions}")
+                    }
+                    _ => format!(
                         "{owner} installed this skill; to hand it over, remove it with {owner}'s own undo, then rerun asuite sync"
                     ),
-                ));
+                };
+                return Err(refuse("skill-tool-marker", path, reason));
             }
         }
     }
@@ -269,11 +279,36 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
         .collect()
 }
 
+/// Check an owned link without planning a write or touching a marker directory.
+pub fn is_aligned(target: &Target<'_>, source: &Path) -> Result<bool> {
+    let (file, receipt_path) = target_paths(target)?;
+    let (_, receipt) = read(&receipt_path, target.host, target.name)?;
+    let Some(receipt) = receipt.filter(|receipt| receipt.pending.is_none()) else {
+        return Ok(false);
+    };
+    if receipt.installed.target_path != file
+        || receipt.installed.link != relative(target.root, source)
+    {
+        return Ok(false);
+    }
+    Ok(inspect(&file, Some(&receipt.installed))?.is_some())
+}
+
 pub fn plan(target: &Target<'_>, source: &Path) -> Result<Plan> {
     plan_link(target, source, source)
 }
 
 pub fn plan_link(target: &Target<'_>, source: &Path, physical_source: &Path) -> Result<Plan> {
+    plan_link_with_handover(target, source, physical_source, None)
+}
+
+/// Supply rendered handover guidance for the matching tool's marker only.
+pub fn plan_link_with_handover(
+    target: &Target<'_>,
+    source: &Path,
+    physical_source: &Path,
+    handover: Option<(&str, &str)>,
+) -> Result<Plan> {
     let (file, receipt_path) = target_paths(target)?;
     let (journal, existing) = read(&receipt_path, target.host, target.name)?;
     if !plain_absolute(source)
@@ -318,7 +353,7 @@ pub fn plan_link(target: &Target<'_>, source: &Path, physical_source: &Path) -> 
         }
         if previous.is_some() { "replace" } else { "add" }
     } else {
-        match inspect(&file, previous)? {
+        match inspect_for_plan(&file, previous, handover)? {
             None => "add",
             Some(prior) if prior.link == link => "unchanged",
             Some(_) => "replace",

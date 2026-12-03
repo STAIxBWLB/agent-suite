@@ -78,6 +78,15 @@ impl Store {
         self.package_dir(id).join(version.to_string())
     }
 
+    pub fn current_asset_path(&self, tool: &Tool, relative: &Path) -> PathBuf {
+        let current = self.package_dir(&tool.id).join("current");
+        match tool.kind {
+            Kind::Npm => current.join("node_modules").join(&tool.source),
+            Kind::Release => current,
+        }
+        .join(relative)
+    }
+
     pub fn package_asset(
         &self,
         tool: &Tool,

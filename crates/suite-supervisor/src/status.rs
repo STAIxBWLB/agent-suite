@@ -19,8 +19,9 @@ use suite_hosts::{
     console,
     entry::{inspect_entry, pending_resumable, plan_entry},
     hosts::{Scope, TABLE},
-    paths::{HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths},
+    paths::{HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths, resolve_skill_roots},
     receipt::{self, Operation, Receipt, Target},
+    skills,
 };
 
 #[derive(Serialize)]
@@ -37,6 +38,8 @@ pub struct ToolStatus {
     pub previous: Option<Version>,
     pub running: Vec<LiveProcess>,
     pub hosts: Vec<Alignment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Alignment>,
     pub console: Option<Alignment>,
 }
 
@@ -78,6 +81,7 @@ pub fn status(
         }
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
+    let skill_roots = std::cell::OnceCell::new();
     let receipts = owned_receipts(store, &mut findings);
     // A write to a file with an interrupted sync breaks that sync's resume.
     let pending_files: BTreeSet<_> = receipts
@@ -239,6 +243,23 @@ pub fn status(
                 &mut findings,
             )
         });
+        let skills = current
+            .as_ref()
+            .zip(
+                manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.skills.as_deref()),
+            )
+            .filter(|(_, assets)| !assets.is_empty())
+            .and_then(|(version, assets)| {
+                let roots = skill_roots
+                    .get_or_init(|| {
+                        resolve_skill_roots(environment, &ResolveOptions::default()).ok()
+                    })
+                    .as_ref()?;
+                Some(skill_alignment(store, tool, version, assets, &roots.roots))
+            })
+            .unwrap_or_default();
         tools.push(ToolStatus {
             id: id.into(),
             installed,
@@ -246,6 +267,7 @@ pub fn status(
             previous,
             running,
             hosts,
+            skills,
             console,
         });
     }
@@ -271,6 +293,51 @@ pub fn status(
         }
     }
     Ok(Status { tools, findings })
+}
+
+fn skill_alignment(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+    assets: &[String],
+    roots: &BTreeMap<String, Vec<PathBuf>>,
+) -> Vec<Alignment> {
+    let directory = store.home().join("receipts");
+    let mut aligned = Vec::new();
+    for asset in assets {
+        let asset = Path::new(asset);
+        let Some(name) = asset.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let source = store.current_asset_path(tool, asset);
+        if store
+            .package_asset(tool, version, asset)
+            .ok()
+            .zip(source.canonicalize().ok())
+            .is_none_or(|(physical, current)| physical != current || !physical.is_dir())
+        {
+            continue;
+        }
+        for (host, locations) in roots {
+            let Some(root) = locations.first() else {
+                continue;
+            };
+            let target = skills::Target {
+                host,
+                root,
+                name,
+                receipt_dir: &directory,
+            };
+            if skills::is_aligned(&target, &source).unwrap_or(false) {
+                aligned.push(Alignment {
+                    target: format!("skill:{host}"),
+                    file: root.join(name),
+                    state: "aligned",
+                });
+            }
+        }
+    }
+    aligned
 }
 
 fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, Receipt)> {

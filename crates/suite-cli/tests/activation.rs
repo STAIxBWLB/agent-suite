@@ -2000,6 +2000,249 @@ fn packaged_skill_links_follow_current_through_updates_and_gc() {
     }
 }
 
+fn vmem_skill_fixture() -> Fixture {
+    let catalog = Catalog::parse(include_str!("../../../catalog/v1.toml")).unwrap();
+    let tool = catalog.get("vmem").unwrap();
+    assert!(tool.skills.is_empty());
+    for id in ["ahub", "amem", "arev"] {
+        assert!(catalog.get(id).unwrap().skill_handover.is_none());
+    }
+    let template = tool.skill_handover.as_ref().unwrap();
+    let fixture = Fixture::new(&format!(
+        "{}skill_handover = {template:?}\n",
+        tool_catalog("1.1.0").replace("fixture", "vmem")
+    ));
+    fixture.stage("vmem", "1.0.0", "exit 0", None);
+    fixture.stage_with(
+        "vmem",
+        "1.1.0",
+        "exit 0",
+        Some(json!({
+            "version": "1.1.0",
+            "skills": ["skills/vault-sync", "skills/vault-graph"]
+        })),
+        |root| {
+            for skill in ["vault-sync", "vault-graph"] {
+                let directory = root.join("skills").join(skill);
+                fs::create_dir_all(&directory).unwrap();
+                fs::write(directory.join("SKILL.md"), "fixture skill").unwrap();
+            }
+        },
+    );
+    fixture
+}
+
+#[test]
+fn vmem_manifest_skills_are_linked_and_aligned_on_the_nine_skill_hosts() {
+    use suite_hosts::{
+        hosts::{Scope, TABLE},
+        paths::{
+            Environment, HostEnvironment, ResolveOptions, resolve_host_paths, resolve_skill_roots,
+        },
+    };
+
+    let fixture = vmem_skill_fixture();
+    let workspace = fixture.home.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let environment = HostEnvironment {
+        home: &fixture.home,
+        variables: &Environment::default(),
+    };
+    let options = ResolveOptions {
+        workspace: Some(&workspace),
+        scopes: &[Scope::User, Scope::Project],
+        ..ResolveOptions::default()
+    };
+    let paths = resolve_host_paths(&environment, &options).unwrap();
+    let roots = resolve_skill_roots(&environment, &ResolveOptions::default()).unwrap();
+    let hosts = [
+        "agy", "claude", "codex", "gemini", "jcode", "kimi", "opencode", "pi", "qwen",
+    ];
+    assert_eq!(
+        TABLE.skills.keys().map(String::as_str).collect::<Vec<_>>(),
+        hosts
+    );
+    for host in hosts {
+        fs::create_dir_all(&paths.roots[host].current[0]).unwrap();
+    }
+    let args = [
+        "sync",
+        "--tools",
+        "vmem",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--apply",
+        "--json",
+    ];
+
+    fixture.checked(&["install", "vmem", "--version", "1.0.0", "--json"]);
+    let legacy = fixture.checked(&args);
+    assert!(
+        legacy
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| !row["target"].as_str().unwrap().starts_with("skill:"))
+    );
+
+    fixture.checked(&["install", "vmem", "--json"]);
+    let applied = fixture.checked(&args);
+    let output = fixture.checked(&["status", "--json"]);
+    let vmem = output["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["id"] == "vmem")
+        .unwrap();
+    let aligned = vmem["skills"].as_array().unwrap();
+    assert_eq!(aligned.len(), hosts.len() * 2);
+    for host in hosts {
+        let target = format!("skill:{host}");
+        for name in ["vault-sync", "vault-graph"] {
+            let file = roots.roots[host][0].join(name);
+            assert_eq!(find(&applied, &target, name)["change"], "add");
+            assert!(file.is_symlink());
+            assert!(aligned.iter().any(|row| row["target"] == target
+                && row["file"] == json!(file)
+                && row["state"] == "aligned"));
+        }
+    }
+}
+
+#[test]
+fn vmem_skill_handover_names_the_owner_command_and_undo_preserves_copies() {
+    let fixture = vmem_skill_fixture();
+    fixture.checked(&["install", "vmem", "--json"]);
+    let owned = fixture.home.join(".codex/skills/vault-sync");
+    let foreign = fixture.home.join(".claude/skills/vault-sync");
+    for (directory, marker) in [(&owned, ".vmem-skill.json"), (&foreign, ".amem-skill.json")] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join(marker), "{}").unwrap();
+        fs::write(directory.join("SKILL.md"), "owner copy").unwrap();
+    }
+    let sync = [
+        "sync",
+        "--hosts",
+        "claude,codex",
+        "--tools",
+        "vmem",
+        "--json",
+    ];
+    let before = home_snapshot(&fixture.home);
+    let preview = fixture.checked(&sync);
+    assert_eq!(home_snapshot(&fixture.home), before);
+    let applied = fixture.checked(&[sync.as_slice(), &["--apply"]].concat());
+    for output in [&preview, &applied] {
+        let vmem = find(output, "skill:codex", "vault-sync");
+        assert_eq!(vmem["change"], "skipped");
+        assert_eq!(vmem["code"], "skill-tool-marker");
+        let reason = vmem["reason"].as_str().unwrap();
+        assert!(reason.contains("vmem setup codex --undo"));
+        assert!(reason.contains("asuite sync --tools vmem --apply"));
+        let amem = find(output, "skill:claude", "vault-sync");
+        assert_eq!(amem["change"], "skipped");
+        assert_eq!(
+            amem["reason"],
+            "amem installed this skill; to hand it over, remove it with amem's own undo, then rerun asuite sync"
+        );
+    }
+    for directory in [&owned, &foreign] {
+        assert_eq!(
+            fs::read_to_string(directory.join("SKILL.md")).unwrap(),
+            "owner copy"
+        );
+        assert!(!directory.is_symlink());
+    }
+    // Simulate the owning tool's removal inside the fixture.
+    fs::remove_file(owned.join(".vmem-skill.json")).unwrap();
+    fs::remove_file(owned.join("SKILL.md")).unwrap();
+    fs::remove_dir(&owned).unwrap();
+    let applied = fixture.checked(&[sync.as_slice(), &["--apply"]].concat());
+    assert_eq!(find(&applied, "skill:codex", "vault-sync")["change"], "add");
+    assert!(owned.is_symlink());
+    fixture.checked(&[sync.as_slice(), &["--undo"]].concat());
+    assert!(!owned.exists());
+    assert!(!fixture.home.join(".claude/skills/vault-graph").exists());
+    assert!(!fixture.home.join(".codex/skills/vault-graph").exists());
+    assert_eq!(
+        fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
+        "owner copy"
+    );
+    assert!(foreign.join(".amem-skill.json").is_file());
+}
+
+#[test]
+fn vmem_handover_groups_reasons_and_names_the_canonical_agy_workspace() {
+    let fixture = vmem_skill_fixture();
+    fixture.checked(&["install", "vmem", "--json"]);
+    let workspace = fixture.home.join("project with spaces");
+    fs::create_dir(&workspace).unwrap();
+    let alias = fixture._temp.path().join("project-link");
+    symlink(&workspace, &alias).unwrap();
+    for (root, marker) in [
+        (".gemini/antigravity-cli/skills", ".vmem-skill.json"),
+        (".codex/skills", ".vmem-skill.json"),
+        (".claude/skills", ".ahub-skill.json"),
+    ] {
+        for skill in ["vault-sync", "vault-graph"] {
+            let directory = fixture.home.join(root).join(skill);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join(marker), "{}").unwrap();
+        }
+    }
+    let args = [
+        "sync",
+        "--hosts",
+        "agy,claude,codex",
+        "--tools",
+        "vmem",
+        "--workspace",
+        alias.to_str().unwrap(),
+    ];
+    let preview = fixture.checked(&[args.as_slice(), &["--json"]].concat());
+    let follow_up = format!(
+        "asuite sync --tools vmem --apply --workspace '{}'",
+        workspace.canonicalize().unwrap().display(),
+    );
+    let agy = find(&preview, "skill:agy", "vault-sync");
+    assert!(agy["reason"].as_str().unwrap().contains(&follow_up));
+    let text = fixture.run(&args);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for expected in [
+        "skipped skill-tool-marker (6)",
+        "ahub installed this skill",
+        "vmem setup codex --undo",
+        "vmem setup agy --undo",
+        &follow_up,
+    ] {
+        assert_eq!(text.matches(expected).count(), 1, "{expected}: {text}");
+    }
+    for host in ["agy", "claude", "codex"] {
+        for name in ["vault-sync", "vault-graph"] {
+            assert!(text.contains(&format!("skill:{host} {name}")), "{text}");
+        }
+    }
+
+    let target = fixture
+        .home
+        .join(".gemini/antigravity-cli/skills/vault-sync");
+    fs::remove_file(target.join(".vmem-skill.json")).unwrap();
+    fs::remove_dir(&target).unwrap();
+    fs::create_dir(workspace.join(".agents")).unwrap();
+    let repaired = fixture.checked(&[
+        "sync",
+        "--tools",
+        "vmem",
+        "--apply",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(find(&repaired, "skill:agy", "vault-sync")["change"], "add");
+    assert!(target.is_symlink());
+}
+
 #[test]
 fn skill_sync_links_packaged_skills_and_preserves_unmanaged_directories() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));

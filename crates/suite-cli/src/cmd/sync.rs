@@ -1424,8 +1424,34 @@ fn skill_actions(
                 .push((tool, &current[id], asset));
         }
     }
+    // A skill root that is (or sits under) a symlink belongs to another
+    // manager: skip its rows instead of refusing them as unsafe-path on
+    // every run. Every other refusal stays a refusal.
+    let candidate = match roots.refusals.first() {
+        Some(refusal) if refusal.code == "unsafe-path" => refusal.file.as_deref(),
+        Some(_) => None,
+        // The root resolves, but linking under it would be refused later.
+        None => roots
+            .roots
+            .get(host)
+            .and_then(|roots| roots.first())
+            .map(PathBuf::as_path),
+    };
+    let linked = candidate.and_then(|file| linked_skill_root(file, environment.home));
     for (name, providers) in placements {
         let mut action = Action::new(&format!("skill:{host}"), &name);
+        if let Some((link, target)) = &linked {
+            action.file = Some(link.clone());
+            actions.push(action.skipped(
+                "skill-root-linked",
+                format!(
+                    "{}: skill root links to {}, which another manager owns; sync does not write through the link and leaves it alone",
+                    link.display(),
+                    target.display()
+                ),
+            ));
+            continue;
+        }
         // Only a refusal from planning is a hand-over; one from apply (for
         // example a recovery race) stays a refusal so its journal is seen.
         let mut planning_refused = false;
@@ -1500,6 +1526,19 @@ fn skill_actions(
         actions.push(action);
     }
     Ok(actions)
+}
+
+/// The first symlink at `file` or among its ancestors below `home`, with
+/// the link's target. Reads link metadata only and never follows the link.
+fn linked_skill_root(file: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut path = file;
+    while path != home && path.starts_with(home) {
+        if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Some((path.to_path_buf(), std::fs::read_link(path).ok()?));
+        }
+        path = path.parent()?;
+    }
+    None
 }
 
 #[cfg(test)]

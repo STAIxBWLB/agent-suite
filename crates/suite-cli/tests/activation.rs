@@ -3860,7 +3860,7 @@ fn sync_output_fixture() -> Fixture {
         fs::create_dir_all(&unmanaged).unwrap();
         fs::write(unmanaged.join("SKILL.md"), "mine\n").unwrap();
     }
-    // qwen: the skill root is a symlink.
+    // qwen: the skill root links to another manager's tree.
     let elsewhere = fixture.home.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     fs::create_dir_all(fixture.home.join(".qwen")).unwrap();
@@ -3906,7 +3906,7 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
             "gemini fixture add -",
             "skill:gemini fixture-review refused unmanaged-skill-target",
             "qwen fixture add -",
-            "skill:qwen fixture-review refused unsafe-path",
+            "skill:qwen fixture-review skipped skill-root-linked",
         ]
         .map(String::from)
         .to_vec(),
@@ -3927,7 +3927,7 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(ok, "{preview}");
     assert_eq!(
         headers(&preview),
-        ["claude", "gemini", "qwen", "refused", "refused", "Summary"]
+        ["claude", "gemini", "qwen", "refused", "skipped", "Summary"]
     );
     // A host with nothing to change is one line, not a section.
     assert!(
@@ -3960,7 +3960,8 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
         "{preview}"
     );
     assert!(
-        preview.ends_with("  Preview: 3 to add; 3 refused. Rerun with --apply to write.\n"),
+        preview
+            .ends_with("  Preview: 3 to add; 2 refused, 1 skipped. Rerun with --apply to write.\n"),
         "{preview}"
     );
 
@@ -3977,13 +3978,13 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(applied.contains("  mcp fixture added\n"), "{applied}");
     assert!(!applied.contains("will "), "{applied}");
     assert!(
-        applied.ends_with("  Applied: 3 added; 3 refused.\n"),
+        applied.ends_with("  Applied: 3 added; 2 refused, 1 skipped.\n"),
         "{applied}"
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains(
-            "3 sync targets refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
+            "2 sync targets refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
         ),
         "{stderr}"
     );
@@ -3993,13 +3994,13 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(!output.status.success());
     let again = String::from_utf8(output.stdout).unwrap();
     assert!(
-        again.ends_with("  Applied: no changes; 3 refused.\n"),
+        again.ends_with("  Applied: no changes; 2 refused, 1 skipped.\n"),
         "{again}"
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains(
-            "3 sync targets refused the requested action; no other changes were written."
+            "2 sync targets refused the requested action; no other changes were written."
         ),
         "{stderr}"
     );
@@ -4008,7 +4009,10 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(output.status.success());
     let undone = String::from_utf8(output.stdout).unwrap();
     assert!(undone.contains("  mcp fixture removed\n"), "{undone}");
-    assert!(undone.ends_with("  Undone: 5 removed.\n"), "{undone}");
+    assert!(
+        undone.ends_with("  Undone: 5 removed; 1 skipped.\n"),
+        "{undone}"
+    );
 
     // Undo of a replaced foreign entry restores its before image.
     fs::remove_dir_all(fixture.home.join(".gemini/skills/fixture-review")).unwrap();
@@ -4030,4 +4034,102 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
         "{restored}"
     );
     assert!(!restored.contains("will "), "{restored}");
+}
+
+fn linked_skill_fixture() -> Fixture {
+    let fixture = Fixture::new(&format!(
+        "{}mcp = {{ server = \"fixture\" }}\nskills = [\"skills/fixture-review\"]\n",
+        tool_catalog("1.0.0")
+    ));
+    fixture.stage_with(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version": "1.0.0", "mcp": {"server": "fixture"}})),
+        |root| {
+            let skill = root.join("skills/fixture-review");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), "---\nname: fixture-review\n---\n").unwrap();
+        },
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture
+}
+
+#[test]
+fn linked_skill_root_is_skipped_and_never_written_through() {
+    let fixture = linked_skill_fixture();
+    // Another manager owns the tree the Qwen skill root links to.
+    let managed = fixture._temp.path().join("other-manager/skills");
+    fs::create_dir_all(managed.join("theirs")).unwrap();
+    fs::write(managed.join("theirs/SKILL.md"), "theirs\n").unwrap();
+    fs::create_dir_all(fixture.home.join(".qwen")).unwrap();
+    let link = fixture.home.join(".qwen/skills");
+    symlink(&managed, &link).unwrap();
+    let before = home_snapshot(&managed);
+
+    let check = |rows: &Value| {
+        let skill = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"] == "skill:qwen")
+            .unwrap_or_else(|| panic!("{rows}"));
+        assert_eq!(skill["change"], "skipped", "{skill}");
+        assert_eq!(skill["code"], "skill-root-linked", "{skill}");
+        assert_eq!(skill["file"], json!(link), "{skill}");
+        let reason = skill["reason"].as_str().unwrap();
+        assert!(reason.contains(managed.to_str().unwrap()), "{reason}");
+        assert!(reason.contains("does not write through"), "{reason}");
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["change"] != "refused"),
+            "{rows}"
+        );
+    };
+    let qwen = ["sync", "--hosts", "qwen", "--json"];
+    check(&fixture.checked(&qwen));
+    let applied = fixture.checked(&[&qwen[..], &["--apply"]].concat());
+    check(&applied);
+    let mcp = applied
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target"] == "qwen")
+        .unwrap();
+    assert_eq!(mcp["change"], "add", "{applied}");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), managed);
+    assert_eq!(home_snapshot(&managed), before);
+
+    check(&fixture.checked(&[&qwen[..], &["--undo"]].concat()));
+    assert_eq!(fs::read_link(&link).unwrap(), managed);
+    assert_eq!(home_snapshot(&managed), before);
+}
+
+#[test]
+fn symlinked_host_config_file_is_still_refused() {
+    let fixture = linked_skill_fixture();
+    let real = fixture._temp.path().join("real-claude.json");
+    fs::write(&real, "{}\n").unwrap();
+    symlink(&real, fixture.home.join(".claude.json")).unwrap();
+    let output = fixture.run(&["sync", "--hosts", "claude", "--apply", "--json"]);
+    assert!(!output.status.success());
+    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mcp = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target"] == "claude")
+        .unwrap();
+    assert_eq!(mcp["change"], "refused", "{rows}");
+    assert_eq!(mcp["code"], "unsafe-path", "{rows}");
+    assert_eq!(fs::read(&real).unwrap(), b"{}\n");
 }

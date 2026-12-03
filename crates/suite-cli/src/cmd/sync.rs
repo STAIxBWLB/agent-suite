@@ -43,6 +43,9 @@ pub(super) struct Options {
     undo: bool,
     #[arg(long)]
     json: bool,
+    /// Also list unchanged entries in human output.
+    #[arg(long)]
+    verbose: bool,
 }
 
 #[derive(Serialize)]
@@ -600,9 +603,32 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     }
     drop(store_lock);
     mcp_shim::capture(context, &capture);
-    print_actions(&actions, options.json)?;
-    if (options.apply || options.undo) && actions.iter().any(|action| action.change == "refused") {
-        return Err("one or more sync targets refused the requested action".into());
+    let mode = if options.undo {
+        Mode::Undo
+    } else if options.apply {
+        Mode::Apply
+    } else {
+        Mode::Preview
+    };
+    print_actions(&actions, mode, options.verbose, options.json, Some(&home))?;
+    let refused = actions
+        .iter()
+        .filter(|action| action.change == "refused")
+        .count();
+    if mode != Mode::Preview && refused > 0 {
+        let targets = if refused == 1 { "target" } else { "targets" };
+        let written = actions
+            .iter()
+            .any(|action| !matches!(action.change.as_str(), "refused" | "skipped" | "unchanged"));
+        let others = if written {
+            "the other changes were written"
+        } else {
+            "no other changes were written"
+        };
+        return Err(format!(
+            "{refused} sync {targets} refused the requested action; {others}. Resolve each refusal listed above, then rerun the same asuite sync command"
+        )
+        .into());
     }
     Ok(())
 }
@@ -817,29 +843,253 @@ pub(super) fn select<'a>(
     Ok(selected)
 }
 
-fn print_actions(actions: &[Action], json: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Preview,
+    Apply,
+    Undo,
+}
+
+/// The change named in the tense of the mode: future for a preview, past
+/// once written.
+fn tense(mode: Mode, change: &str) -> String {
+    let past = match change {
+        "add" => "added",
+        "replace" => "replaced",
+        "remove" | "removed" => "removed",
+        "restored" => "restored",
+        other => return other.into(),
+    };
+    match mode {
+        Mode::Preview if matches!(change, "add" | "replace" | "remove") => format!("will {change}"),
+        _ => past.into(),
+    }
+}
+
+/// `path` with the home directory shown as `~`.
+fn tilde(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// The file a host header names: the config file, or for console rows
+/// (each a different manifest) their plugins directory.
+fn config_label(action: &Action, home: Option<&Path>) -> Option<String> {
+    let file = action.file.as_deref()?;
+    if action.target == "console" {
+        file.parent()
+            .map(|directory| format!("{}/", tilde(directory, home)))
+    } else {
+        Some(tilde(file, home))
+    }
+}
+
+fn host_of(target: &str) -> &str {
+    target.strip_prefix("skill:").unwrap_or(target)
+}
+
+/// Rows within a host: MCP entries, then skills, then console manifests.
+fn kind_of(target: &str) -> (u8, &'static str) {
+    if target.starts_with("skill:") {
+        (1, "skill")
+    } else if target == "console" {
+        (2, "console")
+    } else {
+        (0, "mcp")
+    }
+}
+
+fn print_actions(
+    actions: &[Action],
+    mode: Mode,
+    verbose: bool,
+    json: bool,
+    home: Option<&Path>,
+) -> Result<()> {
     if json {
         return write_json(&actions);
     }
     let (mut report, color) = report();
-    report.section("Host sync", Some(&actions.len().to_string()));
+    let mut hosts: Vec<&str> = Vec::new();
     for action in actions {
-        let file = action
-            .file
-            .as_deref()
-            .map_or_else(String::new, |file| format!(" {}", file.display()));
-        let detail = action
-            .reason
-            .as_deref()
-            .map_or_else(String::new, |reason| format!(" ({reason})"));
-        report.note(
-            &format!(
-                "{} {} {}{file}{detail}",
-                action.target, action.tool, action.change
-            ),
-            "value",
-        );
+        let host = host_of(&action.target);
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
     }
+    for host in hosts {
+        let mut rows: Vec<&Action> = actions
+            .iter()
+            .filter(|action| host_of(&action.target) == host)
+            .collect();
+        rows.sort_by_key(|action| kind_of(&action.target).0);
+        let unchanged = rows
+            .iter()
+            .filter(|action| action.change == "unchanged")
+            .count();
+        let shown: Vec<&&Action> = rows
+            .iter()
+            .filter(|action| {
+                !matches!(action.change.as_str(), "refused" | "skipped")
+                    && (verbose || action.change != "unchanged")
+            })
+            .collect();
+        let config = rows
+            .iter()
+            .find(|action| kind_of(&action.target).0 != 1)
+            .and_then(|action| config_label(action, home));
+        let mut detail = Vec::new();
+        if let Some(config) = &config {
+            detail.push(config.clone());
+        }
+        if unchanged > 0 {
+            detail.push(format!("{unchanged} unchanged"));
+        }
+        if shown.is_empty() {
+            // Nothing to list: one line for the host.
+            let mut line = vec![host.to_owned()];
+            line.extend(detail);
+            report.line(&line.join("  "));
+            continue;
+        }
+        report.section(host, Some(&detail.join(", ")));
+        for action in shown {
+            let (_, kind) = kind_of(&action.target);
+            let mut text = format!("{kind} {} {}", action.tool, tense(mode, &action.change));
+            if kind == "skill"
+                && let Some(file) = &action.file
+            {
+                text.push_str(&format!(" {}", tilde(file, home)));
+            }
+            let role = if action.change == "unchanged" {
+                "hint"
+            } else {
+                "value"
+            };
+            report.note(&text, role);
+        }
+    }
+
+    // One block per refusal or skip code (or per reason when there is no
+    // code), with the shared text once and each target's own path.
+    let mut blocks: Vec<(&str, &str, Vec<&Action>)> = Vec::new();
+    for action in actions {
+        if !matches!(action.change.as_str(), "refused" | "skipped") {
+            continue;
+        }
+        let key = action
+            .code
+            .unwrap_or_else(|| action.reason.as_deref().unwrap_or(""));
+        match blocks
+            .iter_mut()
+            .find(|block| block.0 == action.change && block.1 == key)
+        {
+            Some(block) => block.2.push(action),
+            None => blocks.push((&action.change, key, vec![action])),
+        }
+    }
+    for (change, key, members) in &blocks {
+        let coded = members[0].code.is_some();
+        let label = if coded {
+            format!("{change} {key}")
+        } else {
+            (*change).to_owned()
+        };
+        report.section(&label, Some(&members.len().to_string()));
+        // Split each reason into its leading path and the shared rest.
+        let parts: Vec<(Option<&str>, &str)> = members
+            .iter()
+            .map(|action| {
+                let reason = action.reason.as_deref().unwrap_or("");
+                match reason.split_once(": ") {
+                    Some((path, rest)) if path.starts_with('/') => (Some(path), rest),
+                    _ => (None, reason),
+                }
+            })
+            .collect();
+        let shared = parts.iter().all(|part| part.1 == parts[0].1);
+        let shorten = |text: &str| match home {
+            // Text naming a command stays copyable as printed.
+            Some(_) if text.contains("asuite ") => text.to_owned(),
+            Some(home) => text.replace(&format!("{}/", home.display()), "~/"),
+            None => text.to_owned(),
+        };
+        if shared && !parts[0].1.is_empty() {
+            report.note(&shorten(parts[0].1), "hint");
+        }
+        for (action, (path, rest)) in members.iter().zip(&parts) {
+            let path = action
+                .file
+                .as_deref()
+                .map(|file| tilde(file, home))
+                .or_else(|| path.map(|path| tilde(Path::new(path), home)));
+            let mut line = format!("{} {}", action.target, action.tool);
+            if let Some(path) = path {
+                line.push_str(&format!("  {path}"));
+            }
+            report.note(&line, "value");
+            if !shared && !rest.is_empty() {
+                report.note(&format!("  {}", shorten(rest)), "hint");
+            }
+        }
+    }
+
+    let count = |change: &[&str]| {
+        actions
+            .iter()
+            .filter(|action| change.contains(&action.change.as_str()))
+            .count()
+    };
+    let (added, replaced, removed, restored) = (
+        count(&["add"]),
+        count(&["replace"]),
+        count(&["remove", "removed"]),
+        count(&["restored"]),
+    );
+    let (refused, skipped) = (count(&["refused"]), count(&["skipped"]));
+    let mut changes = Vec::new();
+    for (number, future, past) in [
+        (added, "to add", "added"),
+        (replaced, "to replace", "replaced"),
+        (removed, "to remove", "removed"),
+        (restored, "to restore", "restored"),
+    ] {
+        if number > 0 {
+            let word = if mode == Mode::Preview { future } else { past };
+            changes.push(format!("{number} {word}"));
+        }
+    }
+    if changes.is_empty() {
+        changes.push("no changes".into());
+    }
+    let mut problems = Vec::new();
+    if refused > 0 {
+        problems.push(format!("{refused} refused"));
+    }
+    if skipped > 0 {
+        problems.push(format!("{skipped} skipped"));
+    }
+    let mut summary = format!(
+        "{}: {}",
+        match mode {
+            Mode::Preview => "Preview",
+            Mode::Apply => "Applied",
+            Mode::Undo => "Undone",
+        },
+        changes.join(", ")
+    );
+    if !problems.is_empty() {
+        summary.push_str(&format!("; {}", problems.join(", ")));
+    }
+    summary.push('.');
+    if mode == Mode::Preview && added + replaced + removed + restored > 0 {
+        summary.push_str(" Rerun with --apply to write.");
+    }
+    report.section("Summary", None);
+    report.note(&summary, "value");
     print_report(&report, color)
 }
 
@@ -1250,5 +1500,24 @@ mod tests {
         assert_eq!(shell_quote("/tmp/work-1/a_b.c"), "/tmp/work-1/a_b.c");
         assert_eq!(shell_quote("/tmp/my work"), "'/tmp/my work'");
         assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
+
+    #[test]
+    fn host_header_names_the_console_plugin_directory() {
+        use super::{Action, config_label};
+        use std::path::Path;
+        let home = Path::new("/home/user");
+        let mut console = Action::new("console", "vmem");
+        console.file = Some(home.join(".agenthub/console/plugins/ahub.json"));
+        assert_eq!(
+            config_label(&console, Some(home)).as_deref(),
+            Some("~/.agenthub/console/plugins/")
+        );
+        let mut claude = Action::new("claude", "amem");
+        claude.file = Some(home.join(".claude.json"));
+        assert_eq!(
+            config_label(&claude, Some(home)).as_deref(),
+            Some("~/.claude.json")
+        );
     }
 }

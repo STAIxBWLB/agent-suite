@@ -2888,8 +2888,8 @@ for line in sys.stdin:
             "{host} missing: {seeded}"
         );
     }
-    for row in &mcp_rows {
-        let receipt = receipt_path(
+    let receipt_for = |row: &Value| {
+        receipt_path(
             &fixture.store.home().join("receipts"),
             &Target {
                 host: row["target"].as_str().unwrap().into(),
@@ -2899,8 +2899,10 @@ for line in sys.stdin:
                 name: "arev".into(),
             },
         )
-        .unwrap();
-        fs::remove_file(&receipt).unwrap();
+        .unwrap()
+    };
+    for row in &mcp_rows {
+        fs::remove_file(receipt_for(row)).unwrap();
     }
     let stable = fixture.store.home().join("bin/arev");
     let stable_real = fixture
@@ -2923,6 +2925,14 @@ for line in sys.stdin:
         );
         fs::write(&file, text).unwrap();
     }
+    let seeded_files: std::collections::BTreeMap<PathBuf, Vec<u8>> = mcp_rows
+        .iter()
+        .map(|row| {
+            let file = PathBuf::from(row["file"].as_str().unwrap());
+            let bytes = fs::read(&file).unwrap();
+            (file, bytes)
+        })
+        .collect();
 
     let before = home_snapshot(fixture._temp.path());
     let preview = fixture.checked(&[&["sync", "--json"][..], &all[..]].concat());
@@ -2950,6 +2960,7 @@ for line in sys.stdin:
         let text = fs::read_to_string(row["file"].as_str().unwrap()).unwrap();
         assert!(!text.contains(versioned.to_str().unwrap()), "{row}");
         assert!(text.contains("mcp-shim"), "{row}");
+        assert!(receipt_for(row).is_file(), "no asuite receipt: {row}");
     }
     let config: Value =
         serde_json::from_slice(&fs::read(fixture.home.join(".claude.json")).unwrap()).unwrap();
@@ -2994,4 +3005,10 @@ for line in sys.stdin:
         states.iter().all(|(_, state)| *state == "aligned"),
         "{tool}"
     );
+
+    // Undo restores the entry `arev setup` wrote, not an empty config.
+    fixture.checked(&[&["sync", "--undo", "--json"][..], &all[..]].concat());
+    for (file, bytes) in &seeded_files {
+        assert_eq!(&fs::read(file).unwrap(), bytes, "{}", file.display());
+    }
 }

@@ -29,7 +29,7 @@ console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 id = "vmem"
 kind = "npm"
 source = "@staix/vault-mem"
-pin = "0.19.0"
+pin = "0.19.2"
 binaries = ["vmem"]
 mcp = { server = "vmem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }

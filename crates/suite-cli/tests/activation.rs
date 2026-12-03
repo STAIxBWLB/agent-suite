@@ -778,6 +778,102 @@ exit 0
     );
 }
 
+fn bundled_ahub_fixture() -> (Fixture, String) {
+    // One executable is sufficient to exercise the bundled integration policy.
+    let catalog = include_str!("../../../catalog/v1.toml").replace(
+        r#"binaries = ["ahub", "agent-hub"]"#,
+        r#"binaries = ["ahub"]"#,
+    );
+    let fixture = Fixture::new(&catalog);
+    let parsed = Catalog::parse(&catalog).unwrap();
+    let tool = parsed.get("ahub").unwrap();
+    let version = tool.pin.as_ref().unwrap().to_string();
+    fixture.stage_with("ahub", &version, "exit 0", None, |root| {
+        let package = root.join("node_modules").join(&tool.source);
+        for asset in &tool.skills {
+            let directory = package.join(asset);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), "fixture skill").unwrap();
+        }
+        let plugin = package.join(&tool.console_plugin.as_ref().unwrap().path);
+        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        fs::write(plugin, "fixture plugin").unwrap();
+    });
+    fixture.checked(&["install", "ahub", "--json"]);
+    (fixture, catalog)
+}
+
+#[test]
+fn bundled_ahub_sync_leaves_mcp_and_claude_skills_to_the_hub() {
+    let (fixture, _) = bundled_ahub_fixture();
+    for directory in [".claude", ".codex", ".gemini", ".config/opencode"] {
+        fs::create_dir_all(fixture.home.join(directory)).unwrap();
+    }
+    let claude = fixture.home.join(".claude.json");
+    let session_entry = br#"{"mcpServers":{"agent-hub":{"command":"fixture","args":[]}}}"#;
+    fs::write(&claude, session_entry).unwrap();
+    let before = home_snapshot(&fixture.home);
+    let preview = fixture.checked(&["sync", "--json"]);
+    assert_eq!(home_snapshot(&fixture.home), before);
+    let apply = fixture.checked(&["sync", "--apply", "--json"]);
+
+    for output in [&preview, &apply] {
+        for row in output.as_array().unwrap() {
+            let target = row["target"].as_str().unwrap();
+            let tool = row["tool"].as_str().unwrap();
+            assert!(
+                tool != "ahub" || target == "console" || target.starts_with("skill:"),
+                "{row}"
+            );
+            assert!(
+                target != "skill:claude" || !tool.starts_with("ahub"),
+                "{row}"
+            );
+        }
+        for target in ["skill:gemini", "skill:opencode"] {
+            for skill in ["ahub", "ahub-manage", "ahub-status", "ahub-use"] {
+                assert_eq!(find(output, target, skill)["change"], "add");
+            }
+        }
+    }
+    assert_eq!(fs::read(&claude).unwrap(), session_entry);
+    assert!(!fixture.home.join(".claude/skills").exists());
+    assert!(!fixture.home.join(".codex/config.toml").exists());
+    assert!(!fixture.home.join(".gemini/settings.json").exists());
+    assert!(!fixture.home.join(".config/opencode/opencode.json").exists());
+    assert!(fixture.home.join(".gemini/skills/ahub").is_symlink());
+    assert!(
+        fixture
+            .home
+            .join(".config/opencode/skills/ahub")
+            .is_symlink()
+    );
+}
+
+#[test]
+fn bundled_ahub_undo_restores_legacy_mcp_config_and_removes_owned_skills() {
+    let (fixture, catalog) = bundled_ahub_fixture();
+    let old_catalog = catalog.replace(
+        "mcp_undo_server = \"ahub\"\nskill_hosts_skip = [\"claude\"]",
+        r#"mcp = { server = "ahub" }"#,
+    );
+    let config = fixture.home.join(".claude.json");
+    let original = b"{ \"custom\": true }\r\n";
+    fs::write(&config, original).unwrap();
+    for scope in ["all", "ahub"] {
+        fixture.set_catalog(&old_catalog);
+        let apply = fixture.checked(&["sync", "--hosts", "claude", "--apply", "--json"]);
+        assert_eq!(find(&apply, "claude", "ahub")["change"], "add");
+        assert!(fixture.home.join(".claude/skills/ahub").is_symlink());
+
+        fixture.set_catalog(&catalog);
+        let undo = fixture.checked(&["sync", "--undo", "--tools", scope, "--json"]);
+        assert_eq!(find(&undo, "claude", "ahub")["change"], "removed");
+        assert_eq!(fs::read(&config).unwrap(), original);
+        assert!(!fixture.home.join(".claude/skills/ahub").exists());
+    }
+}
+
 #[test]
 fn hub_mcp_keeps_its_direct_launcher() {
     let fixture = Fixture::new(

@@ -167,6 +167,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             .filter(|id| context.catalog.get(id).is_some()),
     )?;
     let mut placements = BTreeMap::new();
+    let mut undo_servers = BTreeMap::new();
     for &id in &tools {
         let tool = context.catalog.get(id).ok_or_else(|| {
             format!("unknown tool {id}; use an ID from the suite catalog or pass --tools all")
@@ -174,6 +175,11 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         let version = current
             .get(id)
             .ok_or_else(|| format!("{id} has no active version; run asuite install {id}"))?;
+        if options.undo
+            && let Some(server) = tool.mcp_undo_server.as_deref()
+        {
+            undo_servers.insert(id, server);
+        }
         let manifest = context.store.read_receipt(id, version)?.manifest;
         if let Some(mcp) = manifest
             .as_ref()
@@ -313,8 +319,10 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                 && root.is_none_or(|root| !file.starts_with(root))
                 && file.exists()
         };
-        let selected =
-            |name: &str| walk || placements.values().any(|(_, mcp, _)| mcp.server == name);
+        let selected = |name: &str| {
+            walk || placements.values().any(|(_, mcp, _)| mcp.server == name)
+                || undo_servers.values().any(|server| *server == name)
+        };
         // An undo refuses an invalid receipt of a selected tool (every tool
         // for --tools all) once, before the host may be skipped. Only
         // receipts for this profile's files count: another profile's corrupt
@@ -432,6 +440,12 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
                     )
                 })
                 .collect();
+            for (&id, &server) in &undo_servers {
+                entries.insert(
+                    (id.to_owned(), server.to_owned()),
+                    (id.to_owned(), server.to_owned()),
+                );
+            }
             if walk {
                 match (directory, owned.as_ref()) {
                     (None, _) => {
@@ -1138,6 +1152,9 @@ fn skill_actions(
             .catalog
             .get(id)
             .ok_or_else(|| format!("unknown tool {id}"))?;
+        if !options.undo && tool.skill_hosts_skip.iter().any(|skip| skip == host) {
+            continue;
+        }
         let assets = manifests[id]
             .as_ref()
             .and_then(|manifest| manifest.skills.as_deref())

@@ -32,10 +32,14 @@ pub struct Tool {
     pub pin: Option<Version>,
     pub binaries: Vec<String>,
     pub mcp: Option<Mcp>,
+    /// Server name written by a previous catalog and reachable only for undo.
+    pub mcp_undo_server: Option<String>,
     pub console_plugin: Option<ConsolePlugin>,
     pub console_api: Option<u32>,
     #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub skill_hosts_skip: Vec<String>,
     #[serde(default)]
     pub idle_stop: bool,
     #[serde(default = "shim_enabled")]
@@ -47,7 +51,7 @@ pub struct Tool {
 
 impl Tool {
     pub fn uses_mcp_shim(&self) -> bool {
-        // Existing catalog overrides can predate the bundled channel-bridge opt-out.
+        // An explicit ahub MCP entry in an older catalog override remains direct.
         self.shim && self.id != "ahub"
     }
 }
@@ -108,6 +112,15 @@ impl Catalog {
                 )
                 .into());
             }
+            if let Some(server) = &tool.mcp_undo_server
+                && !valid_name(server)
+            {
+                return Err(format!(
+                    "invalid MCP undo server {server:?} for {}. Set mcp_undo_server to a name that starts with an ASCII letter or digit and contains only letters, digits, dots, underscores, or hyphens.",
+                    tool.id
+                )
+                .into());
+            }
             crate::manifest::validate_metadata(
                 &tool.skills,
                 tool.console_plugin.as_ref(),
@@ -144,7 +157,11 @@ mod tests {
     #[test]
     fn default_catalog_has_unique_tools_and_binaries() {
         let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
-        assert!(!catalog.get("ahub").unwrap().shim);
+        let ahub = catalog.get("ahub").unwrap();
+        assert!(!ahub.uses_mcp_shim());
+        assert!(ahub.mcp.is_none());
+        assert_eq!(ahub.mcp_undo_server.as_deref(), Some("ahub"));
+        assert_eq!(ahub.skill_hosts_skip, ["claude"]);
         assert!(catalog.get("amem").unwrap().shim);
         assert_eq!(catalog.get("ahub").unwrap().kind, Kind::Npm);
         assert_eq!(catalog.get("ahwp").unwrap().kind, Kind::Release);

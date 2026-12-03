@@ -90,6 +90,11 @@ pub fn status(
     let receipts_unreadable = findings
         .iter()
         .any(|finding| finding.code == "host-receipts-unreadable");
+    // Sync stops on a store it cannot list, whatever --tools selects.
+    let store_refusal = activate::current_versions(store)
+        .err()
+        .map(|error| error.to_string());
+    let mut visited = BTreeSet::new();
     let console_root = console::root(hub)?;
     let mut tools = Vec::new();
     for tool in &catalog.tools {
@@ -182,6 +187,7 @@ pub fn status(
                 .iter()
                 .filter(|(_, receipt)| receipt.target.name == mcp.server)
             {
+                visited.insert(receipt.0.clone());
                 let target = &receipt.1.target;
                 targets.insert(
                     (target.host.clone(), target.file.clone()),
@@ -199,6 +205,7 @@ pub fn status(
                         paths: &host_paths,
                         receipts_unreadable,
                         pending_files: &pending_files,
+                        store_refusal: store_refusal.as_deref(),
                         mcp,
                         manifest_known,
                     },
@@ -241,6 +248,18 @@ pub fn status(
             hosts,
             console,
         });
+    }
+    // A journal under an entry name no active manifest uses (renamed since)
+    // is still reported, so its interrupted sync can be found.
+    for (path, receipt) in &receipts {
+        if receipt.pending.is_some() && !visited.contains(path) {
+            let target = &receipt.target;
+            findings.push(finding(
+                "host-entry-pending",
+                format!("{} entry {} in {} has an interrupted asuite sync pending in its receipt, under a name no active tool uses. Rerun it with its original options while the tool version it synced is active before syncing this file again.", target.host, target.name, target.file.display()),
+                format!("ls -ld -- {} {}", shell_quote(&target.file), shell_quote(path)),
+            ));
+        }
     }
     Ok(Status { tools, findings })
 }
@@ -316,6 +335,7 @@ struct HostContext<'a> {
     paths: &'a HostPaths,
     receipts_unreadable: bool,
     pending_files: &'a BTreeSet<PathBuf>,
+    store_refusal: Option<&'a str>,
     mcp: &'a Mcp,
     manifest_known: bool,
 }
@@ -334,10 +354,7 @@ fn host_alignment(
     let mut direct = false;
     let mut stale = None;
     let mut inspect = || -> Result<Option<&'static str>> {
-        let actual = inspect_entry(target, None)?;
-        if !active {
-            return Ok(actual.is_some().then_some("host-tool-no-active-version"));
-        }
+        // The journal compares raw file images, so check it before parsing.
         if let Some((_, receipt)) = receipt
             && let Some(pending) = &receipt.pending
         {
@@ -347,6 +364,10 @@ fn host_alignment(
             } else {
                 "host-entry-pending-drift"
             }));
+        }
+        let actual = inspect_entry(target, None)?;
+        if !active {
+            return Ok(actual.is_some().then_some("host-tool-no-active-version"));
         }
         if let Some((_, receipt)) = receipt
             && inspect_entry(target, Some(&receipt.after))? != actual
@@ -474,7 +495,11 @@ fn host_alignment(
         // Ask sync's own planner (read-only) whether the repair can succeed.
         let mut paths = context.paths.clone();
         paths.paths = BTreeMap::from([(target.host.clone(), vec![file.clone()])]);
-        let planned = if context.pending_files.contains(file) {
+        let planned = if let Some(reason) = context.store_refusal {
+            Err(format!(
+                "repair withheld: sync stops on the store: {reason}"
+            ))
+        } else if context.pending_files.contains(file) {
             Err("repair withheld: another interrupted sync is pending for this file and a write would break its resume; settle it first".to_owned())
         } else {
             plan_entry(

@@ -1520,12 +1520,32 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
     // Edited after the interruption: the rerun is refused, so it is drift.
     let config = fixture.home.join(".codex/config.toml");
     let bytes = fs::read(&config).unwrap();
-    fs::write(&config, [&bytes[..], b"\n[foreign]\nkey = 1\n"].concat()).unwrap();
+    // An invalid file still compares against the journal's raw digests.
+    fs::write(&config, [&bytes[..], b"\n[[[ not toml\n"].concat()).unwrap();
     let status = fixture.checked(&["status", "--json"]);
     assert_eq!(codex(&status)["state"], "host-entry-pending-drift");
     fs::write(&config, &bytes).unwrap();
     let (image, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
     suite_hosts::receipt::write_receipt(&path, &image, Some(&clean)).unwrap();
+
+    // A journal under a name no active manifest uses (renamed by an update)
+    // is still reported.
+    let old = Target {
+        name: "renamed".into(),
+        ..target.clone()
+    };
+    let old_path = receipt_path(&fixture.store.home().join("receipts"), &old).unwrap();
+    let (missing, _) = suite_hosts::receipt::read_receipt(&old_path, &old).unwrap();
+    let mut orphan = stored.clone();
+    orphan.target = old.clone();
+    suite_hosts::receipt::write_receipt(&old_path, &missing, Some(&orphan)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    let orphaned = code(&status, "host-entry-pending").unwrap();
+    assert!(
+        orphaned["detail"].as_str().unwrap().contains("renamed"),
+        "{orphaned}"
+    );
+    fs::remove_file(&old_path).unwrap();
 
     // Without the install receipt the catalog fallback lacks the grant; the
     // entry is not called stale, and the receipt failure is reported.

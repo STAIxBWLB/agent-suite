@@ -296,11 +296,7 @@ fn run_inner(
                     .position(|(id, _)| response_id.as_ref() == Some(id))
                 {
                     let (_, expected_result) = replay.remove(index).unwrap();
-                    // A snapshot only describes the transport it was captured over.
-                    let same_transport = snapshot.as_ref().map(|snapshot| snapshot.transport)
-                        == child.as_ref().map(RunningBackend::transport);
-                    if same_transport
-                        && expected_result.is_some()
+                    if expected_result.is_some()
                         && response.get("result") != expected_result.as_ref()
                     {
                         on_stale("handshake result differs");
@@ -581,12 +577,28 @@ fn replay_handshake(
         }
     }
 
+    // Hosts were answered from the stdio handshake. A shared backend is
+    // verified against the socket handshake instead, or not at all without one.
+    let socket = match child {
+        RunningBackend::Shared(_) => Some(snapshot.and_then(|snapshot| snapshot.socket.as_deref())),
+        RunningBackend::Child(_) => None,
+    };
+    let mut socket_era = None;
     for (frame, expected) in frames {
-        let id = serde_json::from_slice::<Value>(trim_newline(&frame))
-            .ok()
+        let request = serde_json::from_slice::<Value>(trim_newline(&frame)).ok();
+        let id = request
+            .as_ref()
             .and_then(|request| request.get("id").cloned());
         if let Some(id) = id {
-            let result = expected.and_then(|expected| expected.get("result").cloned());
+            let result = match socket {
+                None => expected.and_then(|expected| expected.get("result").cloned()),
+                Some(socket) => socket
+                    .zip(request.as_ref())
+                    .and_then(|(socket, request)| {
+                        snapshot_response(socket, request, &mut socket_era)
+                    })
+                    .map(|(result, _)| result),
+            };
             replay.push_back((id, result));
         }
         child.send(&frame)?;
@@ -800,7 +812,7 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             lazy: true,
-            transport: crate::Transport::Stdio,
+            socket: None,
             initialize: BTreeMap::from([(
                 "2025-03-26".into(),
                 crate::InitializeSnapshot {
@@ -1204,13 +1216,13 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         fs::remove_dir_all(directory).unwrap();
     }
 
-    fn shared_replay_stale_calls(transport: crate::Transport) -> usize {
+    fn shared_replay(socket: Option<Snapshot>) -> (usize, String) {
         use std::{io::BufRead, os::unix::net::UnixStream};
 
         let directory = tempfile::tempdir().unwrap();
         let spec = backend(directory.path(), "exit 1");
         let mut captured = snapshot();
-        captured.transport = transport;
+        captured.socket = socket.map(Box::new);
         let (client, server) = UnixStream::pair().unwrap();
         let server_thread = thread::spawn(move || {
             let mut writer = server.try_clone().unwrap();
@@ -1273,13 +1285,30 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             relay.join().unwrap().unwrap();
         });
         server_thread.join().unwrap();
-        stale_calls.load(Ordering::SeqCst)
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        (stale_calls.load(Ordering::SeqCst), output)
     }
 
     #[test]
-    fn shared_replay_compares_only_a_snapshot_captured_over_the_socket() {
-        assert_eq!(shared_replay_stale_calls(crate::Transport::Stdio), 0);
-        assert_eq!(shared_replay_stale_calls(crate::Transport::Shared), 1);
+    fn shared_replay_verifies_against_the_socket_handshake() {
+        let mut matching = snapshot();
+        matching
+            .initialize
+            .get_mut("2025-03-26")
+            .unwrap()
+            .tools_list = json!({"tools":[{"name":"socket-only"}]});
+        let (stale, output) = shared_replay(Some(matching));
+        assert_eq!(stale, 0);
+        // Hosts still see the stdio handshake, which a stdio fallback would serve.
+        let listed = output
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|response| response["id"] == 2)
+            .unwrap();
+        assert_eq!(listed["result"], json!({"tools":[]}), "{output}");
+        assert!(!output.contains("socket-only"), "{output}");
+        assert_eq!(shared_replay(None).0, 0);
+        assert_eq!(shared_replay(Some(snapshot())).0, 1);
     }
 
     #[test]

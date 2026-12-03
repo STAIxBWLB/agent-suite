@@ -1,4 +1,4 @@
-use crate::{Backend, InitializeSnapshot, Result, Snapshot, Transport, backend};
+use crate::{Backend, InitializeSnapshot, Result, Snapshot, backend};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -19,19 +19,24 @@ const INITIALIZE_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18",
 /// Opens one shared session whose hello names the given working directory.
 pub type Connector<'a> = dyn Fn(&Path) -> io::Result<UnixStream> + 'a;
 
-/// Capture over the shared socket when `shared` is given, so the snapshot
-/// matches the transport shared sessions relay to. Falls back to stdio.
+/// Capture over stdio, which hosts are answered from. With `shared`, also
+/// record the socket handshake that verifies shared sessions; a socket
+/// failure leaves it out with a warning.
 pub fn capture(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
+    let mut snapshot = capture_twice(backend_spec, None)?;
     if let Some(connect) = shared {
         match capture_twice(backend_spec, Some(connect)) {
-            Ok(snapshot) => return Ok(snapshot),
+            Ok(socket) => {
+                snapshot.lazy &= socket.lazy;
+                snapshot.socket = Some(Box::new(socket));
+            }
             Err(error) => eprintln!(
-                "{} shared MCP capture failed: {error}; capturing over stdio, so shared sessions skip snapshot verification",
-                backend_spec.tool
+                "{} shared MCP capture failed: {error}; shared sessions skip snapshot verification until `asuite sync --tools {} --apply` recaptures it",
+                backend_spec.tool, backend_spec.tool
             ),
         }
     }
-    capture_twice(backend_spec, None)
+    Ok(snapshot)
 }
 
 fn capture_twice(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
@@ -147,11 +152,7 @@ fn capture_once(
         (!initialize.is_empty() || server_discover.is_some()) && legacy_stable && stateless_stable;
     Ok(Snapshot {
         lazy,
-        transport: if shared.is_some() {
-            Transport::Shared
-        } else {
-            Transport::Stdio
-        },
+        socket: None,
         initialize,
         server_discover,
         stateless_tools_list,

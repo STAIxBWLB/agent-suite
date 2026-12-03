@@ -141,6 +141,8 @@ def main():
         env = {key: os.environ[key] for key in ["FIXTURE"] if key in os.environ}
         exchange(sys.stdin.buffer, sys.stdout.buffer, dict(cwd=os.getcwd(), env=env, pid=os.getpid(), shared=False, version=INFO["version"]))
         return
+    if os.environ.get("ASUITE_FIXTURE_NO_LISTEN"):
+        sys.exit("fixture: socket listener disabled")
     assert args.idle_exit_ms is not None and args.idle_exit_ms > 0
     server = Server(args.listen, args.idle_exit_ms / 1000)
     try:

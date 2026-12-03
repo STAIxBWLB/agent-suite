@@ -1,4 +1,4 @@
-use crate::{Backend, Result, Transport, shared::SharedBackend};
+use crate::{Backend, Result, shared::SharedBackend};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
@@ -10,13 +10,6 @@ pub(crate) enum RunningBackend {
 }
 
 impl RunningBackend {
-    pub(crate) fn transport(&self) -> Transport {
-        match self {
-            Self::Child(_) => Transport::Stdio,
-            Self::Shared(_) => Transport::Shared,
-        }
-    }
-
     pub(crate) fn send(&mut self, frame: &[u8]) -> Result<()> {
         match self {
             Self::Child(backend) => backend.send(frame),

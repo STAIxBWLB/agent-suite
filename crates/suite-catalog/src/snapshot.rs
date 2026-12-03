@@ -16,7 +16,7 @@ use std::{
     },
     path::PathBuf,
 };
-use suite_shim::{Backend, Snapshot, Transport};
+use suite_shim::{Backend, Snapshot};
 
 fn snapshot_path(store: &Store, tool: &str, version: &Version) -> PathBuf {
     store
@@ -170,13 +170,10 @@ pub fn ensure(
     // Same transport rule as `mcp-shim`: shared only when the installed manifest says so.
     // Resolve errors flow through `result` so a claimed stale marker is restored.
     let resolved = backend(store, tool, version);
-    let transport = match &resolved {
-        Ok((_, Some(_))) => Transport::Shared,
-        _ => Transport::Stdio,
-    };
-    // A stdio snapshot of a shared tool stays eligible for a socket recapture.
+    let shared = matches!(resolved, Ok((_, Some(_))));
+    // A shared tool's snapshot without a socket handshake stays eligible for recapture.
     if !had_stale_marker
-        && matches!(load(store, &tool.id, version), Ok(Some(snapshot)) if snapshot.transport == transport)
+        && matches!(load(store, &tool.id, version), Ok(Some(snapshot)) if !shared || snapshot.socket.is_some())
     {
         return Ok(());
     }

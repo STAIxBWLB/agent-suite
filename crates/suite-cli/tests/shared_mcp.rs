@@ -130,11 +130,12 @@ mcp = { server = "plain-fixture" }
         let snapshot: serde_json::Value =
             serde_json::from_slice(&fs::read(snapshots.join(format!("{version}.json"))).unwrap())
                 .unwrap();
-        assert_eq!(snapshot["transport"], "shared", "{version}");
-        assert_eq!(
-            snapshot["initialize"]["2025-06-18"]["tools_list"]["tools"][0]["description"], "socket",
-            "{version}"
-        );
+        let description = |snapshot: &serde_json::Value| {
+            snapshot["initialize"]["2025-06-18"]["tools_list"]["tools"][0]["description"].clone()
+        };
+        // Hosts get the stdio schema; the socket handshake only verifies shared sessions.
+        assert_eq!(description(&snapshot), "stdio", "{version}");
+        assert_eq!(description(&snapshot["socket"]), "socket", "{version}");
         assert!(
             !snapshots.join(format!("{version}.stale")).exists(),
             "shared sessions must not mark a socket snapshot stale: {version}"
@@ -151,19 +152,28 @@ mcp = { server = "plain-fixture" }
         "{status}"
     );
     if !lifetime {
-        // A legacy stdio snapshot of a shared tool is recaptured over the socket.
+        // A failed socket capture leaves `socket` out, and the next sync recaptures it.
         let path = snapshots.join(format!("{VERSION}.json"));
-        let mut legacy: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        legacy.as_object_mut().unwrap().remove("transport");
-        fs::write(&path, legacy.to_string()).unwrap();
-        command(binary)
-            .args(["sync", "--tools", "shared-fixture", "--apply"])
-            .output()
-            .unwrap();
-        let recaptured: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(recaptured["transport"], "shared");
+        let sync = |no_listen: bool| {
+            let mut sync = command(binary);
+            sync.args(["sync", "--tools", "shared-fixture", "--apply"]);
+            if no_listen {
+                sync.env("ASUITE_FIXTURE_NO_LISTEN", "1");
+            }
+            let output = sync.output().unwrap();
+            let snapshot: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            (
+                snapshot,
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        fs::remove_file(&path).unwrap();
+        let (failed, stderr) = sync(true);
+        assert!(failed.get("socket").is_none(), "{failed}");
+        assert!(stderr.contains("shared MCP capture failed"), "{stderr}");
+        let (recaptured, _) = sync(false);
+        assert!(recaptured["socket"].is_object(), "{recaptured}");
     }
 }
 

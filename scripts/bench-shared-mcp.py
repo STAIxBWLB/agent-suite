@@ -79,6 +79,10 @@ class Client:
             result = self.read(self.send("server/discover", {"_meta": META}))
             assert "2026-07-28" in result["supportedVersions"], result
 
+    def tool_description(self):
+        params = {"_meta": META} if self.mode == "stateless" else {}
+        return self.read(self.send("tools/list", params))["tools"][0]["description"]
+
     def context_request(self):
         params = {"name": "context", "arguments": {}}
         if self.mode == "stateless":
@@ -174,6 +178,8 @@ def verify_hello_fallback(binary, cwd, case, socket_path):
             client = Client(binary, "shared-fixture", cwd, client_env(case), case["mode"])
             try:
                 client.initialize()
+                # The snapshot answers with the stdio schema the fallback backend serves.
+                assert client.tool_description() == "stdio"
                 result = client.context_response(client.context_request())
                 assert result["shared"] is False, result
                 assert result["cwd"] == str(cwd) and result["env"] == case["env"], result
@@ -198,6 +204,7 @@ def verify_fallback(binary, cwd, case, suite):
         client = Client(binary, tool, cwd, client_env(case), case["mode"])
         try:
             client.initialize()
+            assert client.tool_description() == "stdio"
             result = client.context_response(client.context_request())
             assert result["shared"] is False, result
             assert result["cwd"] == str(cwd) and result["env"] == case["env"], result

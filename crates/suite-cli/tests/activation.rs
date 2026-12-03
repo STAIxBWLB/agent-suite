@@ -1445,6 +1445,92 @@ fn native_codex_grants_only_explicit_read_only_manifest_tools() {
 }
 
 #[test]
+fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(
+            json!({"version": "1.0.0", "mcp": {"server": "fixture", "tools": [
+                {"name": "read_entry", "readOnly": true}
+            ]}}),
+        ),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    let codex = |status: &Value| {
+        status["tools"][0]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["target"] == "codex")
+            .unwrap()
+            .clone()
+    };
+    let code = |status: &Value, code: &str| {
+        status["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == code)
+            .cloned()
+    };
+    let status = fixture.checked(&["status", "--json"]);
+    let target = Target {
+        host: "codex".into(),
+        file: codex(&status)["file"].as_str().unwrap().into(),
+        name: "fixture".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing codex receipt");
+    };
+    let clean = stored.clone();
+
+    // An apply published its result and stopped before clearing the receipt:
+    // a new apply is refused, so status names the pending sync instead.
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Apply,
+        start: suite_hosts::receipt::image_digest(&stored.before).unwrap(),
+        result: suite_hosts::receipt::image_digest(&stored.after).unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "host-entry-pending");
+    let pending = code(&status, "host-entry-pending").unwrap();
+    assert!(
+        pending["repair"]
+            .as_str()
+            .unwrap()
+            .starts_with("ls -ld -- ")
+    );
+    let (image, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&clean)).unwrap();
+
+    // Without the install receipt the catalog fallback lacks the grant; the
+    // entry is not called stale, and the receipt failure is reported.
+    let install = fixture
+        .store
+        .version_dir("fixture", &Version::new(1, 0, 0))
+        .join(".suite.json");
+    fs::write(&install, "not json").unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+    assert!(code(&status, "host-entry-stale").is_none());
+    let unreadable = code(&status, "install-receipt-unreadable").unwrap();
+    assert_eq!(
+        unreadable["repair"],
+        format!("ls -ld -- '{}'", install.display())
+    );
+}
+
+#[test]
 fn status_reports_codex_grants_that_lag_the_installed_manifest() {
     for direct in [false, true] {
         let fixture = Fixture::new(&tool_catalog("1.0.0"));

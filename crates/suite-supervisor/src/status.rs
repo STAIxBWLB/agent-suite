@@ -13,7 +13,7 @@ use suite_catalog::{
     manifest::{ConsolePlugin, Mcp, McpTool},
     process::{self, LiveProcess},
     snapshot,
-    store::{Store, file_digest},
+    store::{RECEIPT, Store, file_digest},
 };
 use suite_hosts::{
     console,
@@ -137,9 +137,21 @@ pub fn status(
                 ));
             }
         }
+        // Without the install receipt the active manifest is unknown, so
+        // manifest-derived settings are not compared.
+        let mut manifest_known = true;
         let manifest = current.as_ref().and_then(|version| {
             store
                 .read_receipt(id, version)
+                .inspect_err(|error| {
+                    manifest_known = false;
+                    let path = store.version_dir(id, version).join(RECEIPT);
+                    findings.push(finding(
+                        "install-receipt-unreadable",
+                        format!("{id} {version}: {error}. Inspect the receipt, then reinstall the version."),
+                        format!("ls -ld -- {}", shell_quote(&path)),
+                    ));
+                })
                 .ok()
                 .and_then(|receipt| receipt.manifest)
         });
@@ -181,6 +193,7 @@ pub fn status(
                         paths: &host_paths,
                         receipts_unreadable,
                         mcp,
+                        manifest_known,
                     },
                     &mut findings,
                 ) {
@@ -296,6 +309,7 @@ struct HostContext<'a> {
     paths: &'a HostPaths,
     receipts_unreadable: bool,
     mcp: &'a Mcp,
+    manifest_known: bool,
 }
 
 fn host_alignment(
@@ -314,6 +328,9 @@ fn host_alignment(
         let actual = inspect_entry(target, None)?;
         if !active {
             return Ok(actual.is_some().then_some("host-tool-no-active-version"));
+        }
+        if receipt.is_some_and(|(_, receipt)| receipt.pending.is_some()) {
+            return Ok(Some("host-entry-pending"));
         }
         if let Some((_, receipt)) = receipt
             && inspect_entry(target, Some(&receipt.after))? != actual
@@ -372,7 +389,7 @@ fn host_alignment(
                 .map_or_else(|| executable.into(), |binary| bin.join(binary));
             host_entry(&target.host, &binary, &["mcp"], context.mcp)
         };
-        Ok(Some(if actual == wanted {
+        Ok(Some(if actual == wanted || !context.manifest_known {
             "aligned"
         } else {
             "host-entry-stale"
@@ -405,6 +422,14 @@ fn host_alignment(
         findings.push(finding(
             state,
             format!("{} {} entry in {} differs from its receipt. Compare the files and reconcile the managed entry before syncing again.", tool.id, target.host, file.display()),
+            format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
+        ));
+    } else if state == "host-entry-pending"
+        && let Some((receipt_path, _)) = receipt
+    {
+        findings.push(finding(
+            state,
+            format!("{} {} entry in {} has an interrupted sync pending in its receipt. Rerun that sync with its original options before syncing again.", tool.id, target.host, file.display()),
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-stale" {

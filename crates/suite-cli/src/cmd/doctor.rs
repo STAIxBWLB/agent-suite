@@ -30,6 +30,9 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         ),
         "value",
     );
+    for command in &result.hub_release_directory.prune {
+        human.next(command);
+    }
     show_findings(&mut human, &result.findings);
     print_report(&human, color)
 }

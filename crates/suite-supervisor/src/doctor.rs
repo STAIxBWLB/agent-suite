@@ -7,11 +7,15 @@ use std::{
     path::{Path, PathBuf},
 };
 use suite_catalog::{
+    activate,
     catalog::Catalog,
     process,
     store::{RECEIPT, Store, verify_tree},
 };
 use suite_hosts::paths::HostEnvironment;
+
+// agent-hub#1781 shipped the preview-only default in this release.
+const AHUB_RELEASES_PRUNE_MIN_VERSION: Version = Version::new(0, 51, 0);
 
 #[derive(Serialize)]
 pub struct Doctor {
@@ -31,6 +35,8 @@ pub struct RetainedVersion {
 pub struct HubReleaseDirectory {
     pub count: Option<u64>,
     pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prune: Vec<&'static str>,
 }
 
 pub fn doctor(
@@ -107,7 +113,21 @@ pub fn doctor(
         }
     }
     inspect_shared_sockets(store, catalog, &mut findings);
-    let hub_release_directory = release_directory_report(&hub.join("releases"), &mut findings);
+    let mut hub_release_directory = release_directory_report(&hub.join("releases"), &mut findings);
+    if hub_release_directory.count.is_some_and(|count| count > 0) {
+        let supports_prune = activate::pointer(store, "ahub", "current")
+            .ok()
+            .flatten()
+            .is_some_and(|version| {
+                !version
+                    .cmp_precedence(&AHUB_RELEASES_PRUNE_MIN_VERSION)
+                    .is_lt()
+            });
+        if !supports_prune {
+            hub_release_directory.prune.push("asuite install ahub");
+        }
+        hub_release_directory.prune.push("ahub releases prune");
+    }
     Ok(Doctor {
         findings,
         retained_versions,
@@ -210,10 +230,7 @@ fn release_directory_report(path: &Path, findings: &mut Vec<Finding>) -> HubRele
                 format!("Could not measure the hub release directory: {error}"),
                 format!("find {} -print", shell_quote(path)),
             ));
-            HubReleaseDirectory {
-                count: None,
-                bytes: None,
-            }
+            HubReleaseDirectory::default()
         }
     }
 }
@@ -243,6 +260,7 @@ fn measure_release_directory(path: &Path) -> io::Result<HubReleaseDirectory> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(HubReleaseDirectory {
             count: Some(0),
             bytes: Some(0),
+            prune: Vec::new(),
         }),
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             let mut count = 0;
@@ -261,6 +279,7 @@ fn measure_release_directory(path: &Path) -> io::Result<HubReleaseDirectory> {
             Ok(HubReleaseDirectory {
                 count: Some(count),
                 bytes: Some(bytes),
+                prune: Vec::new(),
             })
         }
         Ok(_) => Err(io::Error::other("release root is not a plain directory")),

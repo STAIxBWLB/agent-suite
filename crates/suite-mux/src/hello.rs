@@ -11,8 +11,13 @@ struct Hello<'a> {
     pid: u32,
 }
 
-pub(crate) fn hello_frame(tool: &str, version: &str, allowlist: &[String]) -> io::Result<Vec<u8>> {
-    let cwd = env::current_dir()?.canonicalize()?;
+pub(crate) fn hello_frame(
+    tool: &str,
+    version: &str,
+    cwd: &Path,
+    allowlist: &[String],
+) -> io::Result<Vec<u8>> {
+    let cwd = cwd.canonicalize()?;
     encode(tool, version, &cwd, allowlist, process::id(), |name| {
         env::var(name)
     })

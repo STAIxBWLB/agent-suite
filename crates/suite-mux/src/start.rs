@@ -29,10 +29,12 @@ const HELLO_PROBE: &[u8] =
     b"{\"jsonrpc\":\"2.0\",\"id\":\"asuite:shared-hello\",\"method\":\"ping\"}\n";
 const MAX_PROBE_RESPONSE: usize = 65536;
 
-/// Connect to an authenticated version-bound backend and send one session hello.
+/// Connect to an authenticated version-bound backend and send one session hello
+/// that names `cwd` as the session working directory.
 ///
 /// The start deadline includes lock contention, backend startup and hello confirmation.
 /// The caller can use its stdio backend if this operation fails.
+#[allow(clippy::too_many_arguments)] // two call sites in suite-cli: mcp-shim and snapshot capture
 pub fn connect_or_start(
     suite_home: &Path,
     tool: &str,
@@ -41,11 +43,12 @@ pub fn connect_or_start(
     env_allowlist: &[String],
     idle_timeout: Duration,
     shim_lease: BorrowedFd<'_>,
+    cwd: &Path,
 ) -> io::Result<UnixStream> {
     let deadline = Instant::now() + START_TIMEOUT;
     let try_shared = || {
         let path = prepare_socket_path(&std::path::absolute(suite_home)?, tool, version)?;
-        let mut handshake = hello_frame(tool, version, env_allowlist)?;
+        let mut handshake = hello_frame(tool, version, cwd, env_allowlist)?;
         handshake.extend_from_slice(HELLO_PROBE);
         loop {
             let mut stream = connect_or_launch(

@@ -1,9 +1,12 @@
-use crate::{Backend, InitializeSnapshot, Result, Snapshot, backend};
+use crate::{Backend, InitializeSnapshot, Result, Snapshot, Transport, backend};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
+    io::{self, BufReader, Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::Path,
+    process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
@@ -13,21 +16,43 @@ use tempfile::TempDir;
 const STATELESS_VERSION: &str = "2026-07-28";
 const INITIALIZE_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-pub fn capture(backend_spec: &Backend) -> Result<Snapshot> {
+/// Opens one shared session whose hello names the given working directory.
+pub type Connector<'a> = dyn Fn(&Path) -> io::Result<UnixStream> + 'a;
+
+/// Capture over the shared socket when `shared` is given, so the snapshot
+/// matches the transport shared sessions relay to. Falls back to stdio.
+pub fn capture(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
+    if let Some(connect) = shared {
+        match capture_twice(backend_spec, Some(connect)) {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => eprintln!(
+                "{} shared MCP capture failed: {error}; capturing over stdio, so shared sessions skip snapshot verification",
+                backend_spec.tool
+            ),
+        }
+    }
+    capture_twice(backend_spec, None)
+}
+
+fn capture_twice(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
     let first_dir = TempDir::new()?;
     let second_dir = TempDir::new()?;
-    let first = capture_once(backend_spec, first_dir.path())?;
-    let second = capture_once(backend_spec, second_dir.path())?;
+    let first = capture_once(backend_spec, first_dir.path(), shared)?;
+    let second = capture_once(backend_spec, second_dir.path(), shared)?;
     let mut snapshot = first;
     let deterministic = snapshot.lazy && second.lazy && snapshot == second;
     snapshot.lazy = deterministic;
     Ok(snapshot)
 }
 
-fn capture_once(spec: &Backend, working_directory: &std::path::Path) -> Result<Snapshot> {
+fn capture_once(
+    spec: &Backend,
+    working_directory: &Path,
+    shared: Option<&Connector<'_>>,
+) -> Result<Snapshot> {
     let mut initialize = BTreeMap::new();
     for (index, version) in INITIALIZE_VERSIONS.iter().enumerate() {
-        let mut session = Session::start(spec, working_directory)?;
+        let mut session = Session::start(spec, working_directory, shared)?;
         let response = session.request(
             index as u64 + 1,
             "initialize",
@@ -66,7 +91,7 @@ fn capture_once(spec: &Backend, working_directory: &std::path::Path) -> Result<S
         session.stop();
     }
 
-    let mut stateless = Session::start(spec, working_directory)?;
+    let mut stateless = Session::start(spec, working_directory, shared)?;
     let metadata = json!({"_meta":{"io.modelcontextprotocol/protocolVersion": STATELESS_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}});
     let discover = stateless.request(201, "server/discover", metadata.clone())?;
     let server_discover = discover.get("result").cloned();
@@ -122,6 +147,11 @@ fn capture_once(spec: &Backend, working_directory: &std::path::Path) -> Result<S
         (!initialize.is_empty() || server_discover.is_some()) && legacy_stable && stateless_stable;
     Ok(Snapshot {
         lazy,
+        transport: if shared.is_some() {
+            Transport::Shared
+        } else {
+            Transport::Stdio
+        },
         initialize,
         server_discover,
         stateless_tools_list,
@@ -172,13 +202,27 @@ fn list_changed_is_false(value: &Value, capability: &str) -> bool {
 }
 
 struct Session {
-    child: Child,
-    input: ChildStdin,
+    child: Option<Child>,
+    stream: Option<UnixStream>,
+    input: Box<dyn Write + Send>,
     output: Receiver<std::io::Result<Option<Vec<u8>>>>,
 }
 
 impl Session {
-    fn start(spec: &Backend, working_directory: &std::path::Path) -> Result<Self> {
+    fn start(
+        spec: &Backend,
+        working_directory: &Path,
+        shared: Option<&Connector<'_>>,
+    ) -> Result<Self> {
+        if let Some(connect) = shared {
+            let stream = connect(working_directory)?;
+            return Ok(Self {
+                input: Box::new(stream.try_clone()?),
+                output: spawn_reader(stream.try_clone()?),
+                child: None,
+                stream: Some(stream),
+            });
+        }
         let mut child = Command::new(&spec.program)
             .args(&spec.args)
             .current_dir(working_directory)
@@ -187,24 +231,13 @@ impl Session {
             .stderr(Stdio::null())
             .spawn()?;
         let output = child.stdout.take().ok_or("backend stdout was not piped")?;
-        let (sender, receiver) = mpsc::sync_channel(8);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(output);
-            loop {
-                let frame = backend::read_frame(&mut reader);
-                let ended = matches!(frame, Ok(None) | Err(_));
-                if sender.send(frame).is_err() || ended {
-                    break;
-                }
-            }
-        });
         Ok(Self {
-            input: child.stdin.take().ok_or("backend stdin was not piped")?,
-            output: receiver,
-            child,
+            input: Box::new(child.stdin.take().ok_or("backend stdin was not piped")?),
+            output: spawn_reader(output),
+            child: Some(child),
+            stream: None,
         })
     }
-
     fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -237,14 +270,33 @@ impl Session {
     }
 
     fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(stream) = &self.stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
+}
+
+fn spawn_reader(output: impl Read + Send + 'static) -> Receiver<std::io::Result<Option<Vec<u8>>>> {
+    let (sender, receiver) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        loop {
+            let frame = backend::read_frame(&mut reader);
+            let ended = matches!(frame, Ok(None) | Err(_));
+            if sender.send(frame).is_err() || ended {
+                break;
+            }
+        }
+    });
+    receiver
 }

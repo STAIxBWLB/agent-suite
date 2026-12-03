@@ -89,6 +89,7 @@ pub(super) fn run(
                 &env_allowlist,
                 Duration::from_secs(600),
                 lease.as_fd(),
+                &std::env::current_dir()?,
             )
         })
     } else {
@@ -117,7 +118,31 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
     for (id, version) in versions {
         if let Some(tool) = context.catalog.get(id)
             && tool.uses_mcp_shim()
-            && let Err(error) = snapshot::ensure(&context.store, tool, version)
+            && let Err(error) =
+                snapshot::ensure(&context.store, tool, version, |backend, shared, lease| {
+                    let Some(env_allowlist) = shared else {
+                        return suite_shim::capture(backend, None);
+                    };
+                    // A private suite home keeps capture off the live shared socket.
+                    let private = tempfile::Builder::new()
+                        .prefix(".capture-")
+                        .tempdir_in(context.store.home())?;
+                    let version = version.to_string();
+                    let connect = |cwd: &std::path::Path| {
+                        // ponytail: a backend left idle by capture exits after one second.
+                        suite_mux::connect_or_start(
+                            private.path(),
+                            id,
+                            &version,
+                            &backend.program,
+                            env_allowlist,
+                            Duration::from_secs(1),
+                            lease,
+                            cwd,
+                        )
+                    };
+                    suite_shim::capture(backend, Some(&connect))
+                })
         {
             eprintln!(
                 "{id} {version}: MCP snapshot capture failed: {error}; run asuite sync --tools {id} --apply to retry"

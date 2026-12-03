@@ -35,7 +35,9 @@ def reply(request, context):
             "_meta": {STAT + "serverInfo": INFO},
         }
     elif method == "tools/list":
-        result = {"tools": [{"name": "context", "inputSchema": {"type": "object"}}]}
+        # Like vmem, the socket serves a schema that differs from stdio.
+        transport = "socket" if context["shared"] else "stdio"
+        result = {"tools": [{"name": "context", "description": transport, "inputSchema": {"type": "object"}}]}
     elif method == "skills/list":
         result = {"skills": []}
     elif method in ("resources/list", "resources/templates/list"):

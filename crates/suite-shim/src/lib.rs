@@ -10,9 +10,21 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// The transport a snapshot was captured over. A backend may answer
+/// differently on stdio and on the shared socket.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Stdio,
+    Shared,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Snapshot {
     pub lazy: bool,
+    #[serde(default)]
+    pub transport: Transport,
     #[serde(default)]
     pub initialize: std::collections::BTreeMap<String, InitializeSnapshot>,
     #[serde(default)]
@@ -42,7 +54,7 @@ pub struct Backend {
     pub args: Vec<OsString>,
 }
 
-pub use capture::capture;
+pub use capture::{Connector, capture};
 
 pub fn run(
     backend: &Backend,

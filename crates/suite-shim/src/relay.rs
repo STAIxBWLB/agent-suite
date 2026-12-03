@@ -296,7 +296,11 @@ fn run_inner(
                     .position(|(id, _)| response_id.as_ref() == Some(id))
                 {
                     let (_, expected_result) = replay.remove(index).unwrap();
-                    if expected_result.is_some()
+                    // A snapshot only describes the transport it was captured over.
+                    let same_transport = snapshot.as_ref().map(|snapshot| snapshot.transport)
+                        == child.as_ref().map(RunningBackend::transport);
+                    if same_transport
+                        && expected_result.is_some()
                         && response.get("result") != expected_result.as_ref()
                     {
                         on_stale("handshake result differs");
@@ -796,6 +800,7 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             lazy: true,
+            transport: crate::Transport::Stdio,
             initialize: BTreeMap::from([(
                 "2025-03-26".into(),
                 crate::InitializeSnapshot {
@@ -1197,6 +1202,84 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         assert_eq!(calls[2]["id"], 12);
         assert_eq!(calls[2]["result"]["ok"], true);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn shared_replay_stale_calls(transport: crate::Transport) -> usize {
+        use std::{io::BufRead, os::unix::net::UnixStream};
+
+        let directory = tempfile::tempdir().unwrap();
+        let spec = backend(directory.path(), "exit 1");
+        let mut captured = snapshot();
+        captured.transport = transport;
+        let (client, server) = UnixStream::pair().unwrap();
+        let server_thread = thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            for line in io::BufReader::new(server).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let Some(id) = request.get("id").cloned() else {
+                    continue;
+                };
+                // The socket transport answers tools/list differently from the snapshot.
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({"protocolVersion":"2025-03-26"}),
+                    Some("tools/list") => json!({"tools":[{"name":"socket-only"}]}),
+                    _ => json!({"ok":true}),
+                };
+                write_response(&mut writer, id, result).unwrap();
+            }
+        });
+        let client = Mutex::new(Some(client));
+        let connect = || {
+            client
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| io::Error::other("one shared session"))
+        };
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stale_calls = AtomicUsize::new(0);
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#,
+        ] {
+            input_tx.send(frame.as_bytes().to_vec()).unwrap();
+        }
+        thread::scope(|scope| {
+            let relay = scope.spawn(|| {
+                run_inner(
+                    &spec,
+                    Some(captured),
+                    &|_| {
+                        stale_calls.fetch_add(1, Ordering::SeqCst);
+                    },
+                    ChannelReader {
+                        receiver: input_rx,
+                        current: Vec::new(),
+                        offset: 0,
+                    },
+                    SharedOutput(output.clone()),
+                    RelayOptions {
+                        idle_timeout: None,
+                        verification_timeout: Duration::from_secs(3),
+                        connect: Some(&connect),
+                    },
+                )
+            });
+            wait_for_output(&output, r#""ok":true"#);
+            drop(input_tx);
+            relay.join().unwrap().unwrap();
+        });
+        server_thread.join().unwrap();
+        stale_calls.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn shared_replay_compares_only_a_snapshot_captured_over_the_socket() {
+        assert_eq!(shared_replay_stale_calls(crate::Transport::Stdio), 0);
+        assert_eq!(shared_replay_stale_calls(crate::Transport::Shared), 1);
     }
 
     #[test]

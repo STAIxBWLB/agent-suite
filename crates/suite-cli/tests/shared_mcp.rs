@@ -120,6 +120,34 @@ mcp = { server = "plain-fixture" }
     }
     let measured = checked(test.output().unwrap());
     print!("{}", String::from_utf8_lossy(&measured.stdout));
+    let snapshots = suite.join("snapshots/shared-fixture");
+    let versions: &[&str] = if lifetime {
+        &[VERSION, "2.0.0"]
+    } else {
+        &[VERSION]
+    };
+    for version in versions {
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(snapshots.join(format!("{version}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(snapshot["transport"], "shared", "{version}");
+        assert_eq!(
+            snapshot["initialize"]["2025-06-18"]["tools_list"]["tools"][0]["description"], "socket",
+            "{version}"
+        );
+        assert!(
+            !snapshots.join(format!("{version}.stale")).exists(),
+            "shared sessions must not mark a socket snapshot stale: {version}"
+        );
+    }
+    assert!(
+        fs::read_dir(&suite).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".capture-")),
+        "capture must remove its private suite home"
+    );
 }
 
 #[test]

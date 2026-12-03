@@ -1127,7 +1127,7 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
         if command == "doctor" {
             assert_eq!(
                 report["hub_release_directory"],
-                json!({"count":1,"bytes":14})
+                json!({"count":1,"bytes":14,"prune":["asuite install ahub","ahub releases prune"]})
             );
         } else {
             let tool = &report["tools"][0];
@@ -1243,7 +1243,77 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
         report["hub_release_directory"],
         json!({"count":null,"bytes":null})
     );
+    assert!(!inventory["repair"].as_str().unwrap().contains("prune"));
+    let output = fixture.run(&["doctor"]);
+    assert!(output.status.success());
+    assert!(
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("ahub releases prune")
+    );
     assert_eq!(home_snapshot(fixture._temp.path()), before);
+}
+
+#[test]
+fn doctor_prints_hub_prune_preview_after_any_required_install() {
+    let catalog = tool_catalog("0.51.0").replace("fixture", "ahub");
+    for (active, expected) in [
+        (None, &["asuite install ahub", "ahub releases prune"][..]),
+        (
+            Some("0.50.0"),
+            &["asuite install ahub", "ahub releases prune"][..],
+        ),
+        (Some("0.51.0"), &["ahub releases prune"][..]),
+        (Some("0.52.0"), &["ahub releases prune"][..]),
+    ] {
+        let fixture = Fixture::new(&catalog);
+        if let Some(version) = active {
+            fixture.stage("ahub", version, "exit 0", None);
+            fixture.checked(&["install", "ahub", "--version", version, "--json"]);
+        }
+        let release = fixture._temp.path().join("hub/releases/1.0.0");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join("ahub"), b"fixture release").unwrap();
+        let before = home_snapshot(fixture._temp.path());
+
+        let report = fixture.checked(&["doctor", "--json"]);
+        assert_eq!(report["hub_release_directory"]["prune"], json!(expected));
+        let output = fixture.run(&["doctor"]);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let size_line = text.find("Hub releases").unwrap();
+        let prune = text.find("ahub releases prune").unwrap();
+        assert!(size_line < prune);
+        if expected.len() == 2 {
+            let install = text.find("asuite install ahub").unwrap();
+            assert!(size_line < install && install < prune);
+        } else {
+            assert!(!text.contains("asuite install ahub"));
+        }
+        assert!(!text.contains("--apply"));
+        assert_eq!(home_snapshot(fixture._temp.path()), before);
+    }
+}
+
+#[test]
+fn doctor_omits_prune_for_empty_or_missing_hub_releases() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let releases = fixture._temp.path().join("hub/releases");
+    for create in [false, true] {
+        if create {
+            fs::create_dir_all(&releases).unwrap();
+        }
+        let report = fixture.checked(&["doctor", "--json"]);
+        assert_eq!(
+            report["hub_release_directory"],
+            json!({"count":0,"bytes":0})
+        );
+        let output = fixture.run(&["doctor"]);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("ahub releases prune"));
+        assert!(!text.contains("asuite install ahub"));
+    }
 }
 
 #[test]

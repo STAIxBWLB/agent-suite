@@ -110,14 +110,14 @@ pub(super) fn canonical_home(variables: &Environment) -> Result<PathBuf> {
     })
 }
 
-pub(super) fn run(context: &Context, options: Options) -> Result<()> {
+pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     let variables = environment();
     let home = canonical_home(&variables)?;
     let environment = HostEnvironment {
         home: &home,
         variables: &variables,
     };
-    let workspace = options
+    options.workspace = options
         .workspace
         .as_ref()
         .map(|path| {
@@ -129,6 +129,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             })
         })
         .transpose()?;
+    let workspace = &options.workspace;
     let explicit_hosts = options.hosts != "all";
     let hosts = select(
         &options.hosts,
@@ -994,40 +995,48 @@ fn print_actions(
             (*change).to_owned()
         };
         report.section(&label, Some(&members.len().to_string()));
-        // Split each reason into its leading path and the shared rest.
-        let parts: Vec<(Option<&str>, &str)> = members
-            .iter()
-            .map(|action| {
-                let reason = action.reason.as_deref().unwrap_or("");
-                match reason.split_once(": ") {
-                    Some((path, rest)) if path.starts_with('/') => (Some(path), rest),
-                    _ => (None, reason),
-                }
-            })
-            .collect();
-        let shared = parts.iter().all(|part| part.1 == parts[0].1);
-        let shorten = |text: &str| match home {
-            // Text naming a command stays copyable as printed.
-            Some(_) if text.contains("asuite ") => text.to_owned(),
-            Some(home) => text.replace(&format!("{}/", home.display()), "~/"),
-            None => text.to_owned(),
-        };
-        if shared && !parts[0].1.is_empty() {
-            report.note(&shorten(parts[0].1), "hint");
+        struct ReasonRows<'a> {
+            text: &'a str,
+            members: Vec<(&'a Action, Option<&'a str>)>,
         }
-        for (action, (path, rest)) in members.iter().zip(&parts) {
-            let path = action
-                .file
-                .as_deref()
-                .map(|file| tilde(file, home))
-                .or_else(|| path.map(|path| tilde(Path::new(path), home)));
-            let mut line = format!("{} {}", action.target, action.tool);
-            if let Some(path) = path {
-                line.push_str(&format!("  {path}"));
+
+        let mut groups: Vec<ReasonRows<'_>> = Vec::new();
+        for action in members {
+            let reason = action.reason.as_deref().unwrap_or("");
+            let (path, rest) = match reason.split_once(": ") {
+                Some((path, rest)) if path.starts_with('/') => (Some(path), rest),
+                _ => (None, reason),
+            };
+            match groups.iter_mut().find(|group| group.text == rest) {
+                Some(group) => group.members.push((action, path)),
+                None => groups.push(ReasonRows {
+                    text: rest,
+                    members: vec![(action, path)],
+                }),
             }
-            report.note(&line, "value");
-            if !shared && !rest.is_empty() {
-                report.note(&format!("  {}", shorten(rest)), "hint");
+        }
+        for group in groups {
+            if !group.text.is_empty() {
+                // Text naming a command stays copyable as printed.
+                let reason = match home {
+                    Some(home) if !group.text.contains("asuite ") => {
+                        group.text.replace(&format!("{}/", home.display()), "~/")
+                    }
+                    _ => group.text.to_owned(),
+                };
+                report.note(&reason, "hint");
+            }
+            for (action, path) in group.members {
+                let path = action
+                    .file
+                    .as_deref()
+                    .or_else(|| path.map(Path::new))
+                    .map(|file| tilde(file, home));
+                let mut line = format!("{} {}", action.target, action.tool);
+                if let Some(path) = path {
+                    line.push_str(&format!("  {path}"));
+                }
+                report.note(&line, "value");
             }
         }
     }
@@ -1457,13 +1466,18 @@ fn skill_actions(
             let asset = Path::new(asset);
             let source = package_path(context, tool, version, asset)?;
             let stable = context.store.current_asset_path(tool, asset);
-            let command = tool
-                .skill_handover
-                .as_ref()
-                .map(|template| template.replace("<host>", host));
-            let handover = command
-                .as_deref()
-                .map(|command| (tool.id.as_str(), command));
+            let instructions = tool.skill_handover.as_ref().map(|template| {
+                let owner_command = template.replace("<host>", host);
+                let mut sync_command = format!("asuite sync --tools {} --apply", tool.id);
+                if host == "agy"
+                    && let Some(workspace) = &options.workspace
+                {
+                    sync_command.push_str(" --workspace ");
+                    sync_command.push_str(&shell_quote(&workspace.display().to_string()));
+                }
+                format!("run `{owner_command}`, then `{sync_command}`")
+            });
+            let handover = instructions.as_deref().map(|text| (tool.id.as_str(), text));
             let plan = skills::plan_link_with_handover(&target, &stable, &source, handover)
                 .inspect_err(|_| planning_refused = true)?;
             if options.apply {

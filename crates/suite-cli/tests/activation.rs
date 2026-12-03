@@ -2172,6 +2172,78 @@ fn vmem_skill_handover_names_the_owner_command_and_undo_preserves_copies() {
 }
 
 #[test]
+fn vmem_handover_groups_reasons_and_names_the_canonical_agy_workspace() {
+    let fixture = vmem_skill_fixture();
+    fixture.checked(&["install", "vmem", "--json"]);
+    let workspace = fixture.home.join("project with spaces");
+    fs::create_dir(&workspace).unwrap();
+    let alias = fixture._temp.path().join("project-link");
+    symlink(&workspace, &alias).unwrap();
+    for (root, marker) in [
+        (".gemini/antigravity-cli/skills", ".vmem-skill.json"),
+        (".codex/skills", ".vmem-skill.json"),
+        (".claude/skills", ".ahub-skill.json"),
+    ] {
+        for skill in ["vault-sync", "vault-graph"] {
+            let directory = fixture.home.join(root).join(skill);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join(marker), "{}").unwrap();
+        }
+    }
+    let args = [
+        "sync",
+        "--hosts",
+        "agy,claude,codex",
+        "--tools",
+        "vmem",
+        "--workspace",
+        alias.to_str().unwrap(),
+    ];
+    let preview = fixture.checked(&[args.as_slice(), &["--json"]].concat());
+    let follow_up = format!(
+        "asuite sync --tools vmem --apply --workspace '{}'",
+        workspace.canonicalize().unwrap().display(),
+    );
+    let agy = find(&preview, "skill:agy", "vault-sync");
+    assert!(agy["reason"].as_str().unwrap().contains(&follow_up));
+    let text = fixture.run(&args);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for expected in [
+        "skipped skill-tool-marker (6)",
+        "ahub installed this skill",
+        "vmem setup codex --undo",
+        "vmem setup agy --undo",
+        &follow_up,
+    ] {
+        assert_eq!(text.matches(expected).count(), 1, "{expected}: {text}");
+    }
+    for host in ["agy", "claude", "codex"] {
+        for name in ["vault-sync", "vault-graph"] {
+            assert!(text.contains(&format!("skill:{host} {name}")), "{text}");
+        }
+    }
+
+    let target = fixture
+        .home
+        .join(".gemini/antigravity-cli/skills/vault-sync");
+    fs::remove_file(target.join(".vmem-skill.json")).unwrap();
+    fs::remove_dir(&target).unwrap();
+    fs::create_dir(workspace.join(".agents")).unwrap();
+    let repaired = fixture.checked(&[
+        "sync",
+        "--tools",
+        "vmem",
+        "--apply",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(find(&repaired, "skill:agy", "vault-sync")["change"], "add");
+    assert!(target.is_symlink());
+}
+
+#[test]
 fn skill_sync_links_packaged_skills_and_preserves_unmanaged_directories() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage_with(

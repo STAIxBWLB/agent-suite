@@ -250,9 +250,9 @@ fn inspect_for_plan(
                     .and_then(|name| name.strip_suffix("-skill.json"))
                     .unwrap_or(marker);
                 let reason = match handover {
-                    Some((tool, command)) if tool == owner => format!(
-                        "{owner} installed this skill; to hand it over, run `{command}`, then `asuite sync --tools {tool} --apply`"
-                    ),
+                    Some((tool, instructions)) if tool == owner => {
+                        format!("{owner} installed this skill; to hand it over, {instructions}")
+                    }
                     _ => format!(
                         "{owner} installed this skill; to hand it over, remove it with {owner}'s own undo, then rerun asuite sync"
                     ),
@@ -302,7 +302,7 @@ pub fn plan_link(target: &Target<'_>, source: &Path, physical_source: &Path) -> 
     plan_link_with_handover(target, source, physical_source, None)
 }
 
-/// Supply a tool's rendered owner command for that tool's marker only.
+/// Supply rendered handover guidance for the matching tool's marker only.
 pub fn plan_link_with_handover(
     target: &Target<'_>,
     source: &Path,

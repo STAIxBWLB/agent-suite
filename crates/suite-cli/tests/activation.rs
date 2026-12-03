@@ -3445,10 +3445,12 @@ fn sync_output_fixture() -> Fixture {
     fixture.checked(&["install", "fixture", "--json"]);
     // codex: everything already in place.
     fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
-    // claude: a hand-made skill directory where the link would go.
-    let unmanaged = fixture.home.join(".claude/skills/fixture-review");
-    fs::create_dir_all(&unmanaged).unwrap();
-    fs::write(unmanaged.join("SKILL.md"), "mine\n").unwrap();
+    // claude and gemini: a hand-made skill directory where the link goes.
+    for host in [".claude", ".gemini"] {
+        let unmanaged = fixture.home.join(host).join("skills/fixture-review");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("SKILL.md"), "mine\n").unwrap();
+    }
     // qwen: the skill root is a symlink.
     let elsewhere = fixture.home.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
@@ -3460,7 +3462,7 @@ fn sync_output_fixture() -> Fixture {
 #[test]
 fn sync_human_output_groups_hosts_and_states_reasons_once() {
     let fixture = sync_output_fixture();
-    let hosts = ["--hosts", "claude,codex,qwen"];
+    let hosts = ["--hosts", "claude,codex,gemini,qwen"];
     let run = |extra: &[&str]| {
         let output = fixture.run(&[&["sync"][..], &hosts[..], extra].concat());
         (
@@ -3492,6 +3494,8 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
             "skill:claude fixture-review refused unmanaged-skill-target",
             "codex fixture unchanged -",
             "skill:codex fixture-review unchanged -",
+            "gemini fixture add -",
+            "skill:gemini fixture-review refused unmanaged-skill-target",
             "qwen fixture add -",
             "skill:qwen fixture-review refused unsafe-path",
         ]
@@ -3514,24 +3518,40 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(ok, "{preview}");
     assert_eq!(
         headers(&preview),
-        ["claude", "codex", "qwen", "refused", "refused", "Summary"]
+        ["claude", "gemini", "qwen", "refused", "refused", "Summary"]
     );
+    // A host with nothing to change is one line, not a section.
     assert!(
-        preview.contains("codex (~/.codex/config.toml, 2 unchanged)"),
+        preview.contains("\ncodex  ~/.codex/config.toml  2 unchanged\n"),
         "{preview}"
     );
     assert!(preview.contains("claude (~/.claude.json)"), "{preview}");
     assert!(preview.contains("  mcp fixture will add"), "{preview}");
-    assert!(!preview.contains("unchanged\n"), "{preview}");
-    for reason in &reasons {
-        assert_eq!(preview.matches(reason).count(), 1, "{reason}\n{preview}");
-    }
+    assert!(!preview.contains("fixture unchanged"), "{preview}");
+    // One section per code; its shared text once, each target with its path.
+    assert_eq!(
+        preview
+            .matches("> refused unmanaged-skill-target (2)")
+            .count(),
+        1,
+        "{preview}"
+    );
+    let shared = reasons[0].split_once(": ").unwrap().1;
+    assert_eq!(preview.matches(shared).count(), 1, "{preview}");
     assert!(
-        preview.contains("  skill:claude fixture-review\n"),
+        preview.contains("  skill:claude fixture-review  ~/.claude/skills/fixture-review\n"),
         "{preview}"
     );
     assert!(
-        preview.ends_with("  Preview: 2 to add; 2 refused. Rerun with --apply to write.\n"),
+        preview.contains("  skill:gemini fixture-review  ~/.gemini/skills/fixture-review\n"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains(fixture.home.to_str().unwrap()),
+        "{preview}"
+    );
+    assert!(
+        preview.ends_with("  Preview: 3 to add; 3 refused. Rerun with --apply to write.\n"),
         "{preview}"
     );
 
@@ -3548,13 +3568,13 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(applied.contains("  mcp fixture added\n"), "{applied}");
     assert!(!applied.contains("will "), "{applied}");
     assert!(
-        applied.ends_with("  Applied: 2 added; 2 refused.\n"),
+        applied.ends_with("  Applied: 3 added; 3 refused.\n"),
         "{applied}"
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains(
-            "2 sync targets refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
+            "3 sync targets refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
         ),
         "{stderr}"
     );
@@ -3564,13 +3584,13 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(!output.status.success());
     let again = String::from_utf8(output.stdout).unwrap();
     assert!(
-        again.ends_with("  Applied: no changes; 2 refused.\n"),
+        again.ends_with("  Applied: no changes; 3 refused.\n"),
         "{again}"
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains(
-            "2 sync targets refused the requested action; no other changes were written."
+            "3 sync targets refused the requested action; no other changes were written."
         ),
         "{stderr}"
     );
@@ -3579,9 +3599,10 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(output.status.success());
     let undone = String::from_utf8(output.stdout).unwrap();
     assert!(undone.contains("  mcp fixture removed\n"), "{undone}");
-    assert!(undone.ends_with("  Undone: 4 removed.\n"), "{undone}");
+    assert!(undone.ends_with("  Undone: 5 removed.\n"), "{undone}");
 
     // Undo of a replaced foreign entry restores its before image.
+    fs::remove_dir_all(fixture.home.join(".gemini/skills/fixture-review")).unwrap();
     let gemini = fixture.home.join(".gemini/settings.json");
     fs::create_dir_all(gemini.parent().unwrap()).unwrap();
     fs::write(

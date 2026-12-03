@@ -875,6 +875,18 @@ fn tilde(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
+/// The file a host header names: the config file, or for console rows
+/// (each a different manifest) their plugins directory.
+fn config_label(action: &Action, home: Option<&Path>) -> Option<String> {
+    let file = action.file.as_deref()?;
+    if action.target == "console" {
+        file.parent()
+            .map(|directory| format!("{}/", tilde(directory, home)))
+    } else {
+        Some(tilde(file, home))
+    }
+}
+
 fn host_of(target: &str) -> &str {
     target.strip_prefix("skill:").unwrap_or(target)
 }
@@ -928,14 +940,20 @@ fn print_actions(
         let config = rows
             .iter()
             .find(|action| kind_of(&action.target).0 != 1)
-            .and_then(|action| action.file.as_deref())
-            .map(|file| tilde(file, home));
+            .and_then(|action| config_label(action, home));
         let mut detail = Vec::new();
         if let Some(config) = &config {
             detail.push(config.clone());
         }
         if unchanged > 0 {
             detail.push(format!("{unchanged} unchanged"));
+        }
+        if shown.is_empty() {
+            // Nothing to list: one line for the host.
+            let mut line = vec![host.to_owned()];
+            line.extend(detail);
+            report.line(&line.join("  "));
+            continue;
         }
         report.section(host, Some(&detail.join(", ")));
         for action in shown {
@@ -955,34 +973,67 @@ fn print_actions(
         }
     }
 
-    // One block per refusal or skip reason, listing the targets it covers.
-    let mut blocks: Vec<(&str, &str, &str, Vec<&Action>)> = Vec::new();
+    // One block per refusal or skip code (or per reason when there is no
+    // code), with the shared text once and each target's own path.
+    let mut blocks: Vec<(&str, &str, Vec<&Action>)> = Vec::new();
     for action in actions {
         if !matches!(action.change.as_str(), "refused" | "skipped") {
             continue;
         }
-        let code = action.code.unwrap_or("");
-        let reason = action.reason.as_deref().unwrap_or("");
+        let key = action
+            .code
+            .unwrap_or_else(|| action.reason.as_deref().unwrap_or(""));
         match blocks
             .iter_mut()
-            .find(|block| block.0 == action.change && block.1 == code && block.2 == reason)
+            .find(|block| block.0 == action.change && block.1 == key)
         {
-            Some(block) => block.3.push(action),
-            None => blocks.push((&action.change, code, reason, vec![action])),
+            Some(block) => block.2.push(action),
+            None => blocks.push((&action.change, key, vec![action])),
         }
     }
-    for (change, code, reason, members) in &blocks {
-        let label = if code.is_empty() {
-            (*change).to_owned()
+    for (change, key, members) in &blocks {
+        let coded = members[0].code.is_some();
+        let label = if coded {
+            format!("{change} {key}")
         } else {
-            format!("{change} {code}")
+            (*change).to_owned()
         };
         report.section(&label, Some(&members.len().to_string()));
-        if !reason.is_empty() {
-            report.note(reason, "hint");
+        // Split each reason into its leading path and the shared rest.
+        let parts: Vec<(Option<&str>, &str)> = members
+            .iter()
+            .map(|action| {
+                let reason = action.reason.as_deref().unwrap_or("");
+                match reason.split_once(": ") {
+                    Some((path, rest)) if path.starts_with('/') => (Some(path), rest),
+                    _ => (None, reason),
+                }
+            })
+            .collect();
+        let shared = parts.iter().all(|part| part.1 == parts[0].1);
+        let shorten = |text: &str| match home {
+            // Text naming a command stays copyable as printed.
+            Some(_) if text.contains("asuite ") => text.to_owned(),
+            Some(home) => text.replace(&format!("{}/", home.display()), "~/"),
+            None => text.to_owned(),
+        };
+        if shared && !parts[0].1.is_empty() {
+            report.note(&shorten(parts[0].1), "hint");
         }
-        for action in members {
-            report.note(&format!("{} {}", action.target, action.tool), "value");
+        for (action, (path, rest)) in members.iter().zip(&parts) {
+            let path = action
+                .file
+                .as_deref()
+                .map(|file| tilde(file, home))
+                .or_else(|| path.map(|path| tilde(Path::new(path), home)));
+            let mut line = format!("{} {}", action.target, action.tool);
+            if let Some(path) = path {
+                line.push_str(&format!("  {path}"));
+            }
+            report.note(&line, "value");
+            if !shared && !rest.is_empty() {
+                report.note(&format!("  {}", shorten(rest)), "hint");
+            }
         }
     }
 
@@ -1449,5 +1500,24 @@ mod tests {
         assert_eq!(shell_quote("/tmp/work-1/a_b.c"), "/tmp/work-1/a_b.c");
         assert_eq!(shell_quote("/tmp/my work"), "'/tmp/my work'");
         assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
+
+    #[test]
+    fn host_header_names_the_console_plugin_directory() {
+        use super::{Action, config_label};
+        use std::path::Path;
+        let home = Path::new("/home/user");
+        let mut console = Action::new("console", "vmem");
+        console.file = Some(home.join(".agenthub/console/plugins/ahub.json"));
+        assert_eq!(
+            config_label(&console, Some(home)).as_deref(),
+            Some("~/.agenthub/console/plugins/")
+        );
+        let mut claude = Action::new("claude", "amem");
+        claude.file = Some(home.join(".claude.json"));
+        assert_eq!(
+            config_label(&claude, Some(home)).as_deref(),
+            Some("~/.claude.json")
+        );
     }
 }

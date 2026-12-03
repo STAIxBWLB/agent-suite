@@ -136,6 +136,88 @@ impl Drop for Running {
     }
 }
 
+fn list_offline(fixture: &Fixture, args: &[&str]) -> Output {
+    let stub_bin = fixture.home.join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let curl = stub_bin.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\nprintf '%s' https://github.com/example/fixture/releases/tag/v1.5.0\n",
+    )
+    .unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env("PATH", stub_bin)
+        .arg("list")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn implicit_install_and_update_hold_newer_active_versions() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fixture.stage("fixture", "2.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
+
+    let plan = fixture.checked(&["update", "--dry-run", "--json"]);
+    assert_eq!(plan["activate"], json!({}));
+    assert_eq!(plan["held"][0]["current"], "2.0.0");
+    assert_eq!(plan["held"][0]["pin"], "1.0.0");
+    let text = fixture.run(&["update", "--dry-run"]);
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("would downgrade"));
+    let install = fixture.checked(&["install", "fixture", "--json"]);
+    assert_eq!(install["held"], plan["held"]);
+
+    let list: Value = serde_json::from_slice(&list_offline(&fixture, &["--json"]).stdout).unwrap();
+    let tool = &list["tools"][0];
+    assert_eq!(tool["held"], true);
+    assert_eq!(tool["latest"], "2.0.0");
+    assert_eq!(tool["pin"], "1.0.0");
+    let text = list_offline(&fixture, &[]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("latest 2.0.0"));
+    assert!(text.contains("held (pin 1.0.0)"));
+
+    let lowered = fixture.checked(&["install", "fixture", "--version", "1.0.0", "--json"]);
+    assert_eq!(lowered["changes"][0]["current"], "1.0.0");
+    let plan = fixture.checked(&["update", "--dry-run", "--json"]);
+    assert_eq!(plan["activate"], json!({}));
+    assert_eq!(plan["held"], json!([]));
+    let list: Value = serde_json::from_slice(&list_offline(&fixture, &["--json"]).stdout).unwrap();
+    assert_eq!(list["tools"][0]["latest"], "1.5.0");
+}
+
+#[test]
+fn adopt_uses_the_version_behind_the_legacy_path_link() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "2.0.0", "exit 0", None);
+    let legacy = fixture.home.join("legacy/fixture");
+    let target = legacy.join("2.0.0/bin/fixture");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, "legacy executable").unwrap();
+    symlink("2.0.0", legacy.join("current")).unwrap();
+    let user = fixture.bin("fixture");
+    fs::create_dir_all(user.parent().unwrap()).unwrap();
+    symlink(legacy.join("current/bin/fixture"), &user).unwrap();
+
+    let result = fixture.checked(&["install", "fixture", "--adopt", "--json"]);
+    assert_eq!(result["changes"][0]["current"], "2.0.0");
+    assert_eq!(
+        fs::read_link(user).unwrap(),
+        fixture.store.home().join("bin/fixture")
+    );
+}
+
 #[test]
 fn update_preserves_a_launched_process_and_reports_the_old_version() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
@@ -191,7 +273,7 @@ printf 'old\n'
         b"new\n"
     );
 
-    let list = fixture.checked(&["list", "--json"]);
+    let list: Value = serde_json::from_slice(&list_offline(&fixture, &["--json"]).stdout).unwrap();
     assert_eq!(list["tools"][0]["current"], "2.0.0");
     assert_eq!(list["tools"][0]["latest"], "2.0.0");
     assert_eq!(list["tools"][0]["live_processes"][0]["pid"], child.0.id());

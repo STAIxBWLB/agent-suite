@@ -1,8 +1,24 @@
 {
   "name": "@staix/vault-mem",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "mcp": {
     "server": "vmem",
+    "shared": true,
+    "env": [
+      "VMEM_HOME",
+      "AGENTHUB_HOME",
+      "AMEM_HOME",
+      "HOME",
+      "PATH",
+      "XDG_CONFIG_HOME",
+      "TMPDIR",
+      "TMP",
+      "TEMP",
+      "USER",
+      "LOGNAME",
+      "LANG",
+      "LC_ALL"
+    ],
     "tools": [
       {
         "name": "vmem_status",

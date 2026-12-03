@@ -79,6 +79,18 @@ pub fn current_versions(store: &Store) -> Result<BTreeMap<String, Version>> {
     Ok(result)
 }
 
+pub fn adopted_version(path: &Path, id: &str) -> Option<Version> {
+    fs::read_link(path).ok()?;
+    let target = path.canonicalize().ok()?;
+    target.ancestors().find_map(|ancestor| {
+        let parent = ancestor.parent()?.file_name()?;
+        if parent != id {
+            return None;
+        }
+        ancestor.file_name()?.to_str()?.parse().ok()
+    })
+}
+
 pub fn installed_versions(store: &Store, id: &str) -> Result<Vec<Version>> {
     let mut result = Vec::new();
     for entry in process::optional_directory(&store.package_dir(id))? {

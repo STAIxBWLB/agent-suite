@@ -252,13 +252,22 @@ pub fn status(
     // A journal under an entry name no active manifest uses (renamed since)
     // is still reported, so its interrupted sync can be found.
     for (path, receipt) in &receipts {
-        if receipt.pending.is_some() && !visited.contains(path) {
-            let target = &receipt.target;
-            findings.push(finding(
-                "host-entry-pending",
-                format!("{} entry {} in {} has an interrupted asuite sync pending in its receipt, under a name no active tool uses. Rerun it with its original options while the tool version it synced is active before syncing this file again.", target.host, target.name, target.file.display()),
-                format!("ls -ld -- {} {}", shell_quote(&target.file), shell_quote(path)),
-            ));
+        if let Some(pending) = &receipt.pending
+            && !visited.contains(path)
+        {
+            let label = format!(
+                "entry {} (no active tool uses this name)",
+                receipt.target.name
+            );
+            findings.push(match pending_resumable(&receipt.target, pending) {
+                Ok(true) => pending_finding("host-entry-pending", &label, path, receipt),
+                Ok(false) => pending_finding("host-entry-pending-drift", &label, path, receipt),
+                Err(error) => finding(
+                    "host-entry-unreadable",
+                    format!("{}: {error}", receipt.target.file.display()),
+                    format!("ls -ld -- {}", shell_quote(&receipt.target.file)),
+                ),
+            });
         }
     }
     Ok(Status { tools, findings })
@@ -469,26 +478,10 @@ fn host_alignment(
             format!("{} {} entry in {} differs from its receipt. Compare the files and reconcile the managed entry before syncing again.", tool.id, target.host, file.display()),
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
-    } else if state == "host-entry-pending-drift"
-        && let Some((receipt_path, _)) = receipt
-    {
-        findings.push(finding(
-            state,
-            format!("{} changed after an interrupted {} {} sync. Undo only the changes made since then, so the whole file matches a digest in the pending journal of {}, rerun the interrupted command with its original options, then reapply those changes.", file.display(), tool.id, target.host, receipt_path.display()),
-            format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
-        ));
-    } else if state == "host-entry-pending"
+    } else if matches!(state, "host-entry-pending" | "host-entry-pending-drift")
         && let Some((receipt_path, receipt)) = receipt
     {
-        let command = match receipt.pending.as_ref().map(|pending| &pending.kind) {
-            Some(Operation::Undo) => "asuite sync --undo",
-            _ => "asuite sync --apply",
-        };
-        findings.push(finding(
-            state,
-            format!("{} {} entry in {} has an interrupted {command} pending in its receipt. Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent) before syncing again.", tool.id, target.host, file.display()),
-            format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
-        ));
+        findings.push(pending_finding(state, &tool.id, receipt_path, receipt));
     } else if state == "host-entry-stale"
         && let Some(entry) = stale
     {
@@ -557,6 +550,37 @@ fn host_alignment(
         file: file.clone(),
         state,
     })
+}
+
+/// The recovery for an interrupted sync recorded in a receipt's journal.
+fn pending_finding(state: &'static str, label: &str, path: &Path, receipt: &Receipt) -> Finding {
+    let target = &receipt.target;
+    let file = target.file.display();
+    let command = match receipt.pending.as_ref().map(|pending| &pending.kind) {
+        Some(Operation::Undo) => "asuite sync --undo",
+        _ => "asuite sync --apply",
+    };
+    let detail = if state == "host-entry-pending" {
+        format!(
+            "{label} {} entry in {file} has an interrupted {command} pending in its receipt. Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent) before syncing again.",
+            target.host
+        )
+    } else {
+        format!(
+            "{file} changed after an interrupted {command} of {label} {}. Undo only the changes made since then, so the whole file matches a digest in the pending journal of {}, rerun the interrupted command with its original options, then reapply those changes.",
+            target.host,
+            path.display()
+        )
+    };
+    finding(
+        state,
+        detail,
+        format!(
+            "ls -ld -- {} {}",
+            shell_quote(&target.file),
+            shell_quote(path)
+        ),
+    )
 }
 
 /// The repair printed for `host-entry-skew`: a sync that can succeed in the

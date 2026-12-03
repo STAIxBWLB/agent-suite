@@ -1545,6 +1545,14 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
         orphaned["detail"].as_str().unwrap().contains("renamed"),
         "{orphaned}"
     );
+    fs::write(&config, [&bytes[..], b"\n[[[ not toml\n"].concat()).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    let orphaned = code(&status, "host-entry-pending-drift").unwrap();
+    assert!(
+        orphaned["detail"].as_str().unwrap().contains("renamed"),
+        "{orphaned}"
+    );
+    fs::write(&config, &bytes).unwrap();
     fs::remove_file(&old_path).unwrap();
 
     // Without the install receipt the catalog fallback lacks the grant; the

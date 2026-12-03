@@ -8,6 +8,8 @@ The consumer transcript pairs are agent-mem-protocol.jsonl and agent-mem.jsonl f
 
 These fixtures test protocol framing, initialize and stateless handshakes, tools/list, and benign fixture-server calls.
 
+The offline family tests also replay each opted-in package's transcripts through a versioned Unix socket. They stage the exact release manifest from contracts/fixtures and use a local replay server. The server checks the hello version and environment allowlist. The test requires a socket session for each opted-in package and checks that none of its cases fall back to stdio.
+
 ## Offline benchmark fixture
 
 After building the CLI and fixture example, the example stages a local package tree and its install receipt. The real CLI install activates it and captures the snapshot from the inert backend. The benchmark then confirms the initialize handshake returns from the lazy snapshot without starting that backend. On Linux the benchmark reads the shim process's RSS high-water mark after the initialize response. On macOS it reads the child's peak RSS after exit.

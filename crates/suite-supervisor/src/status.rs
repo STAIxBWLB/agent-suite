@@ -433,13 +433,14 @@ fn host_alignment(
         // manifest (tool grants) differ from what sync would write now.
         let shim = tool.uses_mcp_shim() && args == ["mcp-shim", tool.id.as_str()];
         direct = tool.uses_mcp_shim() && !shim;
-        let wanted = if shim {
-            host_entry(&target.host, &bin.join("asuite"), &args, context.mcp)
+        let workspace = agy_workspace(target);
+        let executable = if shim {
+            bin.join("asuite")
         } else {
-            let binary = mcp_binary(tool, context.mcp)
-                .map_or_else(|| executable.into(), |binary| bin.join(binary));
-            host_entry(&target.host, &binary, &["mcp"], context.mcp)
+            mcp_binary(tool, context.mcp)
+                .map_or_else(|| executable.into(), |binary| bin.join(binary))
         };
+        let wanted = host_entry(&target.host, &executable, &args, context.mcp, workspace);
         // Settings are compared only for an entry asuite owns: a hand-made
         // entry may carry host settings (env) a replacement would drop.
         // An unreadable or unsafe receipt still marks the entry as asuite's;
@@ -448,6 +449,10 @@ fn host_alignment(
             || receipt::receipt_path(&store.home().join("receipts"), target).is_ok_and(|path| {
                 path.symlink_metadata().is_ok() && receipt::read_receipt(&path, target).is_err()
             });
+        if owned && workspace.is_some() && actual.get("cwd") != wanted.get("cwd") {
+            stale = Some(wanted);
+            return Ok(Some("host-entry-drift"));
+        }
         if actual == wanted || !context.manifest_known || !owned {
             return Ok(Some("aligned"));
         }
@@ -476,6 +481,7 @@ fn host_alignment(
             format!("asuite install {}", tool.id),
         ));
     } else if state == "host-entry-drift"
+        && stale.is_none()
         && let Some((receipt_path, _)) = receipt
     {
         findings.push(finding(
@@ -487,9 +493,7 @@ fn host_alignment(
         && let Some((receipt_path, receipt)) = receipt
     {
         findings.push(pending_finding(state, &tool.id, receipt_path, receipt));
-    } else if state == "host-entry-stale"
-        && let Some(entry) = stale
-    {
+    } else if let Some(entry) = stale {
         // Ask sync's own planner (read-only) whether the repair can succeed.
         let mut paths = context.paths.clone();
         paths.paths = BTreeMap::from([(target.host.clone(), vec![file.clone()])]);
@@ -526,10 +530,15 @@ fn host_alignment(
                 format!("ls -ld -- {}", shell_quote(file)),
             ),
         };
+        let detail = if state == "host-entry-drift" {
+            "has a missing or incorrect workspace cwd"
+        } else {
+            "lags the installed manifest"
+        };
         findings.push(finding(
             state,
             format!(
-                "{} {} entry in {} lags the installed manifest{refusal}",
+                "{} {} entry in {} {detail}{refusal}",
                 tool.id,
                 target.host,
                 file.display()
@@ -593,6 +602,26 @@ fn pending_finding(state: &'static str, label: &str, path: &Path, receipt: &Rece
     )
 }
 
+/// Recover agy's workspace from the canonical project config path in its receipt.
+fn agy_workspace(target: &Target) -> Option<&Path> {
+    if target.host != "agy" || !target.file.is_absolute() {
+        return None;
+    }
+    TABLE.hosts[&target.host]
+        .files
+        .iter()
+        .filter(|definition| definition.scope == Scope::Project)
+        .find_map(|definition| {
+            let suffix = Path::new(&definition.path);
+            if !target.file.ends_with(suffix) {
+                return None;
+            }
+            suffix
+                .components()
+                .try_fold(target.file.as_path(), |path, _| path.parent())
+        })
+}
+
 /// The repair printed for `host-entry-skew`: a sync that can succeed in the
 /// reported state, else an inspection command.
 fn skew_repair(
@@ -606,20 +635,7 @@ fn skew_repair(
     let workspace = if receipts_unreadable {
         None
     } else if target.host == "agy" {
-        TABLE.hosts[&target.host]
-            .files
-            .iter()
-            .filter(|definition| definition.scope == Scope::Project)
-            .find_map(|definition| {
-                let suffix = Path::new(&definition.path);
-                if !file.ends_with(suffix) {
-                    return None;
-                }
-                suffix
-                    .components()
-                    .try_fold(file.as_path(), |path, _| path.parent())
-            })
-            .map(|workspace| format!(" --workspace {}", shell_quote(workspace)))
+        agy_workspace(target).map(|workspace| format!(" --workspace {}", shell_quote(workspace)))
     } else if host_paths
         .paths
         .get(&target.host)
@@ -651,7 +667,18 @@ pub fn mcp_binary<'a>(tool: &'a Tool, mcp: &Mcp) -> Option<&'a str> {
 }
 
 /// The MCP entry `asuite sync` writes for one host.
-pub fn host_entry(host: &str, executable: &Path, args: &[&str], mcp: &Mcp) -> Value {
+pub fn host_entry(
+    host: &str,
+    executable: &Path,
+    args: &[&str],
+    mcp: &Mcp,
+    workspace: Option<&Path>,
+) -> Value {
+    if host == "agy"
+        && let Some(workspace) = workspace
+    {
+        return json!({ "command": executable, "args": args, "cwd": workspace });
+    }
     match host {
         "claude" => json!({ "command": executable, "args": args, "type": "stdio" }),
         "opencode" => {
@@ -850,6 +877,65 @@ mod tests {
             file: file.into(),
             name: "fixture".into(),
         }
+    }
+
+    #[test]
+    fn agy_alignment_leaves_a_foreign_receipt_cwd_to_its_owner() {
+        use suite_hosts::entry::apply_entry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = Store::new(root.join("suite"));
+        let catalog = Catalog::parse(include_str!("../../../catalog/v1.toml")).unwrap();
+        let tool = catalog.get("amem").unwrap();
+        let config = root.join("workspace/.agents/mcp_config.json");
+        let directory = store.home().join("receipts");
+        let target = Target {
+            host: "agy".into(),
+            file: config.clone(),
+            name: "amem".into(),
+        };
+        let paths = HostPaths {
+            paths: [("agy".into(), vec![config])].into(),
+            suite_receipts: Some(directory.clone()),
+            ..HostPaths::default()
+        };
+        let plan = plan_entry(
+            &paths,
+            "agy",
+            "amem",
+            Some(json!({
+                "command": store.home().join("bin/asuite"),
+                "args": ["mcp-shim", "amem"]
+            })),
+            Some("other"),
+        )
+        .unwrap();
+        apply_entry(&plan, &directory, &Default::default()).unwrap();
+
+        let mut findings = Vec::new();
+        // Discovery supplies no owned receipt for this target. The readable
+        // foreign receipt is still present when host_alignment checks ownership.
+        assert!(owned_receipts(&store, &mut findings).is_empty());
+        let alignment = host_alignment(
+            &store,
+            tool,
+            true,
+            &target,
+            None,
+            HostContext {
+                paths: &paths,
+                receipts_unreadable: false,
+                pending_files: &BTreeSet::new(),
+                store_refusal: None,
+                mcp: tool.mcp.as_ref().unwrap(),
+                manifest_known: true,
+            },
+            &mut findings,
+        )
+        .unwrap();
+        assert_eq!(alignment.state, "aligned");
+        assert!(findings.is_empty());
     }
 
     #[test]

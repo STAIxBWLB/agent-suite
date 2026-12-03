@@ -532,9 +532,9 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             let mut action = Action::new(host, id);
             action.file = first_file.clone();
             let entry = if *use_shim {
-                host_entry(host, &shim, &["mcp-shim", id], mcp)
+                host_entry(host, &shim, &["mcp-shim", id], mcp, workspace.as_deref())
             } else {
-                host_entry(host, executable, &["mcp"], mcp)
+                host_entry(host, executable, &["mcp"], mcp, workspace.as_deref())
             };
             let result =
                 plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {

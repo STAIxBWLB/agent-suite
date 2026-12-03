@@ -21,7 +21,7 @@ skills = [
 id = "amem"
 kind = "npm"
 source = "@staix/agent-mem"
-pin = "0.46.0"
+pin = "0.47.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
@@ -54,7 +54,7 @@ console_api = 1
 id = "ares"
 kind = "npm"
 source = "@staix/agent-research"
-pin = "0.8.0"
+pin = "0.9.0"
 binaries = ["ares"]
 mcp = { server = "ares" }
 
@@ -62,7 +62,7 @@ mcp = { server = "ares" }
 id = "arev"
 kind = "npm"
 source = "@staix/agent-review"
-pin = "0.14.0"
+pin = "0.15.0"
 binaries = ["arev"]
 mcp = { server = "arev" }
 skills = [

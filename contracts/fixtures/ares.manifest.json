@@ -1,6 +1,6 @@
 {
   "name": "ares",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "mcp": {
     "server": "ares",
     "shared": true,
@@ -367,6 +367,18 @@
         "readOnly": false
       },
       {
+        "name": "ares_rubric_set",
+        "readOnly": false
+      },
+      {
+        "name": "ares_rubric_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_judge_record",
+        "readOnly": false
+      },
+      {
         "name": "ares_review_add",
         "readOnly": false
       },
@@ -389,6 +401,22 @@
       {
         "name": "ares_evidence_list",
         "readOnly": true
+      },
+      {
+        "name": "ares_dataset_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_dataset_list",
+        "readOnly": true
+      },
+      {
+        "name": "ares_dataset_show",
+        "readOnly": true
+      },
+      {
+        "name": "ares_dataset_freeze",
+        "readOnly": false
       },
       {
         "name": "ares_paper_plan_set",

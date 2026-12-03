@@ -987,7 +987,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "suite-catalog"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "flate2",
  "jsonschema",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "suite-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "regex",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "suite-hosts"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64",
  "libc",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "suite-mux"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "serde",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "suite-shim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "suite-supervisor"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "semver",

@@ -25,11 +25,17 @@ pub type Connector<'a> = dyn Fn(&Path) -> io::Result<UnixStream> + 'a;
 pub fn capture(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
     let mut snapshot = capture_twice(backend_spec, None)?;
     if let Some(connect) = shared {
-        match capture_twice(backend_spec, Some(connect)) {
-            Ok(socket) => {
-                snapshot.lazy &= socket.lazy;
-                snapshot.socket = Some(Box::new(socket));
+        // Hosts keep the stdio handshake either way; only a cacheable socket
+        // handshake can verify shared sessions.
+        let socket = capture_twice(backend_spec, Some(connect)).and_then(|socket| {
+            if socket.lazy {
+                Ok(socket)
+            } else {
+                Err("the socket handshake is not stable across sessions".into())
             }
+        });
+        match socket {
+            Ok(socket) => snapshot.socket = Some(Box::new(socket)),
             Err(error) => eprintln!(
                 "{} shared MCP capture failed: {error}; shared sessions skip snapshot verification until `asuite sync --tools {} --apply` recaptures it",
                 backend_spec.tool, backend_spec.tool
@@ -69,6 +75,8 @@ fn capture_once(
         );
         let response = match response {
             Ok(response) => response,
+            // A socket I/O error must not read as an unsupported protocol.
+            Err(error) if shared.is_some() => return Err(error),
             Err(_) => {
                 session.stop();
                 continue;
@@ -300,4 +308,109 @@ fn spawn_reader(output: impl Read + Send + 'static) -> Receiver<std::io::Result<
         }
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::BufRead, os::unix::fs::PermissionsExt};
+
+    fn stdio_backend(directory: &Path) -> Backend {
+        let script = directory.join("backend.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{"tools":{"listChanged":false}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Backend {
+            tool: "fixture".into(),
+            program: script,
+            args: Vec::new(),
+        }
+    }
+
+    /// Serve one socket session; `respond` returns None to drop the connection.
+    fn socket_session(respond: fn(&Value) -> Option<Value>) -> io::Result<UnixStream> {
+        let (client, server) = UnixStream::pair()?;
+        thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            for line in BufReader::new(server).lines() {
+                let Ok(line) = line else { return };
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = request.get("id").cloned() else {
+                    continue;
+                };
+                let Some(result) = respond(&request) else {
+                    return;
+                };
+                let response = json!({"jsonrpc":"2.0", "id":id, "result":result});
+                if writeln!(writer, "{response}").is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(client)
+    }
+
+    fn socket_answer(request: &Value, list_changed: bool) -> Option<Value> {
+        Some(match request["method"].as_str() {
+            Some("initialize" | "server/discover") => {
+                json!({"capabilities":{"tools":{"listChanged":list_changed}}})
+            }
+            Some("tools/list") => json!({"tools":[{"name":"socket-only"}]}),
+            _ => return Some(json!({})),
+        })
+    }
+
+    fn capture_with(respond: fn(&Value) -> Option<Value>) -> Snapshot {
+        let directory = TempDir::new().unwrap();
+        let backend = stdio_backend(directory.path());
+        let connect = |_: &Path| socket_session(respond);
+        capture(&backend, Some(&connect)).unwrap()
+    }
+
+    #[test]
+    fn socket_handshake_is_stored_beside_the_stdio_handshake() {
+        let snapshot = capture_with(|request| socket_answer(request, false));
+        assert!(snapshot.lazy);
+        assert_eq!(
+            snapshot.initialize["2025-06-18"].tools_list,
+            json!({"tools":[]})
+        );
+        let socket = snapshot.socket.expect("socket handshake");
+        assert_eq!(
+            socket.initialize["2025-06-18"].tools_list,
+            json!({"tools":[{"name":"socket-only"}]})
+        );
+    }
+
+    #[test]
+    fn unstable_socket_handshake_keeps_the_stdio_snapshot_cacheable() {
+        let snapshot = capture_with(|request| socket_answer(request, true));
+        assert!(snapshot.lazy);
+        assert!(snapshot.socket.is_none());
+    }
+
+    #[test]
+    fn socket_io_error_is_not_read_as_an_unsupported_protocol() {
+        let snapshot = capture_with(|request| {
+            if request["params"]["protocolVersion"] == "2025-06-18" {
+                return None;
+            }
+            socket_answer(request, false)
+        });
+        assert!(snapshot.lazy);
+        assert!(snapshot.socket.is_none());
+    }
 }

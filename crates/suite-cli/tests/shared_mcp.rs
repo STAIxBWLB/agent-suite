@@ -160,7 +160,8 @@ mcp = { server = "plain-fixture" }
             if no_listen {
                 sync.env("ASUITE_FIXTURE_NO_LISTEN", "1");
             }
-            let output = sync.output().unwrap();
+            // A failed socket capture still writes the stdio snapshot, so sync succeeds.
+            let output = checked(sync.output().unwrap());
             let snapshot: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             (

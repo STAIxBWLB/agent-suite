@@ -168,9 +168,14 @@ pub fn ensure(
         }
     };
     // Same transport rule as `mcp-shim`: shared only when the installed manifest says so.
-    // Resolve errors flow through `result` so a claimed stale marker is restored.
-    let resolved = backend(store, tool, version);
-    let shared = matches!(resolved, Ok((_, Some(_))));
+    // Classify from the installed manifest so a launcher error cannot hide a
+    // missing socket handshake; resolve errors flow through `result` so a
+    // claimed stale marker is restored.
+    let shared = receipt
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.mcp.as_ref())
+        .is_some_and(|mcp| mcp.shared);
     // A shared tool's snapshot without a socket handshake stays eligible for recapture.
     if !had_stale_marker
         && matches!(load(store, &tool.id, version), Ok(Some(snapshot)) if !shared || snapshot.socket.is_some())
@@ -178,7 +183,7 @@ pub fn ensure(
         return Ok(());
     }
     let result = (|| {
-        let (backend, shared_env) = resolved?;
+        let (backend, shared_env) = backend(store, tool, version)?;
         let snapshot = capture(&backend, shared_env.as_deref(), lease.as_fd())?;
         let bytes = serde_json::to_vec(&snapshot)?;
         let temporary = tempfile::Builder::new()

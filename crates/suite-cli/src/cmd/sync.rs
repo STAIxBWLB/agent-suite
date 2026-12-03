@@ -7,12 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use suite_catalog::{
-    Result, activate,
-    catalog::{Kind, Tool},
-    manifest::ConsolePlugin,
-    store::file_digest,
-};
+use suite_catalog::{Result, activate, catalog::Tool, manifest::ConsolePlugin, store::file_digest};
 use suite_hosts::{
     Refusal, console,
     entry::{apply_entry, plan_entry, undo_entry},
@@ -1459,16 +1454,18 @@ fn skill_actions(
                 return skills::undo(&target);
             }
             let (tool, version, asset) = providers[0];
-            let source = package_path(context, tool, version, Path::new(asset))?;
-            let current = context.store.package_dir(&tool.id).join("current");
-            let stable = match tool.kind {
-                Kind::Npm => current.join("node_modules").join(&tool.source),
-                Kind::Release => current,
-            }
-            .join(asset);
-            let plan = skills::plan_link(&target, &stable, &source).inspect_err(|_| {
-                planning_refused = true;
-            })?;
+            let asset = Path::new(asset);
+            let source = package_path(context, tool, version, asset)?;
+            let stable = context.store.current_asset_path(tool, asset);
+            let command = tool
+                .skill_handover
+                .as_ref()
+                .map(|template| template.replace("<host>", host));
+            let handover = command
+                .as_deref()
+                .map(|command| (tool.id.as_str(), command));
+            let plan = skills::plan_link_with_handover(&target, &stable, &source, handover)
+                .inspect_err(|_| planning_refused = true)?;
             if options.apply {
                 skills::apply(&plan)
             } else {

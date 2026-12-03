@@ -40,6 +40,8 @@ pub struct Tool {
     pub skills: Vec<String>,
     #[serde(default)]
     pub skill_hosts_skip: Vec<String>,
+    /// Owner command template, with one <host> placeholder.
+    pub skill_handover: Option<String>,
     #[serde(default)]
     pub idle_stop: bool,
     #[serde(default = "shim_enabled")]
@@ -117,6 +119,17 @@ impl Catalog {
             {
                 return Err(format!(
                     "invalid MCP undo server {server:?} for {}. Set mcp_undo_server to a name that starts with an ASCII letter or digit and contains only letters, digits, dots, underscores, or hyphens.",
+                    tool.id
+                )
+                .into());
+            }
+            if let Some(command) = &tool.skill_handover
+                && (command.trim() != command
+                    || command.chars().any(char::is_control)
+                    || command.matches("<host>").count() != 1)
+            {
+                return Err(format!(
+                    "{} has an invalid skill_handover. Set a single-line owner command with one <host> placeholder.",
                     tool.id
                 )
                 .into());

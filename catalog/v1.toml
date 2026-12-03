@@ -32,6 +32,7 @@ source = "@staix/vault-mem"
 pin = "0.19.2"
 binaries = ["vmem"]
 mcp = { server = "vmem" }
+skill_handover = "vmem setup <host> --undo"
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 
 [[tools]]

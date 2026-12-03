@@ -1570,6 +1570,13 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
             .contains("sync refuses it"),
         "{stale}"
     );
+
+    // Without a receipt the entry is not asuite's: its settings are left
+    // alone rather than reported stale.
+    fs::remove_dir(&path).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+    assert!(code(&status, "host-entry-stale").is_none());
 }
 
 #[test]

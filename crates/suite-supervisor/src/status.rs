@@ -79,6 +79,12 @@ pub fn status(
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
     let receipts = owned_receipts(store, &mut findings);
+    // A write to a file with an interrupted sync breaks that sync's resume.
+    let pending_files: BTreeSet<_> = receipts
+        .iter()
+        .filter(|(_, receipt)| receipt.pending.is_some())
+        .map(|(_, receipt)| receipt.target.file.clone())
+        .collect();
     // Without readable receipts a drifted entry looks like skew, and a sync
     // repair cannot succeed: print inspection commands for host states.
     let receipts_unreadable = findings
@@ -192,6 +198,7 @@ pub fn status(
                     HostContext {
                         paths: &host_paths,
                         receipts_unreadable,
+                        pending_files: &pending_files,
                         mcp,
                         manifest_known,
                     },
@@ -308,6 +315,7 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
 struct HostContext<'a> {
     paths: &'a HostPaths,
     receipts_unreadable: bool,
+    pending_files: &'a BTreeSet<PathBuf>,
     mcp: &'a Mcp,
     manifest_known: bool,
 }
@@ -397,7 +405,12 @@ fn host_alignment(
                 .map_or_else(|| executable.into(), |binary| bin.join(binary));
             host_entry(&target.host, &binary, &["mcp"], context.mcp)
         };
-        if actual == wanted || !context.manifest_known {
+        // Settings are compared only for an entry asuite owns: a hand-made
+        // entry may carry host settings (env) a replacement would drop.
+        let owned = receipt.is_some()
+            || receipt::receipt_path(&store.home().join("receipts"), target)
+                .is_ok_and(|path| path.symlink_metadata().is_ok());
+        if actual == wanted || !context.manifest_known || !owned {
             return Ok(Some("aligned"));
         }
         stale = Some(wanted);
@@ -441,7 +454,7 @@ fn host_alignment(
         };
         findings.push(finding(
             state,
-            format!("{} {} entry in {} has an interrupted {command} pending in its receipt. Rerun it with its original options before syncing again.", tool.id, target.host, file.display()),
+            format!("{} {} entry in {} has an interrupted {command} pending in its receipt. Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent) before syncing again.", tool.id, target.host, file.display()),
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-stale"
@@ -450,13 +463,19 @@ fn host_alignment(
         // Ask sync's own planner (read-only) whether the repair can succeed.
         let mut paths = context.paths.clone();
         paths.paths = BTreeMap::from([(target.host.clone(), vec![file.clone()])]);
-        let (refusal, repair) = match plan_entry(
-            &paths,
-            &target.host,
-            &target.name,
-            Some(entry),
-            Some("asuite"),
-        ) {
+        let planned = if context.pending_files.contains(file) {
+            Err("another interrupted sync is pending for this file; settle it first".into())
+        } else {
+            plan_entry(
+                &paths,
+                &target.host,
+                &target.name,
+                Some(entry),
+                Some("asuite"),
+            )
+            .map(drop)
+        };
+        let (refusal, repair) = match planned {
             Ok(_) => (
                 String::new(),
                 skew_repair(

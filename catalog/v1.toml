@@ -62,8 +62,9 @@ mcp = { server = "ares" }
 id = "arev"
 kind = "npm"
 source = "@staix/agent-review"
-pin = "0.13.0"
+pin = "0.14.0"
 binaries = ["arev"]
+mcp = { server = "arev" }
 skills = [
   "skills/arev-review",
 ]

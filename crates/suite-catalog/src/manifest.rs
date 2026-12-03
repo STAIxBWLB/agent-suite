@@ -128,18 +128,23 @@ mod tests {
         for (name, instruction_block, data) in [
             (
                 "amem",
-                "instructions/amem-agents.md",
+                Some("instructions/amem-agents.md"),
                 include_bytes!("../../../contracts/fixtures/amem.manifest.json").as_slice(),
             ),
             (
                 "vmem",
-                "vault-instructions.md",
+                Some("vault-instructions.md"),
                 include_bytes!("../../../contracts/fixtures/vmem.manifest.json").as_slice(),
             ),
             (
                 "ares",
-                "src/instructions.md",
+                Some("src/instructions.md"),
                 include_bytes!("../../../contracts/fixtures/ares.manifest.json").as_slice(),
+            ),
+            (
+                "arev",
+                None,
+                include_bytes!("../../../contracts/fixtures/arev.manifest.json").as_slice(),
             ),
         ] {
             schema()
@@ -150,7 +155,7 @@ mod tests {
             assert_eq!(tool.pin.as_ref(), Some(&manifest.version), "{name}");
             assert_eq!(
                 manifest.instruction_block.as_deref(),
-                Some(instruction_block),
+                instruction_block,
                 "{name}"
             );
             let mcp = manifest.mcp.unwrap();

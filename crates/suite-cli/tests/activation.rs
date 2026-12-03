@@ -2756,3 +2756,98 @@ fn refresh_warning_for_a_pending_console_apply_names_one_apply_step() {
     );
     assert_eq!(warning.matches("--apply").count(), 1, "{warning}");
 }
+
+#[test]
+fn arev_setup_entries_move_to_the_shim_and_report_aligned() {
+    let catalog = include_str!("../../../catalog/v1.toml");
+    let arev = catalog
+        .split("[[tools]]")
+        .find(|tool| tool.contains("id = \"arev\""))
+        .unwrap()
+        .replace("kind = \"npm\"", "kind = \"release\"")
+        .replace(
+            "source = \"@staix/agent-review\"",
+            "source = \"example/arev\"",
+        );
+    assert!(arev.contains("mcp = { server = \"arev\" }"));
+    let fixture = Fixture::new(&format!("version = 1\n[[tools]]{arev}"));
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/arev.manifest.json"
+    ))
+    .unwrap();
+    let version = manifest["version"].as_str().unwrap().to_owned();
+    fixture.stage_with("arev", &version, "exit 0", Some(manifest), |root| {
+        let skill = root.join("skills/arev-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: arev-review\n---\n").unwrap();
+    });
+    fixture.checked(&["install", "arev", "--json"]);
+
+    // What `arev setup` wrote before it deferred to asuite: a versioned path.
+    let versioned = fixture.store.home().join("pkgs/arev/0.12.0/bin/arev.js");
+    let claude = fixture.home.join(".claude.json");
+    fs::write(
+        &claude,
+        json!({"mcpServers": {"arev": {"command": "bun", "args": [versioned, "mcp"]}}}).to_string(),
+    )
+    .unwrap();
+    let codex = fixture.home.join(".codex/config.toml");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(
+        &codex,
+        format!(
+            "[mcp_servers.arev]\ncommand = 'bun'\nargs = ['{}', 'mcp']\n",
+            versioned.display()
+        ),
+    )
+    .unwrap();
+
+    let hosts = ["--hosts", "claude,codex", "--tools", "arev"];
+    let before = home_snapshot(fixture._temp.path());
+    let preview = fixture.checked(&[&["sync", "--json"][..], &hosts[..]].concat());
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+    let rows = preview.as_array().unwrap();
+    for host in ["claude", "codex"] {
+        let row = rows
+            .iter()
+            .find(|row| row["target"] == host && row["tool"] == "arev")
+            .unwrap_or_else(|| panic!("no arev row for {host}: {preview}"));
+        assert_eq!(row["change"], "replace", "{host}: {row}");
+    }
+
+    fixture.checked(&[&["sync", "--apply", "--json"][..], &hosts[..]].concat());
+    let launcher = fixture
+        .store
+        .home()
+        .canonicalize()
+        .unwrap()
+        .join("bin/asuite");
+    let config: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    assert_eq!(config["mcpServers"]["arev"]["command"], json!(launcher));
+    assert_eq!(
+        config["mcpServers"]["arev"]["args"],
+        json!(["mcp-shim", "arev"])
+    );
+    let table: toml::Table = toml::from_str(&fs::read_to_string(&codex).unwrap()).unwrap();
+    let entry = &table["mcp_servers"]["arev"];
+    assert_eq!(entry["command"].as_str(), launcher.to_str());
+    assert_eq!(entry["args"][0].as_str(), Some("mcp-shim"));
+    assert_eq!(entry["args"][1].as_str(), Some("arev"));
+
+    let report = fixture.checked(&["status", "--json"]);
+    // The catalog here holds arev alone.
+    let tool = &report["tools"][0];
+    let states: Vec<_> = tool["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|host| {
+            (
+                host["target"].as_str().unwrap(),
+                host["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(states.contains(&("claude", "aligned")), "{tool}");
+    assert!(states.contains(&("codex", "aligned")), "{tool}");
+}

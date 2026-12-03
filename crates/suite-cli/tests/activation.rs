@@ -1510,6 +1510,13 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
             .unwrap()
             .starts_with("ls -ld -- ")
     );
+    // Edited after the interruption: the rerun is refused, so it is drift.
+    let config = fixture.home.join(".codex/config.toml");
+    let bytes = fs::read(&config).unwrap();
+    fs::write(&config, [&bytes[..], b"\n[foreign]\nkey = 1\n"].concat()).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "host-entry-drift");
+    fs::write(&config, &bytes).unwrap();
     let (image, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
     suite_hosts::receipt::write_receipt(&path, &image, Some(&clean)).unwrap();
 
@@ -1528,6 +1535,27 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
         unreadable["repair"],
         format!("ls -ld -- '{}'", install.display())
     );
+
+    // A stale entry whose own receipt is invalid gets an inspection, since
+    // sync refuses past that receipt.
+    fixture.stage(
+        "fixture",
+        "1.1.0",
+        "exit 0",
+        Some(
+            json!({"version": "1.1.0", "mcp": {"server": "fixture", "tools": [
+                {"name": "read_entry", "readOnly": true},
+                {"name": "list_entries", "readOnly": true}
+            ]}}),
+        ),
+    );
+    fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
+    fs::write(&path, "not json").unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "host-entry-stale");
+    assert!(code(&status, "host-receipt-invalid").is_some());
+    let stale = code(&status, "host-entry-stale").unwrap();
+    assert!(stale["repair"].as_str().unwrap().starts_with("ls -ld -- "));
 }
 
 #[test]

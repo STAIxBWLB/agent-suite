@@ -17,7 +17,7 @@ use suite_catalog::{
 };
 use suite_hosts::{
     console,
-    entry::inspect_entry,
+    entry::{inspect_entry, pending_resumable},
     hosts::{Scope, TABLE},
     paths::{HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths},
     receipt::{self, Receipt, Target},
@@ -78,7 +78,8 @@ pub fn status(
         }
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
-    let receipts = owned_receipts(store, &mut findings);
+    let mut invalid_receipts = BTreeSet::new();
+    let receipts = owned_receipts(store, &mut findings, &mut invalid_receipts);
     // Without readable receipts a drifted entry looks like skew, and a sync
     // repair cannot succeed: print inspection commands for host states.
     let receipts_unreadable = findings
@@ -192,6 +193,7 @@ pub fn status(
                     HostContext {
                         paths: &host_paths,
                         receipts_unreadable,
+                        invalid_receipts: &invalid_receipts,
                         mcp,
                         manifest_known,
                     },
@@ -238,7 +240,11 @@ pub fn status(
     Ok(Status { tools, findings })
 }
 
-fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, Receipt)> {
+fn owned_receipts(
+    store: &Store,
+    findings: &mut Vec<Finding>,
+    invalid: &mut BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, Receipt)> {
     let directory = store.home().join("receipts");
     let unreadable = |path: &Path, error: &io::Error| {
         finding(
@@ -295,11 +301,14 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
         match read() {
             Ok(Some(receipt)) => receipts.push((path, receipt)),
             Ok(None) => {}
-            Err(error) => findings.push(finding(
-                "host-receipt-invalid",
-                format!("{}: {error}", path.display()),
-                "asuite sync --json",
-            )),
+            Err(error) => {
+                findings.push(finding(
+                    "host-receipt-invalid",
+                    format!("{}: {error}", path.display()),
+                    "asuite sync --json",
+                ));
+                invalid.insert(path);
+            }
         }
     }
     receipts
@@ -308,6 +317,7 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
 struct HostContext<'a> {
     paths: &'a HostPaths,
     receipts_unreadable: bool,
+    invalid_receipts: &'a BTreeSet<PathBuf>,
     mcp: &'a Mcp,
     manifest_known: bool,
 }
@@ -329,8 +339,15 @@ fn host_alignment(
         if !active {
             return Ok(actual.is_some().then_some("host-tool-no-active-version"));
         }
-        if receipt.is_some_and(|(_, receipt)| receipt.pending.is_some()) {
-            return Ok(Some("host-entry-pending"));
+        if let Some((_, receipt)) = receipt
+            && let Some(pending) = &receipt.pending
+        {
+            // Edited after the interruption: the rerun is refused too.
+            return Ok(Some(if pending_resumable(target, pending)? {
+                "host-entry-pending"
+            } else {
+                "host-entry-drift"
+            }));
         }
         if let Some((_, receipt)) = receipt
             && inspect_entry(target, Some(&receipt.after))? != actual
@@ -383,7 +400,7 @@ fn host_alignment(
         let shim = tool.uses_mcp_shim() && args == ["mcp-shim", tool.id.as_str()];
         direct = tool.uses_mcp_shim() && !shim;
         let wanted = if shim {
-            host_entry(&target.host, Path::new(executable), &args, context.mcp)
+            host_entry(&target.host, &bin.join("asuite"), &args, context.mcp)
         } else {
             let binary = mcp_binary(tool, context.mcp)
                 .map_or_else(|| executable.into(), |binary| bin.join(binary));
@@ -395,6 +412,10 @@ fn host_alignment(
             "host-entry-stale"
         }))
     };
+    // A sync repair cannot succeed past an unreadable or invalid receipt.
+    let sync_blocked = context.receipts_unreadable
+        || receipt::receipt_path(&store.home().join("receipts"), target)
+            .is_ok_and(|path| context.invalid_receipts.contains(&path));
     let state = match inspect() {
         Ok(state) => state?,
         Err(error) => {
@@ -433,13 +454,7 @@ fn host_alignment(
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-stale" {
-        let repair = skew_repair(
-            &tool.id,
-            target,
-            context.paths,
-            context.receipts_unreadable,
-            direct,
-        );
+        let repair = skew_repair(&tool.id, target, context.paths, sync_blocked, direct);
         findings.push(finding(
             state,
             format!(
@@ -451,13 +466,7 @@ fn host_alignment(
             repair,
         ));
     } else if state == "host-entry-skew" {
-        let repair = skew_repair(
-            &tool.id,
-            target,
-            context.paths,
-            context.receipts_unreadable,
-            false,
-        );
+        let repair = skew_repair(&tool.id, target, context.paths, sync_blocked, false);
         findings.push(finding(
             state,
             format!("{} {} entry in {}", tool.id, target.host, file.display()),

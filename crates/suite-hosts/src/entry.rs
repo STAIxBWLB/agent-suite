@@ -313,6 +313,13 @@ pub fn plan_entry(
     })
 }
 
+/// Whether the file is still where an interrupted operation left it, so
+/// rerunning that operation with its original options can complete it.
+pub fn pending_resumable(target: &Target, pending: &Pending) -> Result<bool> {
+    let actual = receipt::image_digest(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?)?;
+    Ok(actual == pending.start || actual == pending.result)
+}
+
 /// Inspect the MCP value with the same codec used by sync. An image selects a receipt
 /// snapshot; otherwise the current file is read without taking a write lock.
 pub fn inspect_entry(target: &Target, image: Option<&Image>) -> Result<Option<Value>> {

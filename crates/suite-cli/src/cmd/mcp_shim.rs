@@ -118,15 +118,28 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
     for (id, version) in versions {
         if let Some(tool) = context.catalog.get(id)
             && tool.uses_mcp_shim()
-            && let Err(error) =
-                snapshot::ensure(&context.store, tool, version, |backend, shared, lease| {
+            && let Err(error) = snapshot::ensure(
+                &context.store,
+                tool,
+                version,
+                |backend, shared, lease| {
                     let Some(env_allowlist) = shared else {
                         return suite_shim::capture(backend, None);
                     };
-                    // A private suite home keeps capture off the live shared socket.
-                    let private = tempfile::Builder::new()
-                        .prefix(".capture-")
-                        .tempdir_in(context.store.home())?;
+                    // A private suite home keeps capture off the live shared socket;
+                    // /tmp keeps its socket path short whatever the suite home is.
+                    let private = match tempfile::Builder::new()
+                        .prefix("asuite-capture-")
+                        .tempdir_in("/tmp")
+                    {
+                        Ok(private) => private,
+                        Err(error) => {
+                            eprintln!(
+                                "{id} {version}: cannot create a private capture directory in /tmp: {error}; capturing over stdio, so shared sessions skip snapshot verification"
+                            );
+                            return suite_shim::capture(backend, None);
+                        }
+                    };
                     let version = version.to_string();
                     let connect = |cwd: &std::path::Path| {
                         // ponytail: a backend left idle by capture exits after one second.
@@ -142,7 +155,8 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                         )
                     };
                     suite_shim::capture(backend, Some(&connect))
-                })
+                },
+            )
         {
             eprintln!(
                 "{id} {version}: MCP snapshot capture failed: {error}; run asuite sync --tools {id} --apply to retry"

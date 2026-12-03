@@ -16,7 +16,7 @@ use std::{
     },
     path::PathBuf,
 };
-use suite_shim::{Backend, Snapshot};
+use suite_shim::{Backend, Snapshot, Transport};
 
 fn snapshot_path(store: &Store, tool: &str, version: &Version) -> PathBuf {
     store
@@ -167,12 +167,21 @@ pub fn ensure(
             return Err(format!("claim stale marker {}: {error}", marker.display()).into());
         }
     };
-    if !had_stale_marker && matches!(load(store, &tool.id, version), Ok(Some(_))) {
+    // Same transport rule as `mcp-shim`: shared only when the installed manifest says so.
+    // Resolve errors flow through `result` so a claimed stale marker is restored.
+    let resolved = backend(store, tool, version);
+    let transport = match &resolved {
+        Ok((_, Some(_))) => Transport::Shared,
+        _ => Transport::Stdio,
+    };
+    // A stdio snapshot of a shared tool stays eligible for a socket recapture.
+    if !had_stale_marker
+        && matches!(load(store, &tool.id, version), Ok(Some(snapshot)) if snapshot.transport == transport)
+    {
         return Ok(());
     }
     let result = (|| {
-        // Same transport rule as `mcp-shim`: shared only when the installed manifest says so.
-        let (backend, shared_env) = backend(store, tool, version)?;
+        let (backend, shared_env) = resolved?;
         let snapshot = capture(&backend, shared_env.as_deref(), lease.as_fd())?;
         let bytes = serde_json::to_vec(&snapshot)?;
         let temporary = tempfile::Builder::new()

@@ -140,14 +140,31 @@ mcp = { server = "plain-fixture" }
             "shared sessions must not mark a socket snapshot stale: {version}"
         );
     }
+    let status = checked(command(binary).args(["status", "--json"]).output().unwrap());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert!(
-        fs::read_dir(&suite).unwrap().all(|entry| !entry
+        status["findings"]
+            .as_array()
             .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".capture-")),
-        "capture must remove its private suite home"
+            .iter()
+            .all(|finding| finding["code"] != "stale-snapshot"),
+        "{status}"
     );
+    if !lifetime {
+        // A legacy stdio snapshot of a shared tool is recaptured over the socket.
+        let path = snapshots.join(format!("{VERSION}.json"));
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("transport");
+        fs::write(&path, legacy.to_string()).unwrap();
+        command(binary)
+            .args(["sync", "--tools", "shared-fixture", "--apply"])
+            .output()
+            .unwrap();
+        let recaptured: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(recaptured["transport"], "shared");
+    }
 }
 
 #[test]

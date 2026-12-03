@@ -317,8 +317,11 @@ fn install(
             update && options.dry_run,
         )?;
     }
-    if options.dry_run || selection.is_empty() {
-        return show_plan(&selection, &held, options);
+    if options.dry_run {
+        return show_plan(&selection, &held, adopt, options);
+    }
+    if selection.is_empty() && !adopt {
+        return show_no_activation(&held, options.json);
     }
     let candidates = selection.clone();
     let prepared = candidates
@@ -339,15 +342,30 @@ fn install(
     if version.is_none() {
         check_candidates(context, &mut selection, &mut held, false)?;
     }
+    if adopt {
+        for hold in &mut held {
+            // Resolve the pointer again under the lock before provisioning links.
+            let current = activate::pointer(&context.store, &hold.id, "current")?
+                .filter(|current| current.cmp_precedence(&hold.candidate).is_gt())
+                .ok_or_else(|| {
+                    format!(
+                        "{} active version changed during adoption. Rerun the install command.",
+                        hold.id
+                    )
+                })?;
+            hold.current = current.clone();
+            selection.insert(hold.id.clone(), current);
+        }
+    }
     if selection.is_empty() {
-        return show_plan(&selection, &held, options);
+        return show_no_activation(&held, options.json);
     }
     for (id, install) in prepared {
-        if selection.contains_key(&id) {
+        if selection.get(&id) == candidates.get(&id) {
             locked.promote(install)?;
         }
     }
-    let result = activate::activate(
+    let mut result = activate::activate(
         &locked,
         &context.catalog,
         &selection,
@@ -355,10 +373,18 @@ fn install(
         &context.user_bin,
         adopt,
     )?;
+    if adopt {
+        for hold in &held {
+            selection.remove(&hold.id);
+        }
+        result
+            .changes
+            .retain(|change| selection.contains_key(&change.id));
+    }
     let console_warnings = sync::refresh_console(context, &selection);
     drop(locked);
     mcp_shim::capture(context, &selection);
-    show_activation(&result, &console_warnings, &held, options.json)
+    show_activation(&result, &console_warnings, &held, adopt, options.json)
 }
 
 fn check_candidates(
@@ -397,7 +423,7 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         Ok(BTreeMap::from([(id.to_owned(), version)]))
     };
     if options.dry_run {
-        return show_plan(&selected()?, &[], options);
+        return show_plan(&selected()?, &[], false, options);
     }
     let locked = context.store.lock()?;
     let candidates = selected()?;
@@ -413,6 +439,7 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         &result,
         &sync::refresh_console(context, &candidates),
         &[],
+        false,
         options.json,
     )
 }
@@ -541,7 +568,28 @@ fn version_text(version: Option<&Version>) -> String {
     version.map_or_else(|| "-".into(), Version::to_string)
 }
 
-fn show_plan(selection: &BTreeMap<String, Version>, held: &[Hold], options: Options) -> Result<()> {
+fn show_no_activation(held: &[Hold], json: bool) -> Result<()> {
+    show_activation(
+        &Activation {
+            changes: Vec::new(),
+            compatibility: Vec::new(),
+            live_older: Vec::new(),
+            preserved_links: Vec::new(),
+            inspection_warning: None,
+        },
+        &[],
+        held,
+        false,
+        json,
+    )
+}
+
+fn show_plan(
+    selection: &BTreeMap<String, Version>,
+    held: &[Hold],
+    adopt: bool,
+    options: Options,
+) -> Result<()> {
     if options.json {
         #[derive(Serialize)]
         struct Plan<'a> {
@@ -564,7 +612,7 @@ fn show_plan(selection: &BTreeMap<String, Version>, held: &[Hold], options: Opti
             report.note(&format!("{id} {version}"), "value");
         }
     }
-    show_holds(&mut report, held);
+    show_holds(&mut report, held, adopt, true);
     print_report(&report, color)
 }
 
@@ -572,6 +620,7 @@ fn show_activation(
     result: &Activation,
     console_warnings: &[String],
     held: &[Hold],
+    adopt: bool,
     json: bool,
 ) -> Result<()> {
     if json {
@@ -589,7 +638,11 @@ fn show_activation(
         });
     }
     let (mut report, color) = report();
-    report.section("Active versions", None);
+    if result.changes.is_empty() {
+        report.line("No activation changes.");
+    } else {
+        report.section("Active versions", None);
+    }
     for change in &result.changes {
         report.note(
             &format!(
@@ -613,11 +666,11 @@ fn show_activation(
         report.bullet("warn", warning, false);
     }
     show_inspection_warning(&mut report, result.inspection_warning.as_deref());
-    show_holds(&mut report, held);
+    show_holds(&mut report, held, adopt, false);
     print_report(&report, color)
 }
 
-fn show_holds(report: &mut Report, held: &[Hold]) {
+fn show_holds(report: &mut Report, held: &[Hold], adopt: bool, dry_run: bool) {
     for hold in held {
         report.note(
             &format!(
@@ -629,10 +682,17 @@ fn show_holds(report: &mut Report, held: &[Hold]) {
             ),
             "value",
         );
-        report.next(&format!(
-            "asuite install {} --version {}",
-            hold.id, hold.candidate
-        ));
+        if adopt && dry_run {
+            report.next(&format!(
+                "asuite install {} --adopt --version {}",
+                hold.id, hold.current
+            ));
+        } else if !adopt {
+            report.next(&format!(
+                "asuite install {} --version {}",
+                hold.id, hold.candidate
+            ));
+        }
     }
 }
 

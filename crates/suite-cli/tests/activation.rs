@@ -238,6 +238,50 @@ fn implicit_install_and_update_hold_newer_active_versions() {
 }
 
 #[test]
+fn all_held_install_and_update_use_activation_json() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "2.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
+
+    for args in [&["update", "--json"][..], &["install", "fixture", "--json"]] {
+        let output = fixture.checked(args);
+        assert_eq!(output["changes"], json!([]));
+        assert_eq!(output["console_warnings"], json!([]));
+        assert_eq!(output["held"][0]["current"], "2.0.0");
+        assert!(output.get("dry_run").is_none());
+        assert!(output.get("activate").is_none());
+    }
+}
+
+#[test]
+fn held_adoption_links_to_the_current_version() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.stage("fixture", "3.0.0", "printf 'current'", None);
+    fixture.checked(&["install", "fixture", "--version", "3.0.0", "--json"]);
+    let user = fixture.bin("fixture");
+    let legacy = fixture.home.join("legacy/fixture/2.0.0/bin/fixture");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "legacy executable").unwrap();
+    fs::remove_file(&user).unwrap();
+    symlink(&legacy, &user).unwrap();
+
+    let plan = fixture.run(&["install", "fixture", "--adopt", "--dry-run"]);
+    assert!(plan.status.success());
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("--adopt --version 3.0.0"));
+    assert_eq!(fs::read_link(&user).unwrap(), legacy);
+
+    let output = fixture.checked(&["install", "fixture", "--adopt", "--json"]);
+    assert_eq!(output["changes"], json!([]));
+    assert_eq!(output["held"][0]["current"], "3.0.0");
+    assert_eq!(output["held"][0]["candidate"], "2.0.0");
+    assert_eq!(
+        fs::read_link(&user).unwrap(),
+        fixture.store.home().join("bin/fixture")
+    );
+    assert_eq!(fixture.command(&user).output().unwrap().stdout, b"current");
+}
+
+#[test]
 fn adopt_uses_the_version_behind_the_legacy_path_link() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage("fixture", "2.0.0", "exit 0", None);

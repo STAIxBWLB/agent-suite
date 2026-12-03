@@ -1,6 +1,6 @@
 {
   "name": "@staix/agent-mem",
-  "version": "0.46.0",
+  "version": "0.47.0",
   "mcp": {
     "server": "amem",
     "skills": true,

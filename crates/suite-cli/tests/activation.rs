@@ -162,6 +162,44 @@ fn list_offline(fixture: &Fixture, args: &[&str]) -> Output {
 }
 
 #[test]
+fn list_skips_registry_lookups_for_inactive_tools() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "inactive"
+kind = "npm"
+source = "inactive"
+pin = "1.0.0"
+binaries = ["inactive"]
+"#,
+    );
+    let bun = fixture.bin("bun");
+    fs::create_dir_all(bun.parent().unwrap()).unwrap();
+    fs::write(
+        &bun,
+        r#"#!/bin/sh
+touch "$HOME/lookup-ran"
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", bun.parent().unwrap().display()),
+        )
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(!fixture.home.join("lookup-ran").exists());
+    let list: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(list["tools"][0]["latest"], "1.0.0");
+}
+
+#[test]
 fn implicit_install_and_update_hold_newer_active_versions() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage("fixture", "1.0.0", "exit 0", None);
@@ -174,7 +212,9 @@ fn implicit_install_and_update_hold_newer_active_versions() {
     assert_eq!(plan["held"][0]["pin"], "1.0.0");
     let text = fixture.run(&["update", "--dry-run"]);
     assert!(text.status.success());
-    assert!(String::from_utf8_lossy(&text.stdout).contains("would downgrade"));
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("would downgrade"));
+    assert!(text.contains("asuite install fixture --version 1.0.0"));
     let install = fixture.checked(&["install", "fixture", "--json"]);
     assert_eq!(install["held"], plan["held"]);
 

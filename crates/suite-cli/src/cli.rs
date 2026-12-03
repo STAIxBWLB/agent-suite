@@ -443,6 +443,19 @@ fn list(context: &Context, json: bool) -> Result<()> {
         Ok(live) => (live, None),
         Err(error) => (process::leases(&context.store)?, Some(error.to_string())),
     };
+    let registry_versions: BTreeMap<_, _> = std::thread::scope(|scope| {
+        let lookups: Vec<_> = context
+            .catalog
+            .tools
+            .iter()
+            .filter(|tool| selected.contains_key(&tool.id))
+            .map(|tool| (tool.id.as_str(), scope.spawn(move || latest(context, tool))))
+            .collect();
+        lookups
+            .into_iter()
+            .filter_map(|(id, lookup)| lookup.join().ok()?.ok().map(|version| (id, version)))
+            .collect()
+    });
     let tools = context
         .catalog
         .tools
@@ -452,12 +465,12 @@ fn list(context: &Context, json: bool) -> Result<()> {
             let installed = activate::installed_versions(&context.store, id)?;
             let current = selected.get(id);
             let pin = tool.pin.as_ref();
-            let registry = latest(context, tool).ok();
-            let candidate = pin.or(registry.as_ref());
+            let registry = registry_versions.get(id);
+            let candidate = pin.or(registry);
             let held = current
                 .zip(candidate)
                 .is_some_and(|(current, candidate)| current.cmp_precedence(candidate).is_gt());
-            let latest = [pin, registry.as_ref(), current]
+            let latest = [pin, registry, current]
                 .into_iter()
                 .flatten()
                 .max()
@@ -616,6 +629,10 @@ fn show_holds(report: &mut Report, held: &[Hold]) {
             ),
             "value",
         );
+        report.next(&format!(
+            "asuite install {} --version {}",
+            hold.id, hold.candidate
+        ));
     }
 }
 

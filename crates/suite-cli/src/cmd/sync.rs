@@ -617,8 +617,16 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         .count();
     if mode != Mode::Preview && refused > 0 {
         let targets = if refused == 1 { "target" } else { "targets" };
+        let written = actions
+            .iter()
+            .any(|action| !matches!(action.change.as_str(), "refused" | "skipped" | "unchanged"));
+        let others = if written {
+            "the other changes were written"
+        } else {
+            "no other changes were written"
+        };
         return Err(format!(
-            "{refused} sync {targets} refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
+            "{refused} sync {targets} refused the requested action; {others}. Resolve each refusal listed above, then rerun the same asuite sync command"
         )
         .into());
     }

@@ -3558,4 +3558,46 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
         ),
         "{stderr}"
     );
+
+    // A repeated apply changes nothing and only meets the refusals again.
+    let output = fixture.run(&[&["sync"][..], &hosts[..], &["--apply"]].concat());
+    assert!(!output.status.success());
+    let again = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        again.ends_with("  Applied: no changes; 2 refused.\n"),
+        "{again}"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(
+            "2 sync targets refused the requested action; no other changes were written."
+        ),
+        "{stderr}"
+    );
+
+    let output = fixture.run(&[&["sync"][..], &hosts[..], &["--undo"]].concat());
+    assert!(output.status.success());
+    let undone = String::from_utf8(output.stdout).unwrap();
+    assert!(undone.contains("  mcp fixture removed\n"), "{undone}");
+    assert!(undone.ends_with("  Undone: 4 removed.\n"), "{undone}");
+
+    // Undo of a replaced foreign entry restores its before image.
+    let gemini = fixture.home.join(".gemini/settings.json");
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    fs::write(
+        &gemini,
+        json!({"mcpServers": {"fixture": {"command": "/legacy/fixture"}}}).to_string(),
+    )
+    .unwrap();
+    let gemini_hosts = ["sync", "--hosts", "gemini", "--tools", "fixture"];
+    fixture.checked(&[&gemini_hosts[..], &["--apply", "--json"]].concat());
+    let output = fixture.run(&[&gemini_hosts[..], &["--undo"]].concat());
+    assert!(output.status.success());
+    let restored = String::from_utf8(output.stdout).unwrap();
+    assert!(restored.contains("  mcp fixture restored\n"), "{restored}");
+    assert!(
+        restored.contains("Undone: ") && restored.contains("1 restored"),
+        "{restored}"
+    );
+    assert!(!restored.contains("will "), "{restored}");
 }

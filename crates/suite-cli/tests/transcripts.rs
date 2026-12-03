@@ -22,12 +22,21 @@ const SOCKET_SENTINEL: &[u8] = b"occupied by a non-socket";
 const FALLBACK_MESSAGE: &str = "serving this session with a stdio backend";
 const FIXTURES: &str = "../../tests/transcripts/v1";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Stdio,
+    BlockedSocket,
+    Shared,
+}
+
 struct InstalledFixture {
     _temp: TempDir,
     home: PathBuf,
     suite: PathBuf,
     id: String,
+    version: Version,
     blocked_socket: Option<PathBuf>,
+    transport: Transport,
 }
 
 impl InstalledFixture {
@@ -38,8 +47,22 @@ impl InstalledFixture {
         tools: Value,
         server_discover: Value,
         stateless_tools: Value,
-        shared_unavailable: bool,
+        transport: Transport,
     ) -> Self {
+        let metadata = if transport == Transport::Shared {
+            serde_json::from_str(family_release_manifest(id)).unwrap()
+        } else {
+            json!({
+                "version": VERSION,
+                "mcp": {
+                    "server": id,
+                    "tools": [],
+                    "shared": transport == Transport::BlockedSocket
+                }
+            })
+        };
+        let manifest = Manifest::parse(&serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let version = manifest.version.clone();
         // Keep the versioned path within the macOS Unix-socket limit.
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let home = temp.path().join("home");
@@ -50,7 +73,7 @@ impl InstalledFixture {
         fs::write(
             suite.join("catalog.toml"),
             format!(
-                "version = 1\n\n[[tools]]\nid = \"{id}\"\nkind = \"release\"\nsource = \"fixture/{id}\"\npin = \"{VERSION}\"\nbinaries = [\"{id}\"]\nmcp = {{ server = \"{id}\" }}\n"
+                "version = 1\n\n[[tools]]\nid = \"{id}\"\nkind = \"release\"\nsource = \"fixture/{id}\"\npin = \"{version}\"\nbinaries = [\"{id}\"]\nmcp = {{ server = \"{id}\" }}\n"
             ),
         )
         .unwrap();
@@ -58,9 +81,11 @@ impl InstalledFixture {
         let store = Store::new(&suite);
         let catalog = Catalog::load(&suite).unwrap();
         let tool = catalog.get(id).unwrap();
-        let version = Version::parse(VERSION).unwrap();
         let backend = include_str!("../../../tests/transcripts/replay-backend.py");
         let default_config = json!({
+            "tool": id,
+            "version": version,
+            "env": metadata["mcp"]["env"],
             "initialize": initialize,
             "tools": tools,
             "serverDiscover": server_discover,
@@ -68,14 +93,6 @@ impl InstalledFixture {
             "serverInfo": { "name": server_name, "version": "fixture" },
             "expected": []
         });
-        let mut metadata = json!({
-            "version": VERSION,
-            "mcp": { "server": id, "tools": [] }
-        });
-        if shared_unavailable {
-            metadata["mcp"]["shared"] = json!(true);
-        }
-        let manifest = Manifest::parse(&serde_json::to_vec(&metadata).unwrap()).unwrap();
         store
             .install_staged(tool, &version, |root| {
                 let program = root.join("server.py");
@@ -110,11 +127,11 @@ impl InstalledFixture {
         let snapshot = suite
             .join("snapshots")
             .join(id)
-            .join(format!("{VERSION}.json"));
+            .join(format!("{version}.json"));
         let captured: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
         assert_eq!(captured["lazy"], true, "{id} fixture snapshot");
 
-        let blocked_socket = shared_unavailable.then(|| {
+        let blocked_socket = (transport == Transport::BlockedSocket).then(|| {
             let path = suite_mux::prepare_socket_path(&suite, id, VERSION).unwrap();
             fs::write(&path, SOCKET_SENTINEL).unwrap();
             path
@@ -125,7 +142,9 @@ impl InstalledFixture {
             home,
             suite,
             id: id.into(),
+            version,
             blocked_socket,
+            transport,
         }
     }
 
@@ -144,7 +163,7 @@ impl InstalledFixture {
             .suite
             .join("pkgs")
             .join(&self.id)
-            .join(VERSION)
+            .join(self.version.to_string())
             .join("server.py");
         self.run_process(
             backend.to_str().unwrap(),
@@ -172,7 +191,9 @@ impl InstalledFixture {
             .env("AGENT_SUITE_HOME", &self.suite)
             .env("AGENTHUB_HOME", self._temp.path().join("hub"));
         if let Some(case_file) = case_file {
-            command.env("ASUITE_TRANSCRIPT_CASE_CONFIG", case_file);
+            command
+                .current_dir(case_file.parent().unwrap())
+                .env("ASUITE_TRANSCRIPT_CASE_CONFIG", case_file);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -297,7 +318,9 @@ fn case_config(case: &Value) -> Value {
 }
 
 fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Value) -> bool {
-    let config_path = temp.path().join(format!("case-{index}.json"));
+    let case_dir = temp.path().join(format!("case-{index}"));
+    fs::create_dir(&case_dir).unwrap();
+    let config_path = case_dir.join("case.json");
     fs::write(
         &config_path,
         serde_json::to_vec(&case_config(case)).unwrap(),
@@ -335,20 +358,28 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
     if let Some(path) = &fixture.blocked_socket {
         assert_eq!(fs::read(path).unwrap(), SOCKET_SENTINEL);
     } else {
-        assert!(
-            !fell_back,
-            "a manifest without shared MCP should use stdio directly"
-        );
-        assert!(!fixture.suite.join("run/mcp").exists());
+        assert!(!fell_back, "{} fell back to stdio", fixture.id);
+        if fixture.transport == Transport::Stdio {
+            assert!(!fixture.suite.join("run/mcp").exists());
+        }
     }
     fell_back
+}
+
+fn family_release_manifest(tool: &str) -> &'static str {
+    match tool {
+        "amem" => include_str!("../../../contracts/fixtures/amem.manifest.json"),
+        "vmem" => include_str!("../../../contracts/fixtures/vmem.manifest.json"),
+        "ares" => include_str!("../../../contracts/fixtures/ares.manifest.json"),
+        _ => unreachable!(),
+    }
 }
 
 fn family_fixture(
     tool: &str,
     package_file: &str,
     tools_override: Option<&Value>,
-    shared_unavailable: bool,
+    transport: Transport,
 ) -> InstalledFixture {
     let package_cases = rows(package_file);
     let default = package_cases
@@ -374,7 +405,7 @@ fn family_fixture(
         tools,
         stateless.0,
         stateless.1,
-        shared_unavailable,
+        transport,
     )
 }
 
@@ -418,12 +449,17 @@ fn exercise_files(fixture: &InstalledFixture, files: &[&str]) -> bool {
 
 #[test]
 fn family_mcp_transcripts_match_through_the_shim() {
-    for shared_unavailable in [false, true] {
-        exercise_family_transcripts(shared_unavailable);
+    for transport in [
+        Transport::Stdio,
+        Transport::BlockedSocket,
+        Transport::Shared,
+    ] {
+        exercise_family_transcripts(transport);
     }
 }
 
-fn exercise_family_transcripts(shared_unavailable: bool) {
+fn exercise_family_transcripts(transport: Transport) {
+    let mut verified_shared = false;
     for (tool, protocol_file, package_file) in [
         ("amem", "agent-mem-protocol.jsonl", "agent-mem.jsonl"),
         ("vmem", "vault-mem-protocol.jsonl", "vault-mem.jsonl"),
@@ -433,7 +469,13 @@ fn exercise_family_transcripts(shared_unavailable: bool) {
             "agent-research.jsonl",
         ),
     ] {
-        let fixture = family_fixture(tool, package_file, None, shared_unavailable);
+        if transport == Transport::Shared {
+            let manifest = Manifest::parse(family_release_manifest(tool).as_bytes()).unwrap();
+            if !manifest.mcp.is_some_and(|mcp| mcp.shared) {
+                continue;
+            }
+        }
+        let fixture = family_fixture(tool, package_file, None, transport);
         let mut fell_back = exercise_files(&fixture, &[protocol_file]);
         let temp = tempfile::tempdir().unwrap();
         let cases = rows(package_file);
@@ -445,21 +487,36 @@ fn exercise_family_transcripts(shared_unavailable: bool) {
             let custom = case
                 .get("tools")
                 .filter(|tools| *tools != default_tools)
-                .map(|tools| family_fixture(tool, package_file, Some(tools), shared_unavailable));
+                .map(|tools| family_fixture(tool, package_file, Some(tools), transport));
             fell_back |= run_case(custom.as_ref().unwrap_or(&fixture), &temp, index, case);
         }
-        assert_eq!(fell_back, shared_unavailable, "{tool} transcript fallback");
+        assert_eq!(
+            fell_back,
+            transport == Transport::BlockedSocket,
+            "{tool} transcript fallback"
+        );
+        if transport == Transport::Shared {
+            assert!(
+                (0..cases.len()).any(|index| temp
+                    .path()
+                    .join(format!("case-{index}/case.shared"))
+                    .exists()),
+                "{tool} transcripts never reached the shared listener"
+            );
+            verified_shared = true;
+        }
     }
+    assert!(transport != Transport::Shared || verified_shared);
 }
 
 #[test]
 fn stateless_mcp_transcripts_match_through_the_shim() {
-    for shared_unavailable in [false, true] {
-        exercise_stateless_transcripts(shared_unavailable);
+    for transport in [Transport::Stdio, Transport::BlockedSocket] {
+        exercise_stateless_transcripts(transport);
     }
 }
 
-fn exercise_stateless_transcripts(shared_unavailable: bool) {
+fn exercise_stateless_transcripts(transport: Transport) {
     let (discovery, stateless_tools) = stateless_defaults();
     let fixture = InstalledFixture::new(
         "fixture",
@@ -472,10 +529,10 @@ fn exercise_stateless_transcripts(shared_unavailable: bool) {
         stateless_tools["tools"].clone(),
         discovery,
         stateless_tools,
-        shared_unavailable,
+        transport,
     );
     assert_eq!(
         exercise_files(&fixture, &["2026-07-28.jsonl"]),
-        shared_unavailable
+        transport == Transport::BlockedSocket
     );
 }

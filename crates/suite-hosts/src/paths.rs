@@ -39,7 +39,7 @@ pub struct Roots {
     pub legacy: Vec<PathBuf>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct HostPaths {
     pub paths: BTreeMap<String, Vec<PathBuf>>,
     pub legacy_paths: BTreeMap<String, Vec<PathBuf>>,

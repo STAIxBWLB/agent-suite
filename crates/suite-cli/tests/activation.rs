@@ -1505,6 +1505,13 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
     assert_eq!(codex(&status)["state"], "host-entry-pending");
     let pending = code(&status, "host-entry-pending").unwrap();
     assert!(
+        pending["detail"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted asuite sync --apply"),
+        "{pending}"
+    );
+    assert!(
         pending["repair"]
             .as_str()
             .unwrap()
@@ -1536,8 +1543,8 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
         format!("ls -ld -- '{}'", install.display())
     );
 
-    // A stale entry whose own receipt is invalid gets an inspection, since
-    // sync refuses past that receipt.
+    // A stale entry whose receipt path is not a regular file gets an
+    // inspection, since sync refuses past that receipt.
     fixture.stage(
         "fixture",
         "1.1.0",
@@ -1550,12 +1557,19 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
         ),
     );
     fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
-    fs::write(&path, "not json").unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     let status = fixture.checked(&["status", "--json"]);
     assert_eq!(codex(&status)["state"], "host-entry-stale");
-    assert!(code(&status, "host-receipt-invalid").is_some());
     let stale = code(&status, "host-entry-stale").unwrap();
     assert!(stale["repair"].as_str().unwrap().starts_with("ls -ld -- "));
+    assert!(
+        stale["detail"]
+            .as_str()
+            .unwrap()
+            .contains("sync refuses it"),
+        "{stale}"
+    );
 }
 
 #[test]

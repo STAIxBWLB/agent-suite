@@ -2776,65 +2776,157 @@ fn arev_setup_entries_move_to_the_shim_and_report_aligned() {
     ))
     .unwrap();
     let version = manifest["version"].as_str().unwrap().to_owned();
-    fixture.stage_with("arev", &version, "exit 0", Some(manifest), |root| {
+    // Answers what a sync-time MCP snapshot asks for.
+    let backend = r#"
+exec python3 -u -c '
+import json, sys
+results = {
+    "initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                   "serverInfo": {"name": "arev", "version": "0.14.0"}},
+    "server/discover": {"supportedVersions": ["2026-07-28"],
+                        "capabilities": {"tools": {"listChanged": False}}},
+    "tools/list": {"tools": []},
+    "resources/list": {"resources": []},
+    "resources/templates/list": {"resourceTemplates": []},
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if request["method"] in results:
+        reply["result"] = results[request["method"]]
+    else:
+        reply["error"] = {"code": -32601, "message": "unknown method"}
+    print(json.dumps(reply))
+'
+"#;
+    fixture.stage_with("arev", &version, backend, Some(manifest), |root| {
         let skill = root.join("skills/arev-review");
         fs::create_dir_all(&skill).unwrap();
         fs::write(skill.join("SKILL.md"), "---\nname: arev-review\n---\n").unwrap();
     });
     fixture.checked(&["install", "arev", "--json"]);
 
-    // What `arev setup` wrote before it deferred to asuite: a versioned path.
+    // Seed every host with what `arev setup` wrote before it deferred to
+    // asuite: a foreign entry naming a versioned package path. A direct
+    // sync writes each host's own format; dropping its receipts and
+    // pointing it at a versioned path makes the MCP entry foreign.
+    let workspace = fixture._temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.to_str().unwrap();
+    let all = [
+        "--hosts",
+        "agy,claude,codex,copilot,gemini,jcode,kimi,opencode,pi,qwen",
+        "--workspace",
+        workspace,
+        "--tools",
+        "arev",
+    ];
+    let is_mcp = |row: &&Value| {
+        let target = row["target"].as_str().unwrap();
+        row["tool"] == "arev" && !target.starts_with("skill:") && target != "console"
+    };
+    let seeded =
+        fixture.checked(&[&["sync", "--direct", "--apply", "--json"][..], &all[..]].concat());
+    let mcp_rows: Vec<_> = seeded.as_array().unwrap().iter().filter(is_mcp).collect();
+    let mut hosts: Vec<String> = mcp_rows
+        .iter()
+        .map(|row| row["target"].as_str().unwrap().to_owned())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    for host in [
+        "agy", "claude", "codex", "copilot", "gemini", "jcode", "kimi", "opencode", "pi", "qwen",
+    ] {
+        assert!(
+            hosts.iter().any(|seen| seen == host),
+            "{host} missing: {seeded}"
+        );
+    }
+    for row in &mcp_rows {
+        let receipt = receipt_path(
+            &fixture.store.home().join("receipts"),
+            &Target {
+                host: row["target"].as_str().unwrap().into(),
+                file: PathBuf::from(row["file"].as_str().unwrap())
+                    .canonicalize()
+                    .unwrap(),
+                name: "arev".into(),
+            },
+        )
+        .unwrap();
+        fs::remove_file(&receipt).unwrap();
+    }
+    let stable = fixture.store.home().join("bin/arev");
+    let stable_real = fixture
+        .store
+        .home()
+        .canonicalize()
+        .unwrap()
+        .join("bin/arev");
     let versioned = fixture.store.home().join("pkgs/arev/0.12.0/bin/arev.js");
-    let claude = fixture.home.join(".claude.json");
-    fs::write(
-        &claude,
-        json!({"mcpServers": {"arev": {"command": "bun", "args": [versioned, "mcp"]}}}).to_string(),
-    )
-    .unwrap();
-    let codex = fixture.home.join(".codex/config.toml");
-    fs::create_dir_all(codex.parent().unwrap()).unwrap();
-    fs::write(
-        &codex,
-        format!(
-            "[mcp_servers.arev]\ncommand = 'bun'\nargs = ['{}', 'mcp']\n",
-            versioned.display()
-        ),
-    )
-    .unwrap();
-
-    let hosts = ["--hosts", "claude,codex", "--tools", "arev"];
-    let before = home_snapshot(fixture._temp.path());
-    let preview = fixture.checked(&[&["sync", "--json"][..], &hosts[..]].concat());
-    assert_eq!(home_snapshot(fixture._temp.path()), before);
-    let rows = preview.as_array().unwrap();
-    for host in ["claude", "codex"] {
-        let row = rows
-            .iter()
-            .find(|row| row["target"] == host && row["tool"] == "arev")
-            .unwrap_or_else(|| panic!("no arev row for {host}: {preview}"));
-        assert_eq!(row["change"], "replace", "{host}: {row}");
+    for row in &mcp_rows {
+        let file = PathBuf::from(row["file"].as_str().unwrap());
+        let text = fs::read_to_string(&file).unwrap();
+        let text = text
+            .replace(stable_real.to_str().unwrap(), versioned.to_str().unwrap())
+            .replace(stable.to_str().unwrap(), versioned.to_str().unwrap());
+        assert!(
+            text.contains(versioned.to_str().unwrap()),
+            "{}",
+            file.display()
+        );
+        fs::write(&file, text).unwrap();
     }
 
-    fixture.checked(&[&["sync", "--apply", "--json"][..], &hosts[..]].concat());
+    let before = home_snapshot(fixture._temp.path());
+    let preview = fixture.checked(&[&["sync", "--json"][..], &all[..]].concat());
+    assert_eq!(home_snapshot(fixture._temp.path()), before);
+    let planned: Vec<_> = preview.as_array().unwrap().iter().filter(is_mcp).collect();
+    for host in &hosts {
+        let rows: Vec<_> = planned
+            .iter()
+            .filter(|row| row["target"] == host.as_str())
+            .collect();
+        assert!(!rows.is_empty(), "no arev row for {host}: {preview}");
+        for row in rows {
+            assert_eq!(row["change"], "replace", "{host}: {row}");
+        }
+    }
+
+    fixture.checked(&[&["sync", "--apply", "--json"][..], &all[..]].concat());
     let launcher = fixture
         .store
         .home()
         .canonicalize()
         .unwrap()
         .join("bin/asuite");
-    let config: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    for row in &mcp_rows {
+        let text = fs::read_to_string(row["file"].as_str().unwrap()).unwrap();
+        assert!(!text.contains(versioned.to_str().unwrap()), "{row}");
+        assert!(text.contains("mcp-shim"), "{row}");
+    }
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.home.join(".claude.json")).unwrap()).unwrap();
     assert_eq!(config["mcpServers"]["arev"]["command"], json!(launcher));
     assert_eq!(
         config["mcpServers"]["arev"]["args"],
         json!(["mcp-shim", "arev"])
     );
-    let table: toml::Table = toml::from_str(&fs::read_to_string(&codex).unwrap()).unwrap();
-    let entry = &table["mcp_servers"]["arev"];
-    assert_eq!(entry["command"].as_str(), launcher.to_str());
-    assert_eq!(entry["args"][0].as_str(), Some("mcp-shim"));
-    assert_eq!(entry["args"][1].as_str(), Some("arev"));
 
-    let report = fixture.checked(&["status", "--json"]);
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .current_dir(workspace)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     // The catalog here holds arev alone.
     let tool = &report["tools"][0];
     let states: Vec<_> = tool["hosts"]
@@ -2848,6 +2940,17 @@ fn arev_setup_entries_move_to_the_shim_and_report_aligned() {
             )
         })
         .collect();
-    assert!(states.contains(&("claude", "aligned")), "{tool}");
-    assert!(states.contains(&("codex", "aligned")), "{tool}");
+    for host in &hosts {
+        if host == "agy" {
+            continue;
+        }
+        assert!(
+            states.contains(&(host.as_str(), "aligned")),
+            "{host}: {tool}"
+        );
+    }
+    assert!(
+        states.iter().all(|(_, state)| *state == "aligned"),
+        "{tool}"
+    );
 }

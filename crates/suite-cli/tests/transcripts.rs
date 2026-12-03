@@ -371,6 +371,7 @@ fn family_release_manifest(tool: &str) -> &'static str {
         "amem" => include_str!("../../../contracts/fixtures/amem.manifest.json"),
         "vmem" => include_str!("../../../contracts/fixtures/vmem.manifest.json"),
         "ares" => include_str!("../../../contracts/fixtures/ares.manifest.json"),
+        "arev" => include_str!("../../../contracts/fixtures/arev.manifest.json"),
         _ => unreachable!(),
     }
 }
@@ -395,6 +396,7 @@ fn family_fixture(
         "amem" => "amem",
         "vmem" => "vault-mem",
         "ares" => "agent-research",
+        "arev" => "arev",
         _ => unreachable!(),
     };
     let stateless = stateless_defaults();
@@ -468,6 +470,7 @@ fn exercise_family_transcripts(transport: Transport) {
             "agent-research-protocol.jsonl",
             "agent-research.jsonl",
         ),
+        ("arev", "agent-review-protocol.jsonl", "agent-review.jsonl"),
     ] {
         if transport == Transport::Shared {
             let manifest = Manifest::parse(family_release_manifest(tool).as_bytes()).unwrap();

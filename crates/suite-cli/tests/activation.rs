@@ -2941,9 +2941,6 @@ for line in sys.stdin:
         })
         .collect();
     for host in &hosts {
-        if host == "agy" {
-            continue;
-        }
         assert!(
             states.contains(&(host.as_str(), "aligned")),
             "{host}: {tool}"

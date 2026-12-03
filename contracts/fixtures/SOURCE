@@ -1,6 +1,6 @@
 Fixtures come from the indicated npm package's manifest --json and retain name, version, mcp and instructionBlock.
 
 amem.manifest.json  STAIxBWLB/agent-mem v0.46.0 60526dc78bd02ecbf52aebbd35f81cd38aa830bc  @staix/agent-mem@0.46.0
-vmem.manifest.json  STAIxBWLB/vault-mem v0.19.0 3993574aa17ca1cb29842b8826545d7b318b7a0b  @staix/vault-mem@0.19.0
+vmem.manifest.json  STAIxBWLB/vault-mem v0.19.2 a44d9fbd6c1664bb498ca65992f146d3c6181b19  @staix/vault-mem@0.19.2
 ares.manifest.json  STAIxBWLB/agent-research v0.8.0 261353c05cb2af02770beedeb8210280a65bf7ef  @staix/agent-research@0.8.0
 arev.manifest.json  STAIxBWLB/agent-review v0.14.0 4ee881f6eef319cbce2bc82a3dcbc0ef6ff981fa  @staix/agent-review@0.14.0

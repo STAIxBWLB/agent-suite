@@ -1,25 +1,26 @@
 use crate::{Finding, Result, finding};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
 use suite_catalog::{
     activate,
     catalog::{Catalog, Tool},
-    manifest::ConsolePlugin,
+    manifest::{ConsolePlugin, Mcp, McpTool},
     process::{self, LiveProcess},
     snapshot,
-    store::{Store, file_digest},
+    store::{RECEIPT, Store, file_digest},
 };
 use suite_hosts::{
     console,
-    entry::inspect_entry,
+    entry::{inspect_entry, pending_resumable, plan_entry},
     hosts::{Scope, TABLE},
     paths::{HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths},
-    receipt::{self, Receipt, Target},
+    receipt::{self, Operation, Receipt, Target},
 };
 
 #[derive(Serialize)]
@@ -78,11 +79,22 @@ pub fn status(
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
     let receipts = owned_receipts(store, &mut findings);
+    // A write to a file with an interrupted sync breaks that sync's resume.
+    let pending_files: BTreeSet<_> = receipts
+        .iter()
+        .filter(|(_, receipt)| receipt.pending.is_some())
+        .map(|(_, receipt)| receipt.target.file.clone())
+        .collect();
     // Without readable receipts a drifted entry looks like skew, and a sync
     // repair cannot succeed: print inspection commands for host states.
     let receipts_unreadable = findings
         .iter()
         .any(|finding| finding.code == "host-receipts-unreadable");
+    // Sync stops on a store it cannot list, whatever --tools selects.
+    let store_refusal = activate::current_versions(store)
+        .err()
+        .map(|error| error.to_string());
+    let mut visited = BTreeSet::new();
     let console_root = console::root(hub)?;
     let mut tools = Vec::new();
     for tool in &catalog.tools {
@@ -136,9 +148,21 @@ pub fn status(
                 ));
             }
         }
+        // Without the install receipt the active manifest is unknown, so
+        // manifest-derived settings are not compared.
+        let mut manifest_known = true;
         let manifest = current.as_ref().and_then(|version| {
             store
                 .read_receipt(id, version)
+                .inspect_err(|error| {
+                    manifest_known = false;
+                    let path = store.version_dir(id, version).join(RECEIPT);
+                    findings.push(finding(
+                        "install-receipt-unreadable",
+                        format!("{id} {version}: {error}. Inspect the receipt, then reinstall the version."),
+                        format!("ls -ld -- {}", shell_quote(&path)),
+                    ));
+                })
                 .ok()
                 .and_then(|receipt| receipt.manifest)
         });
@@ -163,6 +187,7 @@ pub fn status(
                 .iter()
                 .filter(|(_, receipt)| receipt.target.name == mcp.server)
             {
+                visited.insert(receipt.0.clone());
                 let target = &receipt.1.target;
                 targets.insert(
                     (target.host.clone(), target.file.clone()),
@@ -179,6 +204,10 @@ pub fn status(
                     HostContext {
                         paths: &host_paths,
                         receipts_unreadable,
+                        pending_files: &pending_files,
+                        store_refusal: store_refusal.as_deref(),
+                        mcp,
+                        manifest_known,
                     },
                     &mut findings,
                 ) {
@@ -219,6 +248,27 @@ pub fn status(
             hosts,
             console,
         });
+    }
+    // A journal under an entry name no active manifest uses (renamed since)
+    // is still reported, so its interrupted sync can be found.
+    for (path, receipt) in &receipts {
+        if let Some(pending) = &receipt.pending
+            && !visited.contains(path)
+        {
+            let label = format!(
+                "entry {} (no active tool uses this name)",
+                receipt.target.name
+            );
+            findings.push(match pending_resumable(&receipt.target, pending) {
+                Ok(true) => pending_finding("host-entry-pending", &label, path, receipt),
+                Ok(false) => pending_finding("host-entry-pending-drift", &label, path, receipt),
+                Err(error) => finding(
+                    "host-entry-unreadable",
+                    format!("{}: {error}", receipt.target.file.display()),
+                    format!("ls -ld -- {}", shell_quote(&receipt.target.file)),
+                ),
+            });
+        }
     }
     Ok(Status { tools, findings })
 }
@@ -273,6 +323,11 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
             if !TABLE.hosts.contains_key(&target.host) {
                 return Ok(None);
             }
+            // Sync reads and clears only the target's own path; a copy
+            // elsewhere would report a sync that never completes.
+            if receipt::receipt_path(&directory, &target)? != path {
+                return Err("receipt is not at the path for its target".into());
+            }
             Ok(receipt::read_receipt(&path, &target)?
                 .1
                 .filter(|receipt| receipt.owner.as_deref() == Some("asuite")))
@@ -293,6 +348,10 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
 struct HostContext<'a> {
     paths: &'a HostPaths,
     receipts_unreadable: bool,
+    pending_files: &'a BTreeSet<PathBuf>,
+    store_refusal: Option<&'a str>,
+    mcp: &'a Mcp,
+    manifest_known: bool,
 }
 
 fn host_alignment(
@@ -305,7 +364,21 @@ fn host_alignment(
     findings: &mut Vec<Finding>,
 ) -> Option<Alignment> {
     let file = &target.file;
-    let inspect = || -> Result<Option<&'static str>> {
+    // A direct entry for a shim-enabled tool was synced with --direct.
+    let mut direct = false;
+    let mut stale = None;
+    let mut inspect = || -> Result<Option<&'static str>> {
+        // The journal compares raw file images, so check it before parsing.
+        if let Some((_, receipt)) = receipt
+            && let Some(pending) = &receipt.pending
+        {
+            // Edited after the interruption: the rerun is refused too.
+            return Ok(Some(if pending_resumable(target, pending)? {
+                "host-entry-pending"
+            } else {
+                "host-entry-pending-drift"
+            }));
+        }
         let actual = inspect_entry(target, None)?;
         if !active {
             return Ok(actual.is_some().then_some("host-tool-no-active-version"));
@@ -340,18 +413,46 @@ fn host_alignment(
                 .collect::<Option<Vec<_>>>()
         });
         let bin = store.home().join("bin");
-        let stable = executable.zip(arguments).is_some_and(|(executable, args)| {
-            let executable = Path::new(executable);
-            (tool.uses_mcp_shim()
-                && executable == bin.join("asuite")
-                && args == ["mcp-shim", tool.id.as_str()])
-                || (tool
-                    .binaries
-                    .iter()
-                    .any(|binary| executable == bin.join(binary))
-                    && args == ["mcp"])
-        });
-        Ok(Some(if stable { "aligned" } else { "host-entry-skew" }))
+        let stable = executable
+            .zip(arguments.as_ref())
+            .is_some_and(|(executable, args)| {
+                let executable = Path::new(executable);
+                (tool.uses_mcp_shim()
+                    && executable == bin.join("asuite")
+                    && *args == ["mcp-shim", tool.id.as_str()])
+                    || (tool
+                        .binaries
+                        .iter()
+                        .any(|binary| executable == bin.join(binary))
+                        && *args == ["mcp"])
+            });
+        let Some((executable, args)) = executable.zip(arguments).filter(|_| stable) else {
+            return Ok(Some("host-entry-skew"));
+        };
+        // Same launch mode, but the launcher or settings derived from the
+        // manifest (tool grants) differ from what sync would write now.
+        let shim = tool.uses_mcp_shim() && args == ["mcp-shim", tool.id.as_str()];
+        direct = tool.uses_mcp_shim() && !shim;
+        let wanted = if shim {
+            host_entry(&target.host, &bin.join("asuite"), &args, context.mcp)
+        } else {
+            let binary = mcp_binary(tool, context.mcp)
+                .map_or_else(|| executable.into(), |binary| bin.join(binary));
+            host_entry(&target.host, &binary, &["mcp"], context.mcp)
+        };
+        // Settings are compared only for an entry asuite owns: a hand-made
+        // entry may carry host settings (env) a replacement would drop.
+        // An unreadable or unsafe receipt still marks the entry as asuite's;
+        // a readable one with another owner does not.
+        let owned = receipt.is_some()
+            || receipt::receipt_path(&store.home().join("receipts"), target).is_ok_and(|path| {
+                path.symlink_metadata().is_ok() && receipt::read_receipt(&path, target).is_err()
+            });
+        if actual == wanted || !context.manifest_known || !owned {
+            return Ok(Some("aligned"));
+        }
+        stale = Some(wanted);
+        Ok(Some("host-entry-stale"))
     };
     let state = match inspect() {
         Ok(state) => state?,
@@ -382,8 +483,67 @@ fn host_alignment(
             format!("{} {} entry in {} differs from its receipt. Compare the files and reconcile the managed entry before syncing again.", tool.id, target.host, file.display()),
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
+    } else if matches!(state, "host-entry-pending" | "host-entry-pending-drift")
+        && let Some((receipt_path, receipt)) = receipt
+    {
+        findings.push(pending_finding(state, &tool.id, receipt_path, receipt));
+    } else if state == "host-entry-stale"
+        && let Some(entry) = stale
+    {
+        // Ask sync's own planner (read-only) whether the repair can succeed.
+        let mut paths = context.paths.clone();
+        paths.paths = BTreeMap::from([(target.host.clone(), vec![file.clone()])]);
+        let planned = if let Some(reason) = context.store_refusal {
+            Err(format!(
+                "repair withheld: sync stops on the store: {reason}"
+            ))
+        } else if context.pending_files.contains(file) {
+            Err("repair withheld: another interrupted sync is pending for this file and a write would break its resume; settle it first".to_owned())
+        } else {
+            plan_entry(
+                &paths,
+                &target.host,
+                &target.name,
+                Some(entry),
+                Some("asuite"),
+            )
+            .map(drop)
+            .map_err(|error| format!("sync refuses it: {error}"))
+        };
+        let (refusal, repair) = match planned {
+            Ok(_) => (
+                String::new(),
+                skew_repair(
+                    &tool.id,
+                    target,
+                    context.paths,
+                    context.receipts_unreadable,
+                    direct,
+                ),
+            ),
+            Err(error) => (
+                format!("; {error}"),
+                format!("ls -ld -- {}", shell_quote(file)),
+            ),
+        };
+        findings.push(finding(
+            state,
+            format!(
+                "{} {} entry in {} lags the installed manifest{refusal}",
+                tool.id,
+                target.host,
+                file.display()
+            ),
+            repair,
+        ));
     } else if state == "host-entry-skew" {
-        let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
+        let repair = skew_repair(
+            &tool.id,
+            target,
+            context.paths,
+            context.receipts_unreadable,
+            false,
+        );
         findings.push(finding(
             state,
             format!("{} {} entry in {}", tool.id, target.host, file.display()),
@@ -397,6 +557,42 @@ fn host_alignment(
     })
 }
 
+/// The recovery for an interrupted sync recorded in a receipt's journal.
+fn pending_finding(state: &'static str, label: &str, path: &Path, receipt: &Receipt) -> Finding {
+    let target = &receipt.target;
+    let file = target.file.display();
+    let command = match receipt.pending.as_ref().map(|pending| &pending.kind) {
+        Some(Operation::Undo) => "asuite sync --undo",
+        _ => "asuite sync --apply",
+    };
+    let rerun = if command == "asuite sync --undo" {
+        "Rerun it with its original host and tool selection"
+    } else {
+        "Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent)"
+    };
+    let detail = if state == "host-entry-pending" {
+        format!(
+            "{label} {} entry in {file} has an interrupted {command} pending in its receipt. {rerun} before syncing again.",
+            target.host
+        )
+    } else {
+        format!(
+            "{file} changed after an interrupted {command} of {label} {}. Undo only the changes made since then, so the whole file matches a digest in the pending journal of {}, rerun the interrupted command with its original options, then reapply those changes.",
+            target.host,
+            path.display()
+        )
+    };
+    finding(
+        state,
+        detail,
+        format!(
+            "ls -ld -- {} {}",
+            shell_quote(&target.file),
+            shell_quote(path)
+        ),
+    )
+}
+
 /// The repair printed for `host-entry-skew`: a sync that can succeed in the
 /// reported state, else an inspection command.
 fn skew_repair(
@@ -404,6 +600,7 @@ fn skew_repair(
     target: &Target,
     host_paths: &HostPaths,
     receipts_unreadable: bool,
+    direct: bool,
 ) -> String {
     let file = &target.file;
     let workspace = if receipts_unreadable {
@@ -436,11 +633,74 @@ fn skew_repair(
         || format!("ls -ld -- {}", shell_quote(file)),
         |workspace| {
             format!(
-                "asuite sync --hosts {} --tools {tool}{workspace} --apply",
-                target.host
+                "asuite sync --hosts {} --tools {tool}{workspace}{} --apply",
+                target.host,
+                if direct { " --direct" } else { "" }
             )
         },
     )
+}
+
+/// The launcher binary `asuite sync --direct` names for a tool's MCP server.
+pub fn mcp_binary<'a>(tool: &'a Tool, mcp: &Mcp) -> Option<&'a str> {
+    tool.binaries
+        .iter()
+        .find(|binary| **binary == mcp.server)
+        .or_else(|| tool.binaries.first())
+        .map(String::as_str)
+}
+
+/// The MCP entry `asuite sync` writes for one host.
+pub fn host_entry(host: &str, executable: &Path, args: &[&str], mcp: &Mcp) -> Value {
+    match host {
+        "claude" => json!({ "command": executable, "args": args, "type": "stdio" }),
+        "opencode" => {
+            let command: Vec<_> = std::iter::once(json!(executable))
+                .chain(args.iter().map(|arg| json!(arg)))
+                .collect();
+            json!({ "type": "local", "command": command, "enabled": true })
+        }
+        "codex" => {
+            let grants = read_only_tools(mcp)
+                .into_iter()
+                .map(|name| (name.to_owned(), json!({"approval_mode": "approve"})))
+                .collect::<serde_json::Map<_, _>>();
+            let mut entry = json!({"command": executable, "args": args});
+            if !grants.is_empty() {
+                entry["tools"] = Value::Object(grants);
+            }
+            entry
+        }
+        "copilot" => {
+            json!({ "command": executable, "args": args, "type": "local", "tools": ["*"] })
+        }
+        "jcode" => json!({ "command": executable, "args": args, "shared": false }),
+        _ => json!({ "command": executable, "args": args }),
+    }
+}
+
+fn read_only_tools(mcp: &Mcp) -> BTreeSet<&str> {
+    let mut permissions = BTreeMap::new();
+    for tool in &mcp.tools {
+        let (name, allow) = match tool {
+            McpTool::Detail { name, read_only } => (name.as_str(), *read_only == Some(true)),
+            McpTool::Name(name) => (name.as_str(), false),
+        };
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            permissions
+                .entry(name)
+                .and_modify(|stored| *stored &= allow)
+                .or_insert(allow);
+        }
+    }
+    permissions
+        .into_iter()
+        .filter_map(|(name, allow)| allow.then_some(name))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -600,12 +860,17 @@ mod tests {
             .insert("kimi".into(), vec![PathBuf::from("/h/.kimi-code/mcp.json")]);
         let user = target("kimi", "/h/.kimi-code/mcp.json");
         assert_eq!(
-            skew_repair("fixture", &user, &paths, false),
+            skew_repair("fixture", &user, &paths, false, false),
             "asuite sync --hosts kimi --tools fixture --apply"
+        );
+        // A direct entry for a shim-enabled tool keeps its mode.
+        assert_eq!(
+            skew_repair("fixture", &user, &paths, false, true),
+            "asuite sync --hosts kimi --tools fixture --direct --apply"
         );
         // Unreadable receipts: a sync cannot succeed, so inspect instead.
         assert_eq!(
-            skew_repair("fixture", &user, &paths, true),
+            skew_repair("fixture", &user, &paths, true, false),
             "ls -ld -- '/h/.kimi-code/mcp.json'"
         );
         // A file outside the resolved paths falls back to inspection.
@@ -614,6 +879,7 @@ mod tests {
                 "fixture",
                 &target("kimi", "/elsewhere/mcp.json"),
                 &paths,
+                false,
                 false
             ),
             "ls -ld -- '/elsewhere/mcp.json'"
@@ -629,6 +895,7 @@ mod tests {
                 "fixture",
                 &target("agy", file.to_str().unwrap()),
                 &paths,
+                false,
                 false
             ),
             "asuite sync --hosts agy --tools fixture --workspace '/work/it'\"'\"'s' --apply"

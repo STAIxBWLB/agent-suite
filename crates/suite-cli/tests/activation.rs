@@ -1445,6 +1445,253 @@ fn native_codex_grants_only_explicit_read_only_manifest_tools() {
 }
 
 #[test]
+fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
+    let catalog = format!(
+        "{}mcp = {{ server = \"fixture\" }}\n",
+        tool_catalog("1.0.0")
+    );
+    let fixture = Fixture::new(&catalog);
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(
+            json!({"version": "1.0.0", "mcp": {"server": "fixture", "tools": [
+                {"name": "read_entry", "readOnly": true}
+            ]}}),
+        ),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    let codex = |status: &Value| {
+        status["tools"][0]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["target"] == "codex")
+            .unwrap()
+            .clone()
+    };
+    let code = |status: &Value, code: &str| {
+        status["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == code)
+            .cloned()
+    };
+    let status = fixture.checked(&["status", "--json"]);
+    let target = Target {
+        host: "codex".into(),
+        file: codex(&status)["file"].as_str().unwrap().into(),
+        name: "fixture".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, Some(mut stored)) = suite_hosts::receipt::read_receipt(&path, &target).unwrap()
+    else {
+        panic!("missing codex receipt");
+    };
+    let clean = stored.clone();
+
+    // An apply published its result and stopped before clearing the receipt:
+    // a new apply is refused, so status names the pending sync instead.
+    stored.pending = Some(suite_hosts::receipt::Pending {
+        kind: suite_hosts::receipt::Operation::Apply,
+        start: suite_hosts::receipt::image_digest(&stored.before).unwrap(),
+        result: suite_hosts::receipt::image_digest(&stored.after).unwrap(),
+    });
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "host-entry-pending");
+    let pending = code(&status, "host-entry-pending").unwrap();
+    assert!(
+        pending["detail"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted asuite sync --apply"),
+        "{pending}"
+    );
+    assert!(
+        pending["repair"]
+            .as_str()
+            .unwrap()
+            .starts_with("ls -ld -- ")
+    );
+    // Edited after the interruption: the rerun is refused, so it is drift.
+    let config = fixture.home.join(".codex/config.toml");
+    let bytes = fs::read(&config).unwrap();
+    // An invalid file still compares against the journal's raw digests.
+    fs::write(&config, [&bytes[..], b"\n[[[ not toml\n"].concat()).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "host-entry-pending-drift");
+    fs::write(&config, &bytes).unwrap();
+    let (image, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&clean)).unwrap();
+
+    // A copy of the pending receipt under another name is not the target's
+    // receipt: it is reported invalid and does not hold the entry pending.
+    let copy = fixture.store.home().join("receipts/entry-copy.json");
+    let (missing, _) = suite_hosts::receipt::read_receipt(&copy, &target).unwrap();
+    suite_hosts::receipt::write_receipt(&copy, &missing, Some(&stored)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+    assert!(code(&status, "host-receipt-invalid").is_some());
+    assert!(code(&status, "host-entry-pending").is_none());
+    fs::remove_file(&copy).unwrap();
+
+    // A journal under a name no active manifest uses (renamed by an update)
+    // is still reported.
+    let old = Target {
+        name: "renamed".into(),
+        ..target.clone()
+    };
+    let old_path = receipt_path(&fixture.store.home().join("receipts"), &old).unwrap();
+    let (missing, _) = suite_hosts::receipt::read_receipt(&old_path, &old).unwrap();
+    let mut orphan = stored.clone();
+    orphan.target = old.clone();
+    suite_hosts::receipt::write_receipt(&old_path, &missing, Some(&orphan)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    let orphaned = code(&status, "host-entry-pending").unwrap();
+    assert!(
+        orphaned["detail"].as_str().unwrap().contains("renamed"),
+        "{orphaned}"
+    );
+    fs::write(&config, [&bytes[..], b"\n[[[ not toml\n"].concat()).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    let orphaned = code(&status, "host-entry-pending-drift").unwrap();
+    assert!(
+        orphaned["detail"].as_str().unwrap().contains("renamed"),
+        "{orphaned}"
+    );
+    fs::write(&config, &bytes).unwrap();
+    fs::remove_file(&old_path).unwrap();
+
+    // Without the install receipt the catalog fallback lacks the grant; the
+    // entry is not called stale, and the receipt failure is reported.
+    let install = fixture
+        .store
+        .version_dir("fixture", &Version::new(1, 0, 0))
+        .join(".suite.json");
+    fs::write(&install, "not json").unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+    assert!(code(&status, "host-entry-stale").is_none());
+    let unreadable = code(&status, "install-receipt-unreadable").unwrap();
+    assert_eq!(
+        unreadable["repair"],
+        format!("ls -ld -- '{}'", install.display())
+    );
+
+    // A stale entry whose receipt path is not a regular file gets an
+    // inspection, since sync refuses past that receipt.
+    fixture.stage(
+        "fixture",
+        "1.1.0",
+        "exit 0",
+        Some(
+            json!({"version": "1.1.0", "mcp": {"server": "fixture", "tools": [
+                {"name": "read_entry", "readOnly": true},
+                {"name": "list_entries", "readOnly": true}
+            ]}}),
+        ),
+    );
+    fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "host-entry-stale");
+    let stale = code(&status, "host-entry-stale").unwrap();
+    assert!(stale["repair"].as_str().unwrap().starts_with("ls -ld -- "));
+    assert!(
+        stale["detail"]
+            .as_str()
+            .unwrap()
+            .contains("sync refuses it"),
+        "{stale}"
+    );
+
+    // Without a receipt the entry is not asuite's: its settings are left
+    // alone rather than reported stale.
+    fs::remove_dir(&path).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+    assert!(code(&status, "host-entry-stale").is_none());
+
+    // A readable receipt with another owner is not asuite's either.
+    let mut foreign = clean.clone();
+    foreign.owner = Some("other".into());
+    let (missing, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
+    suite_hosts::receipt::write_receipt(&path, &missing, Some(&foreign)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
+}
+
+#[test]
+fn status_reports_codex_grants_that_lag_the_installed_manifest() {
+    for direct in [false, true] {
+        let fixture = Fixture::new(&tool_catalog("1.0.0"));
+        let manifest = |version: &str, tools: Value| json!({"version": version, "mcp": {"server": "fixture", "tools": tools}});
+        let read = json!({"name": "read_entry", "readOnly": true});
+        let list = json!({"name": "list_entries", "readOnly": true});
+        fixture.stage(
+            "fixture",
+            "1.0.0",
+            "exit 0",
+            Some(manifest("1.0.0", json!([read]))),
+        );
+        fixture.checked(&["install", "fixture", "--json"]);
+        let mode = if direct { &["--direct"][..] } else { &[][..] };
+        let sync = || {
+            let base = ["sync", "--hosts", "codex", "--tools", "fixture"];
+            fixture.checked(&[&base[..], mode, &["--apply", "--json"]].concat());
+        };
+        sync();
+        let codex = |status: &Value| {
+            status["tools"][0]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["target"] == "codex")
+                .unwrap()["state"]
+                .clone()
+        };
+        assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+
+        fixture.stage(
+            "fixture",
+            "1.1.0",
+            "exit 0",
+            Some(manifest("1.1.0", json!([read, list]))),
+        );
+        fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
+        let repair = format!(
+            "asuite sync --hosts codex --tools fixture{} --apply",
+            if direct { " --direct" } else { "" }
+        );
+        let status = fixture.checked(&["status", "--json"]);
+        assert_eq!(codex(&status), "host-entry-stale");
+        let finding = status["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "host-entry-stale")
+            .unwrap();
+        assert_eq!(finding["repair"], repair.as_str());
+        let doctor = fixture.run(&["doctor"]);
+        assert!(String::from_utf8(doctor.stdout).unwrap().contains(&repair));
+
+        sync();
+        assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+        let config: toml::Table = fs::read_to_string(fixture.home.join(".codex/config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let args = config["mcp_servers"]["fixture"]["args"].as_array().unwrap();
+        assert_eq!(args.len() == 1, direct, "{args:?}");
+    }
+}
+
+#[test]
 fn packaged_skill_links_follow_current_through_updates_and_gc() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     for version in ["1.0.0", "2.0.0", "3.0.0"] {

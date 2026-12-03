@@ -618,7 +618,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     if mode != Mode::Preview && refused > 0 {
         let targets = if refused == 1 { "target" } else { "targets" };
         return Err(format!(
-            "{refused} sync {targets} refused the requested action and were left unchanged; the other changes were written"
+            "{refused} sync {targets} refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
         )
         .into());
     }
@@ -1008,11 +1008,7 @@ fn print_actions(
     }
     let mut problems = Vec::new();
     if refused > 0 {
-        problems.push(if mode == Mode::Preview {
-            format!("{refused} refused")
-        } else {
-            format!("{refused} refused (left unchanged)")
-        });
+        problems.push(format!("{refused} refused"));
     }
     if skipped > 0 {
         problems.push(format!("{skipped} skipped"));

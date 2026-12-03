@@ -3548,13 +3548,13 @@ fn sync_human_output_groups_hosts_and_states_reasons_once() {
     assert!(applied.contains("  mcp fixture added\n"), "{applied}");
     assert!(!applied.contains("will "), "{applied}");
     assert!(
-        applied.ends_with("  Applied: 2 added; 2 refused (left unchanged).\n"),
+        applied.ends_with("  Applied: 2 added; 2 refused.\n"),
         "{applied}"
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains(
-            "2 sync targets refused the requested action and were left unchanged; the other changes were written"
+            "2 sync targets refused the requested action; the other changes were written. Resolve each refusal listed above, then rerun the same asuite sync command"
         ),
         "{stderr}"
     );

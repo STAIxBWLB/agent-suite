@@ -1446,53 +1446,67 @@ fn native_codex_grants_only_explicit_read_only_manifest_tools() {
 
 #[test]
 fn status_reports_codex_grants_that_lag_the_installed_manifest() {
-    let fixture = Fixture::new(&tool_catalog("1.0.0"));
-    let manifest = |version: &str, tools: Value| json!({"version": version, "mcp": {"server": "fixture", "tools": tools}});
-    let read = json!({"name": "read_entry", "readOnly": true});
-    let list = json!({"name": "list_entries", "readOnly": true});
-    fixture.stage(
-        "fixture",
-        "1.0.0",
-        "exit 0",
-        Some(manifest("1.0.0", json!([read]))),
-    );
-    fixture.checked(&["install", "fixture", "--json"]);
-    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
-    let codex = |status: &Value| {
-        status["tools"][0]["hosts"]
+    for direct in [false, true] {
+        let fixture = Fixture::new(&tool_catalog("1.0.0"));
+        let manifest = |version: &str, tools: Value| json!({"version": version, "mcp": {"server": "fixture", "tools": tools}});
+        let read = json!({"name": "read_entry", "readOnly": true});
+        let list = json!({"name": "list_entries", "readOnly": true});
+        fixture.stage(
+            "fixture",
+            "1.0.0",
+            "exit 0",
+            Some(manifest("1.0.0", json!([read]))),
+        );
+        fixture.checked(&["install", "fixture", "--json"]);
+        let mode = if direct { &["--direct"][..] } else { &[][..] };
+        let sync = || {
+            let base = ["sync", "--hosts", "codex", "--tools", "fixture"];
+            fixture.checked(&[&base[..], mode, &["--apply", "--json"]].concat());
+        };
+        sync();
+        let codex = |status: &Value| {
+            status["tools"][0]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["target"] == "codex")
+                .unwrap()["state"]
+                .clone()
+        };
+        assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+
+        fixture.stage(
+            "fixture",
+            "1.1.0",
+            "exit 0",
+            Some(manifest("1.1.0", json!([read, list]))),
+        );
+        fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
+        let repair = format!(
+            "asuite sync --hosts codex --tools fixture{} --apply",
+            if direct { " --direct" } else { "" }
+        );
+        let status = fixture.checked(&["status", "--json"]);
+        assert_eq!(codex(&status), "host-entry-stale");
+        let finding = status["findings"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|host| host["target"] == "codex")
-            .unwrap()["state"]
-            .clone()
-    };
-    assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+            .find(|finding| finding["code"] == "host-entry-stale")
+            .unwrap();
+        assert_eq!(finding["repair"], repair.as_str());
+        let doctor = fixture.run(&["doctor"]);
+        assert!(String::from_utf8(doctor.stdout).unwrap().contains(&repair));
 
-    fixture.stage(
-        "fixture",
-        "1.1.0",
-        "exit 0",
-        Some(manifest("1.1.0", json!([read, list]))),
-    );
-    fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
-    let repair = "asuite sync --hosts codex --tools fixture --apply";
-    let status = fixture.checked(&["status", "--json"]);
-    assert_eq!(codex(&status), "host-entry-stale");
-    let finding = status["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|finding| finding["code"] == "host-entry-stale")
-        .unwrap();
-    assert_eq!(finding["repair"], repair);
-    let doctor = fixture.run(&["doctor"]);
-    assert!(String::from_utf8(doctor.stdout).unwrap().contains(repair));
-
-    fixture.checked(&[
-        "sync", "--hosts", "codex", "--tools", "fixture", "--apply", "--json",
-    ]);
-    assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+        sync();
+        assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+        let config: toml::Table = fs::read_to_string(fixture.home.join(".codex/config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let args = config["mcp_servers"]["fixture"]["args"].as_array().unwrap();
+        assert_eq!(args.len() == 1, direct, "{args:?}");
+    }
 }
 
 #[test]

@@ -308,7 +308,9 @@ fn host_alignment(
     findings: &mut Vec<Finding>,
 ) -> Option<Alignment> {
     let file = &target.file;
-    let inspect = || -> Result<Option<&'static str>> {
+    // A direct entry for a shim-enabled tool was synced with --direct.
+    let mut direct = false;
+    let mut inspect = || -> Result<Option<&'static str>> {
         let actual = inspect_entry(target, None)?;
         if !active {
             return Ok(actual.is_some().then_some("host-tool-no-active-version"));
@@ -359,9 +361,17 @@ fn host_alignment(
         let Some((executable, args)) = executable.zip(arguments).filter(|_| stable) else {
             return Ok(Some("host-entry-skew"));
         };
-        // Same launcher, but settings derived from the manifest (tool grants)
-        // differ from what sync would write now.
-        let wanted = host_entry(&target.host, Path::new(executable), &args, context.mcp);
+        // Same launch mode, but the launcher or settings derived from the
+        // manifest (tool grants) differ from what sync would write now.
+        let shim = tool.uses_mcp_shim() && args == ["mcp-shim", tool.id.as_str()];
+        direct = tool.uses_mcp_shim() && !shim;
+        let wanted = if shim {
+            host_entry(&target.host, Path::new(executable), &args, context.mcp)
+        } else {
+            let binary = mcp_binary(tool, context.mcp)
+                .map_or_else(|| executable.into(), |binary| bin.join(binary));
+            host_entry(&target.host, &binary, &["mcp"], context.mcp)
+        };
         Ok(Some(if actual == wanted {
             "aligned"
         } else {
@@ -398,7 +408,13 @@ fn host_alignment(
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
     } else if state == "host-entry-stale" {
-        let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
+        let repair = skew_repair(
+            &tool.id,
+            target,
+            context.paths,
+            context.receipts_unreadable,
+            direct,
+        );
         findings.push(finding(
             state,
             format!(
@@ -410,7 +426,13 @@ fn host_alignment(
             repair,
         ));
     } else if state == "host-entry-skew" {
-        let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
+        let repair = skew_repair(
+            &tool.id,
+            target,
+            context.paths,
+            context.receipts_unreadable,
+            false,
+        );
         findings.push(finding(
             state,
             format!("{} {} entry in {}", tool.id, target.host, file.display()),
@@ -431,6 +453,7 @@ fn skew_repair(
     target: &Target,
     host_paths: &HostPaths,
     receipts_unreadable: bool,
+    direct: bool,
 ) -> String {
     let file = &target.file;
     let workspace = if receipts_unreadable {
@@ -463,11 +486,21 @@ fn skew_repair(
         || format!("ls -ld -- {}", shell_quote(file)),
         |workspace| {
             format!(
-                "asuite sync --hosts {} --tools {tool}{workspace} --apply",
-                target.host
+                "asuite sync --hosts {} --tools {tool}{workspace}{} --apply",
+                target.host,
+                if direct { " --direct" } else { "" }
             )
         },
     )
+}
+
+/// The launcher binary `asuite sync --direct` names for a tool's MCP server.
+pub fn mcp_binary<'a>(tool: &'a Tool, mcp: &Mcp) -> Option<&'a str> {
+    tool.binaries
+        .iter()
+        .find(|binary| **binary == mcp.server)
+        .or_else(|| tool.binaries.first())
+        .map(String::as_str)
 }
 
 /// The MCP entry `asuite sync` writes for one host.
@@ -680,12 +713,17 @@ mod tests {
             .insert("kimi".into(), vec![PathBuf::from("/h/.kimi-code/mcp.json")]);
         let user = target("kimi", "/h/.kimi-code/mcp.json");
         assert_eq!(
-            skew_repair("fixture", &user, &paths, false),
+            skew_repair("fixture", &user, &paths, false, false),
             "asuite sync --hosts kimi --tools fixture --apply"
+        );
+        // A direct entry for a shim-enabled tool keeps its mode.
+        assert_eq!(
+            skew_repair("fixture", &user, &paths, false, true),
+            "asuite sync --hosts kimi --tools fixture --direct --apply"
         );
         // Unreadable receipts: a sync cannot succeed, so inspect instead.
         assert_eq!(
-            skew_repair("fixture", &user, &paths, true),
+            skew_repair("fixture", &user, &paths, true, false),
             "ls -ld -- '/h/.kimi-code/mcp.json'"
         );
         // A file outside the resolved paths falls back to inspection.
@@ -694,6 +732,7 @@ mod tests {
                 "fixture",
                 &target("kimi", "/elsewhere/mcp.json"),
                 &paths,
+                false,
                 false
             ),
             "ls -ld -- '/elsewhere/mcp.json'"
@@ -709,6 +748,7 @@ mod tests {
                 "fixture",
                 &target("agy", file.to_str().unwrap()),
                 &paths,
+                false,
                 false
             ),
             "asuite sync --hosts agy --tools fixture --workspace '/work/it'\"'\"'s' --apply"

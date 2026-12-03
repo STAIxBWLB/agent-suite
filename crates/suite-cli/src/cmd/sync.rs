@@ -22,7 +22,7 @@ use suite_hosts::{
     },
     skills,
 };
-use suite_supervisor::status::host_entry;
+use suite_supervisor::status::{host_entry, mcp_binary};
 
 const OWNER: &str = "asuite";
 
@@ -180,12 +180,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             .and_then(|manifest| manifest.mcp.as_ref())
             .or(tool.mcp.as_ref())
         {
-            let binary = tool
-                .binaries
-                .iter()
-                .find(|binary| **binary == mcp.server)
-                .or_else(|| tool.binaries.first())
-                .ok_or("tool has no launcher")?;
+            let binary = mcp_binary(tool, mcp).ok_or("tool has no launcher")?;
             placements.insert(
                 id,
                 (

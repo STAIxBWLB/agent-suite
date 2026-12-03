@@ -345,7 +345,7 @@ fn host_alignment(
             return Ok(Some(if pending_resumable(target, pending)? {
                 "host-entry-pending"
             } else {
-                "host-entry-drift"
+                "host-entry-pending-drift"
             }));
         }
         if let Some((_, receipt)) = receipt
@@ -407,9 +407,12 @@ fn host_alignment(
         };
         // Settings are compared only for an entry asuite owns: a hand-made
         // entry may carry host settings (env) a replacement would drop.
+        // An unreadable or unsafe receipt still marks the entry as asuite's;
+        // a readable one with another owner does not.
         let owned = receipt.is_some()
-            || receipt::receipt_path(&store.home().join("receipts"), target)
-                .is_ok_and(|path| path.symlink_metadata().is_ok());
+            || receipt::receipt_path(&store.home().join("receipts"), target).is_ok_and(|path| {
+                path.symlink_metadata().is_ok() && receipt::read_receipt(&path, target).is_err()
+            });
         if actual == wanted || !context.manifest_known || !owned {
             return Ok(Some("aligned"));
         }
@@ -445,6 +448,14 @@ fn host_alignment(
             format!("{} {} entry in {} differs from its receipt. Compare the files and reconcile the managed entry before syncing again.", tool.id, target.host, file.display()),
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
         ));
+    } else if state == "host-entry-pending-drift"
+        && let Some((receipt_path, _)) = receipt
+    {
+        findings.push(finding(
+            state,
+            format!("{} changed after an interrupted {} {} sync. Undo only the changes made since then, so the whole file matches a digest in the pending journal of {}, rerun the interrupted command with its original options, then reapply those changes.", file.display(), tool.id, target.host, receipt_path.display()),
+            format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
+        ));
     } else if state == "host-entry-pending"
         && let Some((receipt_path, receipt)) = receipt
     {
@@ -464,7 +475,7 @@ fn host_alignment(
         let mut paths = context.paths.clone();
         paths.paths = BTreeMap::from([(target.host.clone(), vec![file.clone()])]);
         let planned = if context.pending_files.contains(file) {
-            Err("another interrupted sync is pending for this file; settle it first".into())
+            Err("repair withheld: another interrupted sync is pending for this file and a write would break its resume; settle it first".to_owned())
         } else {
             plan_entry(
                 &paths,
@@ -474,6 +485,7 @@ fn host_alignment(
                 Some("asuite"),
             )
             .map(drop)
+            .map_err(|error| format!("sync refuses it: {error}"))
         };
         let (refusal, repair) = match planned {
             Ok(_) => (
@@ -487,7 +499,7 @@ fn host_alignment(
                 ),
             ),
             Err(error) => (
-                format!("; sync refuses it: {error}"),
+                format!("; {error}"),
                 format!("ls -ld -- {}", shell_quote(file)),
             ),
         };

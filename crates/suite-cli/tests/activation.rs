@@ -1522,7 +1522,7 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
     let bytes = fs::read(&config).unwrap();
     fs::write(&config, [&bytes[..], b"\n[foreign]\nkey = 1\n"].concat()).unwrap();
     let status = fixture.checked(&["status", "--json"]);
-    assert_eq!(codex(&status)["state"], "host-entry-drift");
+    assert_eq!(codex(&status)["state"], "host-entry-pending-drift");
     fs::write(&config, &bytes).unwrap();
     let (image, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
     suite_hosts::receipt::write_receipt(&path, &image, Some(&clean)).unwrap();
@@ -1577,6 +1577,14 @@ fn status_reports_pending_and_unknown_manifest_before_stale_grants() {
     let status = fixture.checked(&["status", "--json"]);
     assert_eq!(codex(&status)["state"], "aligned");
     assert!(code(&status, "host-entry-stale").is_none());
+
+    // A readable receipt with another owner is not asuite's either.
+    let mut foreign = clean.clone();
+    foreign.owner = Some("other".into());
+    let (missing, _) = suite_hosts::receipt::read_receipt(&path, &target).unwrap();
+    suite_hosts::receipt::write_receipt(&path, &missing, Some(&foreign)).unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status)["state"], "aligned");
 }
 
 #[test]

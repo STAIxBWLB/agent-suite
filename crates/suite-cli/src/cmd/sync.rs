@@ -43,6 +43,9 @@ pub(super) struct Options {
     undo: bool,
     #[arg(long)]
     json: bool,
+    /// Also list unchanged entries in human output.
+    #[arg(long)]
+    verbose: bool,
 }
 
 #[derive(Serialize)]
@@ -600,9 +603,24 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
     }
     drop(store_lock);
     mcp_shim::capture(context, &capture);
-    print_actions(&actions, options.json)?;
-    if (options.apply || options.undo) && actions.iter().any(|action| action.change == "refused") {
-        return Err("one or more sync targets refused the requested action".into());
+    let mode = if options.undo {
+        Mode::Undo
+    } else if options.apply {
+        Mode::Apply
+    } else {
+        Mode::Preview
+    };
+    print_actions(&actions, mode, options.verbose, options.json, Some(&home))?;
+    let refused = actions
+        .iter()
+        .filter(|action| action.change == "refused")
+        .count();
+    if mode != Mode::Preview && refused > 0 {
+        let targets = if refused == 1 { "target" } else { "targets" };
+        return Err(format!(
+            "{refused} sync {targets} refused the requested action and were left unchanged; the other changes were written"
+        )
+        .into());
     }
     Ok(())
 }
@@ -817,29 +835,206 @@ pub(super) fn select<'a>(
     Ok(selected)
 }
 
-fn print_actions(actions: &[Action], json: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Preview,
+    Apply,
+    Undo,
+}
+
+/// The change named in the tense of the mode: future for a preview, past
+/// once written.
+fn tense(mode: Mode, change: &str) -> String {
+    let past = match change {
+        "add" => "added",
+        "replace" => "replaced",
+        "remove" | "removed" => "removed",
+        "restored" => "restored",
+        other => return other.into(),
+    };
+    match mode {
+        Mode::Preview if matches!(change, "add" | "replace" | "remove") => format!("will {change}"),
+        _ => past.into(),
+    }
+}
+
+/// `path` with the home directory shown as `~`.
+fn tilde(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+fn host_of(target: &str) -> &str {
+    target.strip_prefix("skill:").unwrap_or(target)
+}
+
+/// Rows within a host: MCP entries, then skills, then console manifests.
+fn kind_of(target: &str) -> (u8, &'static str) {
+    if target.starts_with("skill:") {
+        (1, "skill")
+    } else if target == "console" {
+        (2, "console")
+    } else {
+        (0, "mcp")
+    }
+}
+
+fn print_actions(
+    actions: &[Action],
+    mode: Mode,
+    verbose: bool,
+    json: bool,
+    home: Option<&Path>,
+) -> Result<()> {
     if json {
         return write_json(&actions);
     }
     let (mut report, color) = report();
-    report.section("Host sync", Some(&actions.len().to_string()));
+    let mut hosts: Vec<&str> = Vec::new();
     for action in actions {
-        let file = action
-            .file
-            .as_deref()
-            .map_or_else(String::new, |file| format!(" {}", file.display()));
-        let detail = action
-            .reason
-            .as_deref()
-            .map_or_else(String::new, |reason| format!(" ({reason})"));
-        report.note(
-            &format!(
-                "{} {} {}{file}{detail}",
-                action.target, action.tool, action.change
-            ),
-            "value",
-        );
+        let host = host_of(&action.target);
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
     }
+    for host in hosts {
+        let mut rows: Vec<&Action> = actions
+            .iter()
+            .filter(|action| host_of(&action.target) == host)
+            .collect();
+        rows.sort_by_key(|action| kind_of(&action.target).0);
+        let unchanged = rows
+            .iter()
+            .filter(|action| action.change == "unchanged")
+            .count();
+        let shown: Vec<&&Action> = rows
+            .iter()
+            .filter(|action| {
+                !matches!(action.change.as_str(), "refused" | "skipped")
+                    && (verbose || action.change != "unchanged")
+            })
+            .collect();
+        let config = rows
+            .iter()
+            .find(|action| kind_of(&action.target).0 != 1)
+            .and_then(|action| action.file.as_deref())
+            .map(|file| tilde(file, home));
+        let mut detail = Vec::new();
+        if let Some(config) = &config {
+            detail.push(config.clone());
+        }
+        if unchanged > 0 {
+            detail.push(format!("{unchanged} unchanged"));
+        }
+        report.section(host, Some(&detail.join(", ")));
+        for action in shown {
+            let (_, kind) = kind_of(&action.target);
+            let mut text = format!("{kind} {} {}", action.tool, tense(mode, &action.change));
+            if kind == "skill"
+                && let Some(file) = &action.file
+            {
+                text.push_str(&format!(" {}", tilde(file, home)));
+            }
+            let role = if action.change == "unchanged" {
+                "hint"
+            } else {
+                "value"
+            };
+            report.note(&text, role);
+        }
+    }
+
+    // One block per refusal or skip reason, listing the targets it covers.
+    let mut blocks: Vec<(&str, &str, &str, Vec<&Action>)> = Vec::new();
+    for action in actions {
+        if !matches!(action.change.as_str(), "refused" | "skipped") {
+            continue;
+        }
+        let code = action.code.unwrap_or("");
+        let reason = action.reason.as_deref().unwrap_or("");
+        match blocks
+            .iter_mut()
+            .find(|block| block.0 == action.change && block.1 == code && block.2 == reason)
+        {
+            Some(block) => block.3.push(action),
+            None => blocks.push((&action.change, code, reason, vec![action])),
+        }
+    }
+    for (change, code, reason, members) in &blocks {
+        let label = if code.is_empty() {
+            (*change).to_owned()
+        } else {
+            format!("{change} {code}")
+        };
+        report.section(&label, Some(&members.len().to_string()));
+        if !reason.is_empty() {
+            report.note(reason, "hint");
+        }
+        for action in members {
+            report.note(&format!("{} {}", action.target, action.tool), "value");
+        }
+    }
+
+    let count = |change: &[&str]| {
+        actions
+            .iter()
+            .filter(|action| change.contains(&action.change.as_str()))
+            .count()
+    };
+    let (added, replaced, removed, restored) = (
+        count(&["add"]),
+        count(&["replace"]),
+        count(&["remove", "removed"]),
+        count(&["restored"]),
+    );
+    let (refused, skipped) = (count(&["refused"]), count(&["skipped"]));
+    let mut changes = Vec::new();
+    for (number, future, past) in [
+        (added, "to add", "added"),
+        (replaced, "to replace", "replaced"),
+        (removed, "to remove", "removed"),
+        (restored, "to restore", "restored"),
+    ] {
+        if number > 0 {
+            let word = if mode == Mode::Preview { future } else { past };
+            changes.push(format!("{number} {word}"));
+        }
+    }
+    if changes.is_empty() {
+        changes.push("no changes".into());
+    }
+    let mut problems = Vec::new();
+    if refused > 0 {
+        problems.push(if mode == Mode::Preview {
+            format!("{refused} refused")
+        } else {
+            format!("{refused} refused (left unchanged)")
+        });
+    }
+    if skipped > 0 {
+        problems.push(format!("{skipped} skipped"));
+    }
+    let mut summary = format!(
+        "{}: {}",
+        match mode {
+            Mode::Preview => "Preview",
+            Mode::Apply => "Applied",
+            Mode::Undo => "Undone",
+        },
+        changes.join(", ")
+    );
+    if !problems.is_empty() {
+        summary.push_str(&format!("; {}", problems.join(", ")));
+    }
+    summary.push('.');
+    if mode == Mode::Preview && added + replaced + removed + restored > 0 {
+        summary.push_str(" Rerun with --apply to write.");
+    }
+    report.section("Summary", None);
+    report.note(&summary, "value");
     print_report(&report, color)
 }
 

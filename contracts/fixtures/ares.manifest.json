@@ -1,8 +1,42 @@
 {
   "name": "ares",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "mcp": {
     "server": "ares",
+    "shared": true,
+    "env": [
+      "AGENTHUB_HOME",
+      "AGENTHUB_PEER_ID",
+      "AGENT_SUITE_HOME",
+      "AMEM_HOME",
+      "ARES_CONTACT_EMAIL",
+      "CLAUDECODE",
+      "CLAUDE_CODE_SESSION_ID",
+      "CLAUDE_CONFIG_DIR",
+      "CODEX_HOME",
+      "CODEX_THREAD_ID",
+      "DOCKER_CONTEXT",
+      "DOCKER_HOST",
+      "DOT_REMOTE_GPUS",
+      "HOME",
+      "JCODE_HOME",
+      "KIMI_CODE_HOME",
+      "LANG",
+      "LC_ALL",
+      "LC_CTYPE",
+      "LOGNAME",
+      "OPENALEX_API_KEY",
+      "PATH",
+      "PI_CODING_AGENT_DIR",
+      "PI_SESSION_ID",
+      "QWEN_HOME",
+      "S2_API_KEY",
+      "SSH_AUTH_SOCK",
+      "TMPDIR",
+      "USER",
+      "VMEM_HOME",
+      "XDG_CONFIG_HOME"
+    ],
     "tools": [
       {
         "name": "ares_retention_inspect",
@@ -277,6 +311,14 @@
         "readOnly": false
       },
       {
+        "name": "ares_lit_document_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_lit_add",
+        "readOnly": false
+      },
+      {
         "name": "ares_lit_search",
         "readOnly": false
       },
@@ -338,6 +380,14 @@
       },
       {
         "name": "ares_review_checklist",
+        "readOnly": true
+      },
+      {
+        "name": "ares_evidence_add",
+        "readOnly": false
+      },
+      {
+        "name": "ares_evidence_list",
         "readOnly": true
       },
       {

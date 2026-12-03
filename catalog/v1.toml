@@ -5,7 +5,7 @@ registry = "https://registry.npmjs.org"
 id = "ahub"
 kind = "npm"
 source = "@staix/agent-hub"
-pin = "0.50.0"
+pin = "0.51.0"
 binaries = ["ahub", "agent-hub"]
 mcp = { server = "ahub" }
 shim = false
@@ -21,7 +21,7 @@ skills = [
 id = "amem"
 kind = "npm"
 source = "@staix/agent-mem"
-pin = "0.45.0"
+pin = "0.46.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
@@ -29,7 +29,7 @@ console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 id = "vmem"
 kind = "npm"
 source = "@staix/vault-mem"
-pin = "0.18.0"
+pin = "0.19.0"
 binaries = ["vmem"]
 mcp = { server = "vmem" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
@@ -38,7 +38,7 @@ console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 id = "vmem-ui"
 kind = "npm"
 source = "@staix/vault-mem-ui"
-pin = "0.2.0"
+pin = "0.3.0"
 binaries = ["vmem-ui"]
 console_plugin = { path = "src/plugin/index.ts", api = 1, tool = "vmem", priority = 1 }
 
@@ -46,7 +46,7 @@ console_plugin = { path = "src/plugin/index.ts", api = 1, tool = "vmem", priorit
 id = "acon"
 kind = "npm"
 source = "@staix/agent-console"
-pin = "0.2.0"
+pin = "0.4.0"
 binaries = ["acon"]
 console_api = 1
 
@@ -54,7 +54,7 @@ console_api = 1
 id = "ares"
 kind = "npm"
 source = "@staix/agent-research"
-pin = "0.7.0"
+pin = "0.8.0"
 binaries = ["ares"]
 mcp = { server = "ares" }
 
@@ -62,7 +62,7 @@ mcp = { server = "ares" }
 id = "arev"
 kind = "npm"
 source = "@staix/agent-review"
-pin = "0.2.0"
+pin = "0.13.0"
 binaries = ["arev"]
 skills = [
   "skills/arev-review",
@@ -85,7 +85,7 @@ binaries = ["atex"]
 id = "ahwp"
 kind = "release"
 source = "STAIxBWLB/agent-hwp"
-pin = "2.1.1"
+pin = "2.3.0"
 binaries = ["ahwp"]
 
 [[tools]]

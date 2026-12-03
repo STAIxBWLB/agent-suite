@@ -1445,6 +1445,57 @@ fn native_codex_grants_only_explicit_read_only_manifest_tools() {
 }
 
 #[test]
+fn status_reports_codex_grants_that_lag_the_installed_manifest() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let manifest = |version: &str, tools: Value| json!({"version": version, "mcp": {"server": "fixture", "tools": tools}});
+    let read = json!({"name": "read_entry", "readOnly": true});
+    let list = json!({"name": "list_entries", "readOnly": true});
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(manifest("1.0.0", json!([read]))),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+    fixture.checked(&["sync", "--hosts", "codex", "--apply", "--json"]);
+    let codex = |status: &Value| {
+        status["tools"][0]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["target"] == "codex")
+            .unwrap()["state"]
+            .clone()
+    };
+    assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+
+    fixture.stage(
+        "fixture",
+        "1.1.0",
+        "exit 0",
+        Some(manifest("1.1.0", json!([read, list]))),
+    );
+    fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
+    let repair = "asuite sync --hosts codex --tools fixture --apply";
+    let status = fixture.checked(&["status", "--json"]);
+    assert_eq!(codex(&status), "host-entry-stale");
+    let finding = status["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "host-entry-stale")
+        .unwrap();
+    assert_eq!(finding["repair"], repair);
+    let doctor = fixture.run(&["doctor"]);
+    assert!(String::from_utf8(doctor.stdout).unwrap().contains(repair));
+
+    fixture.checked(&[
+        "sync", "--hosts", "codex", "--tools", "fixture", "--apply", "--json",
+    ]);
+    assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
+}
+
+#[test]
 fn packaged_skill_links_follow_current_through_updates_and_gc() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     for version in ["1.0.0", "2.0.0", "3.0.0"] {

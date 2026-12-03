@@ -1,15 +1,16 @@
 use crate::{Finding, Result, finding};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
 use suite_catalog::{
     activate,
     catalog::{Catalog, Tool},
-    manifest::ConsolePlugin,
+    manifest::{ConsolePlugin, Mcp, McpTool},
     process::{self, LiveProcess},
     snapshot,
     store::{Store, file_digest},
@@ -179,6 +180,7 @@ pub fn status(
                     HostContext {
                         paths: &host_paths,
                         receipts_unreadable,
+                        mcp,
                     },
                     &mut findings,
                 ) {
@@ -293,6 +295,7 @@ fn owned_receipts(store: &Store, findings: &mut Vec<Finding>) -> Vec<(PathBuf, R
 struct HostContext<'a> {
     paths: &'a HostPaths,
     receipts_unreadable: bool,
+    mcp: &'a Mcp,
 }
 
 fn host_alignment(
@@ -340,18 +343,30 @@ fn host_alignment(
                 .collect::<Option<Vec<_>>>()
         });
         let bin = store.home().join("bin");
-        let stable = executable.zip(arguments).is_some_and(|(executable, args)| {
-            let executable = Path::new(executable);
-            (tool.uses_mcp_shim()
-                && executable == bin.join("asuite")
-                && args == ["mcp-shim", tool.id.as_str()])
-                || (tool
-                    .binaries
-                    .iter()
-                    .any(|binary| executable == bin.join(binary))
-                    && args == ["mcp"])
-        });
-        Ok(Some(if stable { "aligned" } else { "host-entry-skew" }))
+        let stable = executable
+            .zip(arguments.as_ref())
+            .is_some_and(|(executable, args)| {
+                let executable = Path::new(executable);
+                (tool.uses_mcp_shim()
+                    && executable == bin.join("asuite")
+                    && *args == ["mcp-shim", tool.id.as_str()])
+                    || (tool
+                        .binaries
+                        .iter()
+                        .any(|binary| executable == bin.join(binary))
+                        && *args == ["mcp"])
+            });
+        let Some((executable, args)) = executable.zip(arguments).filter(|_| stable) else {
+            return Ok(Some("host-entry-skew"));
+        };
+        // Same launcher, but settings derived from the manifest (tool grants)
+        // differ from what sync would write now.
+        let wanted = host_entry(&target.host, Path::new(executable), &args, context.mcp);
+        Ok(Some(if actual == wanted {
+            "aligned"
+        } else {
+            "host-entry-stale"
+        }))
     };
     let state = match inspect() {
         Ok(state) => state?,
@@ -381,6 +396,18 @@ fn host_alignment(
             state,
             format!("{} {} entry in {} differs from its receipt. Compare the files and reconcile the managed entry before syncing again.", tool.id, target.host, file.display()),
             format!("ls -ld -- {} {}", shell_quote(file), shell_quote(receipt_path)),
+        ));
+    } else if state == "host-entry-stale" {
+        let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
+        findings.push(finding(
+            state,
+            format!(
+                "{} {} entry in {} lags the installed manifest",
+                tool.id,
+                target.host,
+                file.display()
+            ),
+            repair,
         ));
     } else if state == "host-entry-skew" {
         let repair = skew_repair(&tool.id, target, context.paths, context.receipts_unreadable);
@@ -441,6 +468,59 @@ fn skew_repair(
             )
         },
     )
+}
+
+/// The MCP entry `asuite sync` writes for one host.
+pub fn host_entry(host: &str, executable: &Path, args: &[&str], mcp: &Mcp) -> Value {
+    match host {
+        "claude" => json!({ "command": executable, "args": args, "type": "stdio" }),
+        "opencode" => {
+            let command: Vec<_> = std::iter::once(json!(executable))
+                .chain(args.iter().map(|arg| json!(arg)))
+                .collect();
+            json!({ "type": "local", "command": command, "enabled": true })
+        }
+        "codex" => {
+            let grants = read_only_tools(mcp)
+                .into_iter()
+                .map(|name| (name.to_owned(), json!({"approval_mode": "approve"})))
+                .collect::<serde_json::Map<_, _>>();
+            let mut entry = json!({"command": executable, "args": args});
+            if !grants.is_empty() {
+                entry["tools"] = Value::Object(grants);
+            }
+            entry
+        }
+        "copilot" => {
+            json!({ "command": executable, "args": args, "type": "local", "tools": ["*"] })
+        }
+        "jcode" => json!({ "command": executable, "args": args, "shared": false }),
+        _ => json!({ "command": executable, "args": args }),
+    }
+}
+
+fn read_only_tools(mcp: &Mcp) -> BTreeSet<&str> {
+    let mut permissions = BTreeMap::new();
+    for tool in &mcp.tools {
+        let (name, allow) = match tool {
+            McpTool::Detail { name, read_only } => (name.as_str(), *read_only == Some(true)),
+            McpTool::Name(name) => (name.as_str(), false),
+        };
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            permissions
+                .entry(name)
+                .and_modify(|stored| *stored &= allow)
+                .or_insert(allow);
+        }
+    }
+    permissions
+        .into_iter()
+        .filter_map(|(name, allow)| allow.then_some(name))
+        .collect()
 }
 
 #[derive(Deserialize)]

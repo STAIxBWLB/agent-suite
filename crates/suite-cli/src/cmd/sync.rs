@@ -2,7 +2,7 @@ use super::{Context, mcp_shim, print_report, report, write_json};
 use clap::Args;
 use semver::Version;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
 use suite_catalog::{
     Result, activate,
     catalog::{Kind, Tool},
-    manifest::{ConsolePlugin, Mcp, McpTool},
+    manifest::ConsolePlugin,
     store::file_digest,
 };
 use suite_hosts::{
@@ -22,6 +22,7 @@ use suite_hosts::{
     },
     skills,
 };
+use suite_supervisor::status::host_entry;
 
 const OWNER: &str = "asuite";
 
@@ -519,9 +520,9 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
             let mut action = Action::new(host, id);
             action.file = first_file.clone();
             let entry = if *use_shim {
-                entry_for(host, &shim, &["mcp-shim", id], mcp)
+                host_entry(host, &shim, &["mcp-shim", id], mcp)
             } else {
-                entry_for(host, executable, &["mcp"], mcp)
+                host_entry(host, executable, &["mcp"], mcp)
             };
             let result =
                 plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {
@@ -807,34 +808,6 @@ pub(super) fn select<'a>(
     Ok(selected)
 }
 
-fn entry_for(host: &str, executable: &Path, args: &[&str], mcp: &Mcp) -> Value {
-    match host {
-        "claude" => json!({ "command": executable, "args": args, "type": "stdio" }),
-        "opencode" => {
-            let command: Vec<_> = std::iter::once(json!(executable))
-                .chain(args.iter().map(|arg| json!(arg)))
-                .collect();
-            json!({ "type": "local", "command": command, "enabled": true })
-        }
-        "codex" => {
-            let grants = read_only_tools(mcp)
-                .into_iter()
-                .map(|name| (name.to_owned(), json!({"approval_mode": "approve"})))
-                .collect::<serde_json::Map<_, _>>();
-            let mut entry = json!({"command": executable, "args": args});
-            if !grants.is_empty() {
-                entry["tools"] = Value::Object(grants);
-            }
-            entry
-        }
-        "copilot" => {
-            json!({ "command": executable, "args": args, "type": "local", "tools": ["*"] })
-        }
-        "jcode" => json!({ "command": executable, "args": args, "shared": false }),
-        _ => json!({ "command": executable, "args": args }),
-    }
-}
-
 fn print_actions(actions: &[Action], json: bool) -> Result<()> {
     if json {
         return write_json(&actions);
@@ -859,30 +832,6 @@ fn print_actions(actions: &[Action], json: bool) -> Result<()> {
         );
     }
     print_report(&report, color)
-}
-
-fn read_only_tools(mcp: &Mcp) -> BTreeSet<&str> {
-    let mut permissions = BTreeMap::new();
-    for tool in &mcp.tools {
-        let (name, allow) = match tool {
-            McpTool::Detail { name, read_only } => (name.as_str(), *read_only == Some(true)),
-            McpTool::Name(name) => (name.as_str(), false),
-        };
-        if !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
-            permissions
-                .entry(name)
-                .and_modify(|stored| *stored &= allow)
-                .or_insert(allow);
-        }
-    }
-    permissions
-        .into_iter()
-        .filter_map(|(name, allow)| allow.then_some(name))
-        .collect()
 }
 
 fn console_locations(context: &Context, variables: &Environment) -> Result<(PathBuf, PathBuf)> {

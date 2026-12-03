@@ -1,0 +1,48 @@
+{
+  "name": "@staix/agent-review",
+  "version": "0.14.0",
+  "mcp": {
+    "server": "arev",
+    "shared": true,
+    "env": [
+      "AGENTHUB_HOME",
+      "HOME",
+      "PATH",
+      "TMPDIR",
+      "TMP",
+      "TEMP",
+      "XDG_CONFIG_HOME",
+      "GIT_CONFIG_GLOBAL",
+      "GIT_CONFIG_NOSYSTEM",
+      "GIT_CONFIG_SYSTEM",
+      "GH_CONFIG_DIR",
+      "GH_TOKEN",
+      "GITHUB_TOKEN",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy",
+      "SSL_CERT_FILE",
+      "SSL_CERT_DIR"
+    ],
+    "tools": [
+      "arev_packet",
+      {
+        "name": "arev_rules",
+        "readOnly": true
+      },
+      "arev_record",
+      "arev_resolve",
+      {
+        "name": "arev_show",
+        "readOnly": true
+      },
+      {
+        "name": "arev_gate",
+        "readOnly": true
+      }
+    ]
+  }
+}

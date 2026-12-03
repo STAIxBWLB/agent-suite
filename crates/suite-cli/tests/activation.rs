@@ -1046,7 +1046,7 @@ fn agy_sync_writes_canonical_workspace_cwd_and_restores_the_prior_config() {
 }
 
 #[test]
-fn agy_status_detects_workspace_cwd_missing_from_an_older_receipt() {
+fn agy_status_repairs_workspace_cwd_in_older_receipts() {
     use suite_hosts::{
         entry::{apply_entry, plan_entry},
         paths::{Environment, HostPaths},
@@ -1059,40 +1059,65 @@ fn agy_status_detects_workspace_cwd_missing_from_an_older_receipt() {
     let fixture = Fixture::new(&catalog);
     fixture.stage("amem", "1.0.0", "exit 0", None);
     fixture.checked(&["install", "amem", "--json"]);
-    let workspace = fixture.home.join("workspace");
-    let config = workspace.join(".agents/mcp_config.json");
-    let receipts = fixture.store.home().join("receipts");
-    let paths = HostPaths {
-        paths: [("agy".to_owned(), vec![config])].into(),
-        suite_receipts: Some(receipts.clone()),
-        ..HostPaths::default()
-    };
-    let plan = plan_entry(
-        &paths,
-        "agy",
-        "amem",
-        Some(json!({
+    for (name, cwd) in [("missing", None), ("foreign", Some(fixture.home.as_path()))] {
+        let workspace = fixture.home.join(name);
+        let config = workspace.join(".agents/mcp_config.json");
+        let receipts = fixture.store.home().join("receipts");
+        let paths = HostPaths {
+            paths: [("agy".to_owned(), vec![config])].into(),
+            suite_receipts: Some(receipts.clone()),
+            ..HostPaths::default()
+        };
+        // Emulate an older sync whose receipt matches the entry on disk.
+        let mut entry = json!({
             "command": fixture.store.home().join("bin/asuite"),
             "args": ["mcp-shim", "amem"]
-        })),
-        Some("asuite"),
-    )
-    .unwrap();
-    apply_entry(&plan, &receipts, &Environment::default()).unwrap();
+        });
+        if let Some(cwd) = cwd {
+            entry["cwd"] = json!(cwd);
+        }
+        let plan = plan_entry(&paths, "agy", "amem", Some(entry), Some("asuite")).unwrap();
+        apply_entry(&plan, &receipts, &Environment::default()).unwrap();
 
-    let status = fixture.checked(&["status", "--json"]);
-    assert_eq!(status["tools"][0]["hosts"][0]["state"], "host-entry-drift");
-    let doctor = fixture.checked(&["doctor", "--json"]);
-    let drift = doctor["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|finding| finding["code"] == "host-entry-drift")
-        .unwrap();
-    assert!(drift["detail"].as_str().unwrap().contains("workspace cwd"));
-    let repair = drift["repair"].as_str().unwrap();
-    assert!(repair.starts_with("asuite sync --hosts agy --tools amem --workspace "));
-    assert!(repair.contains(workspace.to_str().unwrap()));
+        let status = fixture.checked(&["status", "--json"]);
+        let file = json!(workspace.join(".agents/mcp_config.json"));
+        let hosts = status["tools"][0]["hosts"].as_array().unwrap();
+        assert!(
+            hosts
+                .iter()
+                .any(|host| host["file"] == file && host["state"] == "host-entry-drift")
+        );
+        let doctor = fixture.checked(&["doctor", "--json"]);
+        let drift = doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "host-entry-drift")
+            .unwrap();
+        assert!(drift["detail"].as_str().unwrap().contains("workspace cwd"));
+        assert_eq!(
+            drift["repair"],
+            format!(
+                "asuite sync --hosts agy --tools amem --workspace '{}' --apply",
+                workspace.display()
+            )
+        );
+        fixture.checked(&[
+            "sync",
+            "--hosts",
+            "agy",
+            "--tools",
+            "amem",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--json",
+        ]);
+        let repaired = fixture.checked(&["status", "--json"]);
+        let hosts = repaired["tools"][0]["hosts"].as_array().unwrap();
+        assert!(hosts.iter().any(|host| host["state"] == "aligned"
+            && host["file"] == json!(workspace.join(".agents/mcp_config.json"))));
+    }
 }
 
 #[test]

@@ -441,10 +441,6 @@ fn host_alignment(
                 .map_or_else(|| executable.into(), |binary| bin.join(binary))
         };
         let wanted = host_entry(&target.host, &executable, &args, context.mcp, workspace);
-        if workspace.is_some() && actual.get("cwd") != wanted.get("cwd") {
-            stale = Some(wanted);
-            return Ok(Some("host-entry-drift"));
-        }
         // Settings are compared only for an entry asuite owns: a hand-made
         // entry may carry host settings (env) a replacement would drop.
         // An unreadable or unsafe receipt still marks the entry as asuite's;
@@ -453,6 +449,10 @@ fn host_alignment(
             || receipt::receipt_path(&store.home().join("receipts"), target).is_ok_and(|path| {
                 path.symlink_metadata().is_ok() && receipt::read_receipt(&path, target).is_err()
             });
+        if owned && workspace.is_some() && actual.get("cwd") != wanted.get("cwd") {
+            stale = Some(wanted);
+            return Ok(Some("host-entry-drift"));
+        }
         if actual == wanted || !context.manifest_known || !owned {
             return Ok(Some("aligned"));
         }
@@ -877,6 +877,65 @@ mod tests {
             file: file.into(),
             name: "fixture".into(),
         }
+    }
+
+    #[test]
+    fn agy_alignment_leaves_a_foreign_receipt_cwd_to_its_owner() {
+        use suite_hosts::entry::apply_entry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = Store::new(root.join("suite"));
+        let catalog = Catalog::parse(include_str!("../../../catalog/v1.toml")).unwrap();
+        let tool = catalog.get("amem").unwrap();
+        let config = root.join("workspace/.agents/mcp_config.json");
+        let directory = store.home().join("receipts");
+        let target = Target {
+            host: "agy".into(),
+            file: config.clone(),
+            name: "amem".into(),
+        };
+        let paths = HostPaths {
+            paths: [("agy".into(), vec![config])].into(),
+            suite_receipts: Some(directory.clone()),
+            ..HostPaths::default()
+        };
+        let plan = plan_entry(
+            &paths,
+            "agy",
+            "amem",
+            Some(json!({
+                "command": store.home().join("bin/asuite"),
+                "args": ["mcp-shim", "amem"]
+            })),
+            Some("other"),
+        )
+        .unwrap();
+        apply_entry(&plan, &directory, &Default::default()).unwrap();
+
+        let mut findings = Vec::new();
+        // Discovery supplies no owned receipt for this target. The readable
+        // foreign receipt is still present when host_alignment checks ownership.
+        assert!(owned_receipts(&store, &mut findings).is_empty());
+        let alignment = host_alignment(
+            &store,
+            tool,
+            true,
+            &target,
+            None,
+            HostContext {
+                paths: &paths,
+                receipts_unreadable: false,
+                pending_files: &BTreeSet::new(),
+                store_refusal: None,
+                mcp: tool.mcp.as_ref().unwrap(),
+                manifest_known: true,
+            },
+            &mut findings,
+        )
+        .unwrap();
+        assert_eq!(alignment.state, "aligned");
+        assert!(findings.is_empty());
     }
 
     #[test]

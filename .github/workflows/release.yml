@@ -36,7 +36,9 @@ jobs:
       - name: Install the target and fetch locked dependencies
         run: |
           rustup target add "$TARGET"
-          cargo fetch --locked --target "$TARGET"
+          # Fetch every platform: cargo-zigbuild runs an unfiltered `cargo metadata`, which
+          # needs target-specific crates of other platforms (age's x86_64-only derive).
+          cargo fetch --locked
       - name: Prepare Linux cross-build tools
         if: runner.os == 'Linux'
         run: pip3 install --break-system-packages cargo-zigbuild==0.23.4 ziglang==0.16.0

@@ -20,7 +20,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "vendor/mcp-stdio/fixtures/v1/socket/two-sessions.json"
-META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+# A stateless cache hit needs a clientCapabilities object.
+META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 TIMEOUT = 12
 
 
@@ -153,7 +154,8 @@ def benchmark(binary, directories, cases, count, socket_path, test_fallback):
         peak = max((memory_sample(shim_ids | backend_ids) for _ in range(3)), key=lambda sample: sum(sample.values()))
         assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
         if test_fallback:
-            verify_hello_fallback(binary, directories[0], cases[0], socket_path)
+            for directory, case in zip(directories, cases):
+                verify_hello_fallback(binary, directory, case, socket_path)
         return {
             "shim_count": count,
             "backend_count": len(backend_ids),
@@ -197,7 +199,8 @@ def verify_hello_fallback(binary, cwd, case, socket_path):
 def verify_fallback(binary, cwd, case, suite):
     socket_path = suite / "run/mcp/shared-fixture/1.0.0.sock"
     deadline = time.monotonic() + TIMEOUT
-    while socket_path.exists():
+    # A sentinel left by an earlier case is a regular file, not a socket.
+    while socket_path.exists() and not socket_path.is_file():
         if time.monotonic() >= deadline:
             raise RuntimeError("shared fixture backend did not remove its socket")
         time.sleep(0.01)
@@ -341,7 +344,8 @@ def main():
         socket_path = suite / "run/mcp/shared-fixture/1.0.0.sock"
         report = benchmark(args.binary, directories, cases, args.clients, socket_path, args.fallback)
         if args.fallback:
-            verify_fallback(args.binary, directories[0], cases[0], suite)
+            for directory, case in zip(directories, cases):
+                verify_fallback(args.binary, directory, case, suite)
             report["u3_fallback_disabled_and_unreachable"] = "passed"
             report["u3_fallback_hello_rejected_and_eof"] = "passed"
     print(json.dumps(report, sort_keys=True))

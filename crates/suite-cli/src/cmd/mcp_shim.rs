@@ -151,12 +151,15 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                     // Each capture pass (one working directory each) gets its own
                     // private suite home, so its own backend process: stability is
                     // then checked across processes, never on the live shared socket.
-                    let homes = std::cell::RefCell::new(Vec::<(PathBuf, tempfile::TempDir)>::new());
+                    // Each home keeps the backends capture started there; dropping
+                    // one kills its process group and reaps it.
+                    type Home = (PathBuf, tempfile::TempDir, Vec<suite_mux::OwnedBackend>);
+                    let homes = std::cell::RefCell::new(Vec::<Home>::new());
                     let kept = snapshot::capture_log_path(&context.store, id, version);
                     let version = version.to_string();
                     let connect = |cwd: &std::path::Path| {
                         let mut homes = homes.borrow_mut();
-                        let index = match homes.iter().position(|(dir, _)| dir == cwd) {
+                        let index = match homes.iter().position(|(dir, _, _)| dir == cwd) {
                             Some(index) => index,
                             None => {
                                 // /tmp keeps the socket path short; 0700 under any umask.
@@ -169,14 +172,13 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                                     home.path(),
                                     PermissionsExt::from_mode(0o700),
                                 )?;
-                                homes.push((cwd.to_path_buf(), home));
+                                homes.push((cwd.to_path_buf(), home, Vec::new()));
                                 homes.len() - 1
                             }
                         };
                         // A fixed short socket name keeps the path within sockaddr_un
                         // for any tool ID and version; the hello carries both.
-                        // ponytail: a backend left idle by capture exits after one second.
-                        suite_mux::connect_or_start_at(
+                        let (stream, owned) = suite_mux::connect_or_start_at(
                             &homes[index].1.path().join(CAPTURE_SOCKET),
                             id,
                             &version,
@@ -185,17 +187,15 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                             Duration::from_secs(1),
                             lease,
                             cwd,
-                        )
+                        )?;
+                        homes[index].2.extend(owned);
+                        Ok(stream)
                     };
                     let captured = suite_shim::capture(backend, Some(&connect));
-                    // Capture owns its private backends: stop them on success,
-                    // failure or timeout, before their homes are removed.
-                    for (_, home) in homes.borrow().iter() {
-                        if let Err(error) =
-                            suite_mux::stop_backend_at(&home.path().join(CAPTURE_SOCKET))
-                        {
-                            eprintln!("{id} {version}: cannot stop a capture backend: {error}");
-                        }
+                    // Stop capture's backends on success, failure or timeout,
+                    // before their logs are read and their homes removed.
+                    for (_, _, owned) in homes.borrow_mut().iter_mut() {
+                        owned.clear();
                     }
                     let (snapshot, socket_error) = captured?;
                     let _ = std::fs::remove_file(&kept);
@@ -203,7 +203,7 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                         // Backend-supplied text (error details, the private homes'
                         // log) goes to a private file; stderr gets the summary.
                         let (summary, detail) = error.split_once('\n').unwrap_or((&error, ""));
-                        let log = homes.borrow().last().map(|(_, home)| {
+                        let log = homes.borrow().last().map(|(_, home, _)| {
                             home.path().join(CAPTURE_SOCKET).with_extension("log")
                         });
                         let written = (|| -> std::io::Result<bool> {

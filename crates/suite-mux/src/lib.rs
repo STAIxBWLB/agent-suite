@@ -6,4 +6,4 @@ mod socket;
 mod start;
 
 pub use socket::{AcceptOutcome, SocketListener, prepare_socket_path};
-pub use start::{connect_or_start, connect_or_start_at, stop_backend_at};
+pub use start::{OwnedBackend, connect_or_start, connect_or_start_at};

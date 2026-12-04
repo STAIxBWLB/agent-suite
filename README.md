@@ -43,7 +43,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 ## Diagnostics
 
-`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. The three commands are read-only. Review any repair command before running it.
+`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. These commands report diagnostics. While inspecting secrets, `status` and `doctor` also finish an interrupted secrets write under the store lock. Review any suggested repair command before running it.
 
 ## Secrets
 
@@ -51,7 +51,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 - Read: `list [--json]` shows ids, kinds, sizes, dates and expiry; `path <id>` prints the file path; `check <id>...` sets only the exit status; `get <id> [--key NAME]` prints the value.
 - Run: `exec [--env VAR=<id>[#KEY]]... [--env-file <id>]... -- <command> [args]` resolves every reference first, starts nothing when one is missing, and then replaces itself with the command. Use it for scheduled jobs and agent-run commands.
-- Write: `set <id> --kind K [--description T] [--expires DATE]` reads the value from standard input, never from an argument. `rm <id>` moves the value to `prev/`; `undo <id>` swaps the two generations. A write previews by default and changes files only with `--apply`, under a lock, and appends a receipt to `receipts.jsonl` that names the command, the ids and their sizes.
+- Write: `set <id> --kind K [--description T] [--expires DATE]` reads the value from standard input, never from an argument. `rm <id>` moves the value to `prev/`; `undo <id>` swaps the two generations. A new write previews by default and requires `--apply` to change files under the store lock. It appends a receipt to `receipts.jsonl` that names the command, the ids and their sizes.
 - Import: `import <dir> [--take GLOB]... [--skip GLOB]...` proposes an id and kind for each file, classifying by name and extension only, and names the reason for each skipped file. `--apply` copies the taken files; the source is never changed.
 - Transfer: `export --to FILE --recipient R... [--identity PATH] [--apply]` previews, and with `--apply` writes, one age-encrypted bundle of `store/` and `index.toml` to X25519 recipients, comparing a decrypted copy first when `--identity` is given. The bundle path cannot be in the store or be the identity file. `restore FILE --identity PATH` previews ids as added, replaced or unchanged, and `--apply` writes them; an id the bundle lacks stays.
 - `doctor [--json]` reports modes, symlinks, files without an index entry, entries without a file, expired entries and files whose names do not look like credentials, each with a repair command. `asuite status` and `asuite doctor` include its summary line.

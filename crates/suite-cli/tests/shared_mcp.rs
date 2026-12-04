@@ -176,7 +176,7 @@ mcp = { server = "plain-fixture" }
             ("ASUITE_FIXTURE_NO_LISTEN", "socket listener disabled"),
             (
                 "ASUITE_FIXTURE_SOCKET_TOOLS_ERROR",
-                r#"socket tools/list failed after initialize 2024-11-05: {"code":-32603,"message":"fixture"}"#,
+                "socket tools/list after initialize 2024-11-05 failed with JSON-RPC code -32603",
             ),
             // Each capture pass starts its own backend process.
             ("ASUITE_FIXTURE_PER_PROCESS", "not stable across sessions"),
@@ -193,6 +193,11 @@ mcp = { server = "plain-fixture" }
                 "{stderr}\n{log}"
             );
             assert!(!stderr.contains("socket listener disabled"), "{stderr}");
+            // Backend-supplied error details stay in the private file.
+            assert!(!stderr.contains(r#""message":"fixture""#), "{stderr}");
+            if failure == "ASUITE_FIXTURE_SOCKET_TOOLS_ERROR" {
+                assert!(log.contains(r#""message":"fixture""#), "{log}");
+            }
             let (recaptured, _) = sync(None);
             assert!(recaptured["socket"].is_object(), "{recaptured}");
             assert!(!kept.exists());

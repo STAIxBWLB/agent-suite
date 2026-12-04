@@ -2,7 +2,11 @@ use super::Context;
 use semver::Version;
 use std::{
     collections::BTreeMap,
-    os::{fd::AsFd, unix::fs::PermissionsExt},
+    io::Write,
+    os::{
+        fd::AsFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -167,22 +171,43 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                     let (snapshot, socket_error) = suite_shim::capture(backend, Some(&connect))?;
                     let _ = std::fs::remove_file(&kept);
                     if let Some(error) = socket_error {
-                        // The private homes go away with capture; keep the last
-                        // backend log privately instead of printing its content.
+                        // Backend-supplied text (error details, the private homes'
+                        // log) goes to a private file; stderr gets the summary.
+                        let (summary, detail) = error.split_once('\n').unwrap_or((&error, ""));
                         let log = homes.borrow().last().map(|(_, home)| {
                             home.path()
                                 .join("run/mcp")
                                 .join(id)
                                 .join(format!("{version}.log"))
                         });
-                        let kept = log
-                            .filter(|log| log.metadata().is_ok_and(|log| log.len() > 0))
-                            .and_then(|log| std::fs::copy(log, &kept).ok().map(|_| kept));
+                        let written = (|| -> std::io::Result<u64> {
+                            let mut file = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .open(&kept)?;
+                            let mut size = match log.map(std::fs::File::open) {
+                                Some(Ok(mut log)) => std::io::copy(&mut log, &mut file)?,
+                                _ => 0,
+                            };
+                            if !detail.is_empty() {
+                                writeln!(file, "{detail}")?;
+                                size += 1;
+                            }
+                            Ok(size)
+                        })();
+                        let kept = match written {
+                            Ok(size) if size > 0 => Some(kept),
+                            _ => {
+                                let _ = std::fs::remove_file(&kept);
+                                None
+                            }
+                        };
                         let log = kept.map_or_else(String::new, |kept| {
-                            format!("; backend log: {}", kept.display())
+                            format!("; details: {}", kept.display())
                         });
                         eprintln!(
-                            "{id} {version}: shared MCP capture failed: {error}{log}; shared sessions skip snapshot verification until `asuite sync --tools {id} --apply` recaptures it"
+                            "{id} {version}: shared MCP capture failed: {summary}{log}; shared sessions skip snapshot verification until `asuite sync --tools {id} --apply` recaptures it"
                         );
                     }
                     Ok(snapshot)

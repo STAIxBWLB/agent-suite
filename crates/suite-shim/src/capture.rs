@@ -118,7 +118,7 @@ fn capture_once(
         if let Some(error) = response.get("error") {
             // Name the backend's cause for a protocol stdio supports.
             if stdio.is_some_and(|stdio| stdio.initialize.contains_key(*version)) {
-                return Err(format!("socket initialize {version} failed: {error}").into());
+                return Err(rpc_failure(&format!("socket initialize {version}"), error));
             }
             session.stop();
             continue;
@@ -133,9 +133,10 @@ fn capture_once(
         if tools_list.is_none() && shared.is_some() {
             // A partial socket handshake would silently skip verification.
             let error = response.get("error").cloned().unwrap_or_default();
-            return Err(
-                format!("socket tools/list failed after initialize {version}: {error}").into(),
-            );
+            return Err(rpc_failure(
+                &format!("socket tools/list after initialize {version}"),
+                &error,
+            ));
         }
         if let Some(tools_list) = tools_list {
             initialize.insert(
@@ -156,7 +157,7 @@ fn capture_once(
         |method: &str, captured: fn(&Snapshot) -> bool, response: Value| -> Result<Option<Value>> {
             match response.get("error") {
                 Some(error) if stdio.is_some_and(captured) => {
-                    Err(format!("socket {method} failed: {error}").into())
+                    Err(rpc_failure(&format!("socket {method}"), error))
                 }
                 _ => Ok(response.get("result").cloned()),
             }
@@ -199,7 +200,7 @@ fn capture_once(
                 if let Some(error) = response.get("error")
                     && stdio.is_some_and(|stdio| stdio.skills_get.contains_key(&key))
                 {
-                    return Err(format!("socket skills/get {key} failed: {error}").into());
+                    return Err(rpc_failure(&format!("socket skills/get {key}"), error));
                 }
                 if let Some(result) = response.get("result").cloned() {
                     skills_get.insert(key, result);
@@ -240,6 +241,14 @@ fn capture_once(
         resources_list,
         resources_templates_list,
     })
+}
+
+/// A failure whose first line names only the call and JSON-RPC code; the
+/// backend-supplied error follows on later lines for a private diagnostic.
+fn rpc_failure(call: &str, error: &Value) -> Box<dyn std::error::Error + Send + Sync> {
+    let code = error.get("code").and_then(Value::as_i64);
+    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+    format!("{call} failed with JSON-RPC code {code}\n{error}").into()
 }
 
 fn has_skills_extension(discover: &Value) -> bool {
@@ -504,7 +513,8 @@ done
         assert!(snapshot.socket.is_none());
         let error = error.unwrap();
         assert!(
-            error.contains("socket initialize 2025-06-18 failed") && error.contains("broken"),
+            error.starts_with("socket initialize 2025-06-18 failed with JSON-RPC code -32603\n")
+                && error.contains("broken"),
             "{error}"
         );
     }
@@ -520,7 +530,8 @@ done
         assert!(snapshot.socket.is_none());
         let error = error.unwrap();
         assert!(
-            error.contains("socket tools/list failed") && error.contains("stateless"),
+            error.starts_with("socket tools/list failed with JSON-RPC code -32603\n")
+                && error.contains("stateless"),
             "{error}"
         );
     }

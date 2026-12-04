@@ -501,6 +501,14 @@ fn replay_handshake(
     request_metadata: Option<&Value>,
 ) -> Result<()> {
     replay.clear();
+    // Hosts were answered from the stdio handshake. A shared backend is
+    // verified against the socket handshake instead, or not at all without one.
+    let socket = match child {
+        RunningBackend::Shared(_) => Some(snapshot.and_then(|snapshot| snapshot.socket.as_deref())),
+        RunningBackend::Child(_) => None,
+    };
+    // Synthetic probes only verify; skip them when nothing can be verified.
+    let probe = !matches!(socket, Some(None));
 
     let mut frames = recorded
         .iter()
@@ -529,7 +537,10 @@ fn replay_handshake(
                 let listed = recorded
                     .iter()
                     .any(|request| request_method(&request.frame).as_deref() == Some("tools/list"));
-                if !listed && let Some(handshake) = snapshot.initialize.get(protocol) {
+                if probe
+                    && !listed
+                    && let Some(handshake) = snapshot.initialize.get(protocol)
+                {
                     frames.push((
                         request_frame("_asuite_initialize_tools", "tools/list", json!({}))?,
                         Some(
@@ -552,7 +563,10 @@ fn replay_handshake(
                 let discovered = recorded.iter().any(|request| {
                     request_method(&request.frame).as_deref() == Some("server/discover")
                 });
-                if !discovered && let Some(result) = &snapshot.server_discover {
+                if probe
+                    && !discovered
+                    && let Some(result) = &snapshot.server_discover
+                {
                     let id = json!("_asuite_discover");
                     frames.insert(
                         0,
@@ -565,7 +579,10 @@ fn replay_handshake(
                 let listed = recorded
                     .iter()
                     .any(|request| request_method(&request.frame).as_deref() == Some("tools/list"));
-                if !listed && let Some(result) = &snapshot.stateless_tools_list {
+                if probe
+                    && !listed
+                    && let Some(result) = &snapshot.stateless_tools_list
+                {
                     let id = json!("_asuite_stateless_tools");
                     frames.push((
                         request_frame(id.as_str().unwrap(), "tools/list", params)?,
@@ -577,12 +594,6 @@ fn replay_handshake(
         }
     }
 
-    // Hosts were answered from the stdio handshake. A shared backend is
-    // verified against the socket handshake instead, or not at all without one.
-    let socket = match child {
-        RunningBackend::Shared(_) => Some(snapshot.and_then(|snapshot| snapshot.socket.as_deref())),
-        RunningBackend::Child(_) => None,
-    };
     let mut socket_era = None;
     for (frame, expected) in frames {
         let request = serde_json::from_slice::<Value>(trim_newline(&frame)).ok();
@@ -1216,7 +1227,8 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         fs::remove_dir_all(directory).unwrap();
     }
 
-    fn shared_replay(socket: Option<Snapshot>) -> (usize, String) {
+    /// Returns stale marks, host output and the synthetic probe ids the backend saw.
+    fn shared_replay(socket: Option<Snapshot>, host_lists: bool) -> (usize, String, Vec<Value>) {
         use std::{io::BufRead, os::unix::net::UnixStream};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1226,11 +1238,15 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         let (client, server) = UnixStream::pair().unwrap();
         let server_thread = thread::spawn(move || {
             let mut writer = server.try_clone().unwrap();
+            let mut probes = Vec::new();
             for line in io::BufReader::new(server).lines() {
                 let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 let Some(id) = request.get("id").cloned() else {
                     continue;
                 };
+                if id.as_str().is_some_and(|id| id.starts_with("_asuite")) {
+                    probes.push(id.clone());
+                }
                 // The socket transport answers tools/list differently from the snapshot.
                 let result = match request["method"].as_str() {
                     Some("initialize") => json!({"protocolVersion":"2025-03-26"}),
@@ -1239,6 +1255,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 };
                 write_response(&mut writer, id, result).unwrap();
             }
+            probes
         });
         let client = Mutex::new(Some(client));
         let connect = || {
@@ -1256,7 +1273,10 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#,
-        ] {
+        ]
+        .into_iter()
+        .filter(|frame| host_lists || !frame.contains("tools/list"))
+        {
             input_tx.send(frame.as_bytes().to_vec()).unwrap();
         }
         thread::scope(|scope| {
@@ -1284,9 +1304,9 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             drop(input_tx);
             relay.join().unwrap().unwrap();
         });
-        server_thread.join().unwrap();
+        let probes = server_thread.join().unwrap();
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        (stale_calls.load(Ordering::SeqCst), output)
+        (stale_calls.load(Ordering::SeqCst), output, probes)
     }
 
     #[test]
@@ -1297,7 +1317,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             .get_mut("2025-03-26")
             .unwrap()
             .tools_list = json!({"tools":[{"name":"socket-only"}]});
-        let (stale, output) = shared_replay(Some(matching));
+        let (stale, output, _) = shared_replay(Some(matching), true);
         assert_eq!(stale, 0);
         // Hosts still see the stdio handshake, which a stdio fallback would serve.
         let listed = output
@@ -1307,8 +1327,18 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             .unwrap();
         assert_eq!(listed["result"], json!({"tools":[]}), "{output}");
         assert!(!output.contains("socket-only"), "{output}");
-        assert_eq!(shared_replay(None).0, 0);
-        assert_eq!(shared_replay(Some(snapshot())).0, 1);
+        assert_eq!(shared_replay(None, true).0, 0);
+        assert_eq!(shared_replay(Some(snapshot()), true).0, 1);
+    }
+
+    #[test]
+    fn unverifiable_shared_session_sends_no_synthetic_probes() {
+        let (stale, _, probes) = shared_replay(None, false);
+        assert_eq!(stale, 0);
+        assert!(probes.is_empty(), "{probes:?}");
+        // With a socket handshake, the missing host tools/list is probed.
+        let (_, _, probes) = shared_replay(Some(snapshot()), false);
+        assert_eq!(probes, [json!("_asuite_initialize_tools")]);
     }
 
     #[test]

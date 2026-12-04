@@ -140,9 +140,14 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                             None => {
                                 // /tmp keeps the socket path short; 0700 under any umask.
                                 let home = tempfile::Builder::new()
-                                    .prefix("asuite-capture-")
+                                    .prefix("asc")
                                     .permissions(PermissionsExt::from_mode(0o700))
                                     .tempdir_in("/tmp")?;
+                                // The umask can clear bits from the requested mode.
+                                std::fs::set_permissions(
+                                    home.path(),
+                                    PermissionsExt::from_mode(0o700),
+                                )?;
                                 homes.push((cwd.to_path_buf(), home));
                                 homes.len() - 1
                             }

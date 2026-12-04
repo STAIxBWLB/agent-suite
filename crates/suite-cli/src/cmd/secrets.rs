@@ -100,6 +100,9 @@ pub(super) enum Command {
         /// Decrypt the bundle again and compare it before writing.
         #[arg(long, value_name = "PATH")]
         identity: Option<PathBuf>,
+        /// Write the bundle; without it, only preview.
+        #[arg(long)]
+        apply: bool,
     },
     /// Restore secrets from a bundle.
     Restore {
@@ -193,15 +196,24 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
             to,
             recipients,
             identity,
+            apply,
         } => {
-            let exported = bundle::export(&secrets, &to, &recipients, identity.as_deref())?;
+            let exported = bundle::export(&secrets, &to, &recipients, identity.as_deref(), apply)?;
             println!(
-                "exported {} secrets to {} ({} bytes{})",
+                "{} {} secrets to {} ({} bytes{})",
+                if exported.applied {
+                    "exported"
+                } else {
+                    "would export"
+                },
                 exported.ids,
                 to.display(),
                 exported.bytes,
                 if exported.verified { ", verified" } else { "" }
             );
+            if !exported.applied {
+                println!("preview only; rerun with --apply to write");
+            }
             Ok(())
         }
         Command::Restore {

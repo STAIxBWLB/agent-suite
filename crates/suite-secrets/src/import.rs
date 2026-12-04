@@ -167,6 +167,13 @@ fn proposed_id(source: &str) -> std::result::Result<String, String> {
 /// so an import never writes into the tree it reads.
 pub fn check_source(secrets: &Secrets, directory: &Path) -> Result<()> {
     secrets.check_directories()?;
+    if fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(format!(
+            "{} is a symlink; import its target directory by name",
+            directory.display()
+        )
+        .into());
+    }
     let source = fs::canonicalize(directory)
         .map_err(|error| format!("read {}: {error}", directory.display()))?;
     let root = secrets.resolved_root()?;

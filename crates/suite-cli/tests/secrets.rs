@@ -457,18 +457,19 @@ fn export_and_restore_round_trip_byte_for_byte() {
     let bundle = source.root.join("bundle.age");
     let identity_arg = identity_file.display().to_string();
     let bundle_arg = bundle.display().to_string();
-    let exported = source.ok(
-        &[
-            "export",
-            "--to",
-            &bundle_arg,
-            "--recipient",
-            &recipient,
-            "--identity",
-            &identity_arg,
-        ],
-        b"",
-    );
+    let export = [
+        "export",
+        "--to",
+        &bundle_arg,
+        "--recipient",
+        &recipient,
+        "--identity",
+        &identity_arg,
+    ];
+    let preview = source.ok(&export, b"");
+    assert!(preview.contains("would export 3 secrets"), "{preview}");
+    assert!(!bundle.exists());
+    let exported = source.ok(&[&export[..], &["--apply"]].concat(), b"");
     assert!(
         exported.contains("exported 3 secrets") && exported.contains("verified"),
         "{exported}"
@@ -658,7 +659,11 @@ fn unsafe_trees_overlaps_and_bad_indexes_are_refused_before_writing() {
     assert_eq!(fs::read(&pem).unwrap(), FILE_VALUE.as_bytes());
 
     // Import never reads from a tree that holds or lies in the store.
-    for source in [secrets.clone(), home.root.join("tree/alias"), home.suite()] {
+    for source in [
+        secrets.clone(),
+        home.root.join("tree/alias/keys"),
+        home.suite(),
+    ] {
         let source = source.display().to_string();
         let error = home.fails(&["import", &source, "--apply"]);
         assert!(error.contains("overlaps the secrets store"), "{error}");
@@ -748,6 +753,32 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     let error = home.fails(&["path", "io/fifo-token"]);
     assert!(error.contains("is not a regular file"), "{error}");
     fs::remove_file(store.join("io/fifo-token")).unwrap();
+
+    // An export path that is a symlink is refused, whatever it points at.
+    let link = home.root.join("link.age");
+    symlink(home.root.join("elsewhere.age"), &link).unwrap();
+    let link = link.display().to_string();
+    let error = home.fails(&[
+        "export",
+        "--to",
+        &link,
+        "--recipient",
+        &recipient,
+        "--apply",
+    ]);
+    assert!(error.contains("is a symlink"), "{error}");
+
+    // A malformed index is reported by line, never by its text.
+    let index = home.secrets().join("index.toml");
+    let saved = fs::read(&index).unwrap();
+    fs::write(
+        &index,
+        format!("{saved}\nbroken = {VALUE_TWO}\n", saved = text(&saved)),
+    )
+    .unwrap();
+    let error = home.fails(&["list"]);
+    assert!(error.contains("invalid index at line"), "{error}");
+    fs::write(&index, saved).unwrap();
 
     // An empty index still refuses a symlinked store.
     let mut empty = Home::new();

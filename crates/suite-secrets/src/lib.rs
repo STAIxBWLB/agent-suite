@@ -23,6 +23,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 /// Largest value `set`, `import` and `restore` accept.
 pub const MAX_VALUE_BYTES: u64 = 1024 * 1024;
+/// The bound on `index.toml` and `prev.toml`, so every store fits a bundle.
+pub const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A validated secret id: one to four `/`-separated segments of `[a-z0-9][a-z0-9._-]*`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -329,6 +331,8 @@ impl Secrets {
         let entry = index.remove(id.as_str());
         if present {
             self.retire(id, entry)?;
+            let current = self.store_path(id);
+            fs::remove_file(&current).map_err(|error| path_error("remove", &current, error))?;
         }
         self.write_index("index.toml", &index)?;
         self.receipt("rm", &[(id, size)])?;
@@ -423,7 +427,21 @@ impl Secrets {
             }
             if !index.contains_key(id.as_str()) {
                 let name = id.as_str().rsplit('/').next().unwrap_or_default();
+                let valid = |kind| {
+                    read_private(path).is_ok_and(|value| validate_value(kind, &value).is_ok())
+                };
                 findings.push(match import::classify(name) {
+                    Some(kind) if !valid(kind) => Finding {
+                        code: "secret-unindexed",
+                        subject: id.to_string(),
+                        detail: format!(
+                            "{} has no index entry and is not a valid {kind} secret",
+                            path.display()
+                        ),
+                        repair: format!(
+                            "asuite secrets rm {id} --apply  # then set it again from corrected content"
+                        ),
+                    },
                     Some(kind) => Finding {
                         code: "secret-unindexed",
                         subject: id.to_string(),
@@ -528,13 +546,24 @@ impl Secrets {
         }
     }
 
-    /// Move the current value of `id` to `prev/`, replacing the older generation.
+    /// Make the current value of `id` its previous generation, replacing the
+    /// older one. The live path keeps its value until the caller replaces it
+    /// atomically or removes it.
     pub(crate) fn retire(&self, id: &Id, entry: Option<Entry>) -> Result<()> {
         let previous = self.prev_path(id);
         self.check_tree(&previous)?;
         let mut prev_index = self.read_index("prev.toml")?;
         ensure_parent(&self.root, &previous)?;
-        fs::rename(self.store_path(id), &previous)?;
+        let staged = previous.with_file_name(format!(".retire-{}", std::process::id()));
+        match fs::remove_file(&staged) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(path_error("remove", &staged, error));
+            }
+            _ => {}
+        }
+        fs::hard_link(self.store_path(id), &staged)
+            .map_err(|error| path_error("link", &staged, error))?;
+        fs::rename(&staged, &previous)?;
         let now = now();
         prev_index.insert(
             id.to_string(),
@@ -612,8 +641,8 @@ impl Secrets {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes)
                     .map_err(|_| format!("{} is not UTF-8", path.display()))?;
-                let index: Index = toml::from_str(&text)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                let index =
+                    parse_index(&text).map_err(|error| format!("{}: {error}", path.display()))?;
                 for id in index.keys() {
                     Id::parse(id).map_err(|error| format!("{}: {error}", path.display()))?;
                 }
@@ -637,7 +666,14 @@ impl Secrets {
     pub(crate) fn write_index(&self, name: &str, index: &Index) -> Result<()> {
         let path = self.root.join(name);
         self.check_tree(&path)?;
-        write_private(&self.root, &path, &Self::index_bytes(index)?)
+        let bytes = Self::index_bytes(index)?;
+        if bytes.len() as u64 > MAX_INDEX_BYTES {
+            return Err(format!(
+                "{name} would exceed {MAX_INDEX_BYTES} bytes; remove unused secrets or shorten descriptions"
+            )
+            .into());
+        }
+        write_private(&self.root, &path, &bytes)
     }
 
     /// A kernel-released lock on `secrets/.lock`, held until the file is dropped.
@@ -712,6 +748,20 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+/// Parse an index; an error names the line only, since the parser's own
+/// message quotes the offending text.
+pub(crate) fn parse_index(text: &str) -> Result<Index> {
+    toml::from_str(text).map_err(|error| {
+        let line = error
+            .span()
+            .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+        match line {
+            Some(line) => format!("invalid index at line {line}").into(),
+            None => "invalid index".into(),
+        }
+    })
 }
 
 /// `path` with symlinks resolved; a missing tail is appended to its nearest

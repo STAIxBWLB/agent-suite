@@ -6,7 +6,8 @@
 #![allow(deprecated)]
 
 use crate::{
-    Entry, Id, Index, MAX_VALUE_BYTES, Result, Secrets, read_private, resolve, validate_value,
+    Id, Index, MAX_INDEX_BYTES, MAX_VALUE_BYTES, Result, Secrets, parse_index, read_private,
+    resolve, validate_value,
 };
 use age::x25519;
 use serde::Serialize;
@@ -15,7 +16,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -24,6 +25,7 @@ pub struct Exported {
     pub ids: usize,
     pub bytes: u64,
     pub verified: bool,
+    pub applied: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -39,6 +41,7 @@ pub fn export(
     to: &Path,
     recipients: &[String],
     identity: Option<&Path>,
+    apply: bool,
 ) -> Result<Exported> {
     // The text is never echoed: a pasted private identity would land in stderr.
     let recipients = recipients
@@ -57,15 +60,15 @@ pub fn export(
         return Err("name at least one --recipient".into());
     }
     let identities = identity.map(read_identities).transpose()?;
-    check_destination(secrets, to)?;
+    let actual = check_destination(secrets, to)?;
     if let Some(identity) = identity
-        && resolve(identity)? == resolve(to)?
+        && resolve(identity)? == actual
     {
         return Err("--to names the --identity file; write the bundle elsewhere".into());
     }
-    let (archive, ids) = {
-        // Hold the lock so the bundle is one consistent generation.
-        let _lock = secrets.lock()?;
+    // Hold the lock so the bundle is one consistent generation and its receipt follows it.
+    let _lock = apply.then(|| secrets.lock()).transpose()?;
+    let (archive, sizes) = {
         let index = secrets.read_index("index.toml")?;
         let mut files = BTreeMap::new();
         let (stored, unsafe_entries) = secrets.walk_store()?;
@@ -96,7 +99,11 @@ pub fn export(
         // Publish only what restore accepts.
         unpack(&archive)
             .map_err(|error| format!("the store cannot be restored from a bundle: {error}"))?;
-        (archive, files.len())
+        let sizes = files
+            .iter()
+            .map(|(id, value)| Ok((Id::parse(id)?, value.len() as u64)))
+            .collect::<Result<Vec<_>>>()?;
+        (archive, sizes)
     };
     let encryptor = age::Encryptor::with_recipients(
         recipients
@@ -119,11 +126,19 @@ pub fn export(
         }
         None => false,
     };
-    write_bundle(to, &encrypted)?;
+    if apply {
+        write_bundle(to, &encrypted)?;
+        let receipt = sizes
+            .iter()
+            .map(|(id, size)| (id, *size))
+            .collect::<Vec<_>>();
+        secrets.receipt("export", &receipt)?;
+    }
     Ok(Exported {
-        ids,
+        ids: sizes.len(),
         bytes: encrypted.len() as u64,
         verified,
+        applied: apply,
     })
 }
 
@@ -193,15 +208,25 @@ pub fn restore(
 }
 
 /// Refuse a bundle path inside the secrets store, aliases included.
-fn check_destination(secrets: &Secrets, to: &Path) -> Result<()> {
-    if resolve(to)?.starts_with(secrets.resolved_root()?) {
+/// The rename replaces the directory entry itself, so resolve only the parent.
+fn check_destination(secrets: &Secrets, to: &Path) -> Result<PathBuf> {
+    if fs::symlink_metadata(to).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(format!("{} is a symlink; name a regular path", to.display()).into());
+    }
+    let name = to.file_name().ok_or("--to needs a file name")?;
+    let parent = match to.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let actual = resolve(parent)?.join(name);
+    if actual.starts_with(secrets.resolved_root()?) {
         return Err(format!(
             "{} is inside the secrets store; write the bundle elsewhere",
             to.display()
         )
         .into());
     }
-    Ok(())
+    Ok(actual)
 }
 
 fn archive(index: &[u8], files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
@@ -234,18 +259,20 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
         if entry.header().entry_type() != tar::EntryType::Regular {
             return Err("the bundle holds an entry that is not a regular file".into());
         }
-        if entry.size() > MAX_VALUE_BYTES {
-            return Err("the bundle holds an entry larger than 1 MiB".into());
-        }
         let path = entry.path()?.to_string_lossy().into_owned();
+        let limit = if path == "index.toml" {
+            MAX_INDEX_BYTES
+        } else {
+            MAX_VALUE_BYTES
+        };
+        if entry.size() > limit {
+            return Err(format!("the bundle holds an entry larger than {limit} bytes").into());
+        }
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
         if path == "index.toml" && index.is_none() {
             let text = String::from_utf8(bytes).map_err(|_| "the bundle index is not UTF-8")?;
-            index = Some(
-                toml::from_str::<BTreeMap<String, Entry>>(&text)
-                    .map_err(|error| format!("the bundle index is invalid: {error}"))?,
-            );
+            index = Some(parse_index(&text).map_err(|error| format!("the bundle index: {error}"))?);
         } else if let Some(id) = path.strip_prefix("store/")
             && Id::parse(id).is_ok()
             && !files.contains_key(id)

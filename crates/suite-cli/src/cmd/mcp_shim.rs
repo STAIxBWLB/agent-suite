@@ -187,7 +187,17 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                             cwd,
                         )
                     };
-                    let (snapshot, socket_error) = suite_shim::capture(backend, Some(&connect))?;
+                    let captured = suite_shim::capture(backend, Some(&connect));
+                    // Capture owns its private backends: stop them on success,
+                    // failure or timeout, before their homes are removed.
+                    for (_, home) in homes.borrow().iter() {
+                        if let Err(error) =
+                            suite_mux::stop_backend_at(&home.path().join(CAPTURE_SOCKET))
+                        {
+                            eprintln!("{id} {version}: cannot stop a capture backend: {error}");
+                        }
+                    }
+                    let (snapshot, socket_error) = captured?;
                     let _ = std::fs::remove_file(&kept);
                     if let Some(error) = socket_error {
                         // Backend-supplied text (error details, the private homes'

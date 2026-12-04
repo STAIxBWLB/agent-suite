@@ -358,19 +358,26 @@ impl Session {
         })
     }
     fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
-        self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
+        // The first line names the call; transport detail goes below it.
+        self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+            .map_err(|error| format!("sending {method} failed\n{error}"))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| format!("timed out capturing {method}"))?;
-            let frame = self.output.recv_timeout(remaining).map_err(|error| {
-                format!("timed out or lost backend while capturing {method}: {error}")
-            })??;
+            let frame = self
+                .output
+                .recv_timeout(remaining)
+                .map_err(|error| {
+                    format!("timed out or lost backend while capturing {method}: {error}")
+                })?
+                .map_err(|error| format!("reading the {method} response failed\n{error}"))?;
             let Some(frame) = frame else {
                 return Err(format!("backend exited while capturing {method}").into());
             };
-            let response: Value = serde_json::from_slice(&frame)?;
+            let response: Value = serde_json::from_slice(&frame)
+                .map_err(|error| format!("the {method} response is not JSON\n{error}"))?;
             if response.get("id") == Some(&json!(id)) {
                 return Ok(response);
             }
@@ -583,7 +590,9 @@ done
         });
         assert!(snapshot.socket.is_none());
         let error = error.unwrap();
-        assert!(error.contains("ended before its newline"), "{error}");
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert_eq!(summary, "reading the tools/list response failed", "{error}");
+        assert!(detail.contains("ended before its newline"), "{error}");
     }
 
     #[test]

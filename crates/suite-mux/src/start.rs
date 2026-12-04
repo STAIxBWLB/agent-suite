@@ -99,6 +99,43 @@ pub fn connect_or_start_at(
     )
 }
 
+/// Stop the backend serving `socket`, if one still holds its lifetime lock:
+/// kill its process group and reap it when it is this process's child.
+/// For a caller that owns the private directory, such as snapshot capture.
+pub fn stop_backend_at(socket: &Path) -> io::Result<()> {
+    let lock = match open_start_lock(&socket.with_extension("start.lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock() {
+        // Free: no backend is running.
+        Ok(()) => return Ok(()),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let mut bytes = [0; 32];
+    let count = lock.read_at(&mut bytes, 0)?;
+    let Some(pid) = std::str::from_utf8(&bytes[..count])
+        .ok()
+        .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 1)
+    else {
+        return Err(io::Error::other(format!(
+            "{} is locked but names no backend",
+            socket.with_extension("start.lock").display()
+        )));
+    };
+    // SAFETY: the backend leads its own process group (setsid at spawn), and
+    // the held lifetime lock shows that this PID is still that backend.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+        // Reap it when it is our child; ECHILD otherwise.
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn connect_socket(
     socket: io::Result<std::path::PathBuf>,
@@ -836,6 +873,37 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+
+    #[test]
+    fn stop_backend_at_kills_a_backend_holding_its_lifetime_lock() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = home.path().join("s.sock");
+        // No backend yet: nothing to stop.
+        stop_backend_at(&socket).unwrap();
+        let launcher = home.path().join("backend");
+        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = open_start_lock(&socket.with_extension("start.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let child = spawn_backend(
+            &socket,
+            &launcher,
+            &[],
+            Duration::from_secs(30),
+            &lock,
+            None,
+        )
+        .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        record_backend(&lock, child.id()).unwrap();
+        // Like a detached capture backend: only the child keeps the lock.
+        drop(lock);
+        std::mem::forget(child);
+        stop_backend_at(&socket).unwrap();
+        // SAFETY: signal zero only checks existence.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "backend {pid} survived");
+        assert_lifetime_lock_released(&socket);
     }
 
     #[test]

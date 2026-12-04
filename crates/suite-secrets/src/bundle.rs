@@ -136,6 +136,7 @@ pub fn export(
         None => false,
     };
     if apply {
+        secrets.check_receipt()?;
         write_bundle(to, &encrypted)?;
         let receipt = sizes
             .iter()

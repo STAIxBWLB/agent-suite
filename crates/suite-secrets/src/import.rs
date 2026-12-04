@@ -136,6 +136,23 @@ pub fn plan(directory: &Path, take: &[String], skip: &[String]) -> Result<Vec<Ro
         };
         rows.push(row);
     }
+    // An id under another taken id would be refused at --apply; say so now.
+    let ids = rows
+        .iter()
+        .filter_map(|row| row.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    for row in &mut rows {
+        let Some(id) = &row.id else { continue };
+        let segments = id.split('/').collect::<Vec<_>>();
+        if let Some(prefix) = (1..segments.len())
+            .map(|depth| segments[..depth].join("/"))
+            .find(|prefix| ids.contains(prefix))
+        {
+            row.skipped = Some(format!("id {id} would sit under the taken id {prefix}"));
+            row.id = None;
+            row.kind = None;
+        }
+    }
     Ok(rows)
 }
 

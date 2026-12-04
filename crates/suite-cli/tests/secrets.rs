@@ -770,6 +770,41 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     assert_eq!(home.get(&["get", "io/bot-token"]), VALUE_ONE);
     fs::set_permissions(&receipts, fs::Permissions::from_mode(0o600)).unwrap();
 
+    // A value pasted into --expires is not echoed either.
+    home.fails(&["set", "io/x", "--kind", "value", "--expires", VALUE_TWO]);
+
+    // An id under another taken id is skipped in the preview, not refused at --apply.
+    let nested = home.root.join("tree-nested");
+    fs::create_dir_all(nested.join("creds/api-token")).unwrap();
+    fs::write(nested.join("creds/api token"), "x\n").unwrap();
+    fs::write(nested.join("creds/api-token/x.env"), "A=1\n").unwrap();
+    let preview = home.ok(&["import", &nested.display().to_string()], b"");
+    assert!(
+        preview.contains("would sit under the taken id creds/api-token"),
+        "{preview}"
+    );
+
+    // An export whose receipt cannot be written leaves the old bundle alone.
+    let receipts = home.secrets().join("receipts.jsonl");
+    let kept = fs::read(&receipts).unwrap();
+    fs::remove_file(&receipts).unwrap();
+    fs::create_dir(&receipts).unwrap();
+    let bundle = home.root.join("kept.age");
+    fs::write(&bundle, "old bundle").unwrap();
+    let bundle_arg = bundle.display().to_string();
+    home.fails(&[
+        "export",
+        "--to",
+        &bundle_arg,
+        "--recipient",
+        &recipient,
+        "--apply",
+    ]);
+    assert_eq!(fs::read_to_string(&bundle).unwrap(), "old bundle");
+    fs::remove_dir(&receipts).unwrap();
+    fs::write(&receipts, kept).unwrap();
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o600)).unwrap();
+
     // A value pasted as a variable name is not echoed (the output scan covers stderr).
     home.fails(&["get", "services/api.env", "--key", VALUE_TWO]);
 

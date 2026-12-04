@@ -244,6 +244,8 @@ impl Secrets {
 
     /// The secret's kind and bytes.
     pub fn get(&self, id: &Id) -> Result<(Kind, Vec<u8>)> {
+        // Writers hold the lock exclusively, so kind and bytes are one generation.
+        let _lock = self.read_lock()?;
         let path = self.path(id)?;
         let kind = self
             .read_index("index.toml")?
@@ -339,6 +341,8 @@ impl Secrets {
         }
         let entry = index.remove(id.as_str());
         if present {
+            // Both resulting indexes must fit before the old backup is replaced.
+            self.check_index_room(&index, &[(id, entry.clone())])?;
             self.retire(id, entry)?;
             let current = self.store_path(id);
             fs::remove_file(&current).map_err(|error| path_error("remove", &current, error))?;
@@ -541,10 +545,15 @@ impl Secrets {
                         code: "secret-unnamed",
                         subject: path.display().to_string(),
                         detail: format!("{} is not a valid secret id", path.display()),
+                        // One destination per file, never overwritten.
                         repair: format!(
-                            "mv {} {}",
+                            "mv -n {} {}",
                             shell_quote(&path),
-                            shell_quote(&self.root.join(".aside"))
+                            shell_quote(
+                                &self
+                                    .root
+                                    .join(format!(".aside-{}", relative.replace('/', "%")))
+                            )
                         ),
                     }),
                 }
@@ -648,9 +657,13 @@ impl Secrets {
         self.check_directories()?;
         self.read_index("index.toml")?;
         self.read_index("prev.toml")?;
+        self.check_receipt()
+    }
+
+    /// The receipt is appended last, so it must be appendable before anything moves.
+    pub(crate) fn check_receipt(&self) -> Result<()> {
         let receipts = self.root.join("receipts.jsonl");
         self.check_tree(&receipts)?;
-        // The receipt is appended last, so it must be appendable before anything moves.
         match fs::OpenOptions::new()
             .append(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -721,6 +734,24 @@ impl Secrets {
         file.lock()
             .map_err(|error| path_error("lock", &path, error))?;
         Ok(file)
+    }
+
+    /// A shared lock on `secrets/.lock`, or none when no write ever made it.
+    fn read_lock(&self) -> Result<Option<fs::File>> {
+        let path = self.root.join(".lock");
+        self.check_tree(&path)?;
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(path_error("open lock", &path, error)),
+        };
+        file.lock_shared()
+            .map_err(|error| path_error("lock", &path, error))?;
+        Ok(Some(file))
     }
 
     /// Append one receipt naming the command, the ids and their sizes.
@@ -951,7 +982,8 @@ pub(crate) fn validate_date(date: &str) -> Result<()> {
     if valid {
         Ok(())
     } else {
-        Err(format!("invalid date {date:?}: use YYYY-MM-DD").into())
+        // The text is never echoed: it may be a value pasted into the wrong place.
+        Err("invalid --expires date: use YYYY-MM-DD".into())
     }
 }
 

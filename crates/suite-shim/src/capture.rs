@@ -443,9 +443,12 @@ impl Session {
                     && response.get("error").is_some()
                 {
                     // Backend text goes below the summary line.
+                    // Only an integer code reaches the summary line; any other
+                    // value is backend text and stays below it.
                     let code = response
                         .pointer("/error/code")
-                        .map_or_else(|| "none".to_owned(), Value::to_string);
+                        .and_then(Value::as_i64)
+                        .map_or_else(|| "not an integer".to_owned(), |code| code.to_string());
                     return Err(format!(
                         "the socket {method} response carries both result and error (code {code})\n{response}"
                     )
@@ -665,6 +668,22 @@ done
             error.contains("tools/list response carries both result and error (code -32603)\n"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn malformed_socket_error_code_stays_off_the_summary_line() {
+        let (_, error) = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "tools/list" {
+                response["error"] = json!({"code":"secret-token","message":"x"});
+            }
+            Some(response)
+        });
+        let error = error.unwrap();
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert!(summary.contains("(code not an integer)"), "{error}");
+        assert!(!summary.contains("secret-token"), "{error}");
+        assert!(detail.contains("secret-token"), "{error}");
     }
 
     #[test]

@@ -161,6 +161,21 @@ pub fn plan(directory: &Path, take: &[String], skip: &[String]) -> Result<Vec<Ro
     Ok(rows)
 }
 
+/// Skip, in the preview, each taken row whose destination the store refuses
+/// (an existing secret above it or secrets below it); apply checks again
+/// under the lock.
+pub fn mark_destination_conflicts(secrets: &Secrets, rows: &mut [Row]) -> Result<()> {
+    for row in rows.iter_mut() {
+        let Some(id) = &row.id else { continue };
+        if let Err(error) = secrets.check_writable(&[&Id::parse(id)?]) {
+            row.skipped = Some(error.to_string());
+            row.id = None;
+            row.kind = None;
+        }
+    }
+    Ok(())
+}
+
 /// Lowercase each path segment, map other characters to `-` and drop leading
 /// characters an id segment cannot start with.
 fn proposed_id(source: &str) -> std::result::Result<String, String> {

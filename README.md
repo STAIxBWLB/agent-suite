@@ -47,7 +47,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 ## Secrets
 
-`asuite secrets` keeps run-time credentials for agents, jobs, scripts and sites in `<suite home>/secrets/`: one `0600` file per id under `store/`, metadata in `index.toml`, and one previous generation under `prev/`. An id is one to four `/`-separated segments of `[a-z0-9][a-z0-9._-]*`, such as `services/cloudflare.env`. A kind is `env` (dotenv), `value` (one value; a trailing newline is ignored) or `file` (opaque bytes). Every command refuses a symlink, a foreign owner, or group or world access on the store and the secret, naming the path.
+`asuite secrets` keeps run-time credentials for agents, jobs, scripts and sites in `<suite home>/secrets/`: one `0600` file per id under `store/`, metadata in `index.toml`, and one previous generation under `prev/`. An id is one to four `/`-separated segments of `[a-z0-9][a-z0-9._-]*`, such as `services/cloudflare.env`. A kind is `env` (dotenv), `value` (one value; a trailing newline is ignored) or `file` (opaque bytes). Every command refuses a symlink, a foreign owner, group or world access, or an access control list that allows access (on macOS and Linux) on the store and the secret, naming the path.
 
 - Read: `list [--json]` shows ids, kinds, sizes, dates and expiry; `path <id>` prints the file path; `check <id>...` sets only the exit status; `get <id> [--key NAME]` prints the value.
 - Run: `exec [--env VAR=<id>[#KEY]]... [--env-file <id>]... -- <command> [args]` resolves every reference first, starts nothing when one is missing, and then replaces itself with the command. Use it for scheduled jobs and agent-run commands.

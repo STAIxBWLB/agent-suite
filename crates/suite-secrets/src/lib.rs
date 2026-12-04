@@ -320,7 +320,11 @@ impl Secrets {
         let _lock = apply.then(|| self.lock()).transpose()?;
         let mut index = self.read_index("index.toml")?;
         self.preflight()?;
-        let present = self.exists(id)?;
+        // An id whose path became a directory of other secrets loses only its
+        // index entry; the directory and its secrets stay.
+        let shadowed =
+            fs::symlink_metadata(self.store_path(id)).is_ok_and(|metadata| metadata.is_dir());
+        let present = !shadowed && self.exists(id)?;
         if !present && !index.contains_key(id.as_str()) {
             return Err(
                 format!("secret {id} does not exist; list ids with `asuite secrets list`").into(),
@@ -1003,7 +1007,95 @@ fn inspect_private(path: &Path, directory: bool) -> std::result::Result<(), Find
             format!("chmod {wanted} {quoted}"),
         ));
     }
-    Ok(())
+    match acl_grants_access(path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(finding(
+            "secrets-acl",
+            format!(
+                "{} has an access control list that grants access",
+                path.display()
+            ),
+            ACL_REPAIR.replace("{}", &quoted),
+        )),
+        Err(error) => Err(finding(
+            "secrets-acl",
+            format!(
+                "cannot read the access control list of {}: {error}",
+                path.display()
+            ),
+            format!("ls -led {quoted}"),
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+const ACL_REPAIR: &str = "chmod -N {}";
+#[cfg(not(target_os = "macos"))]
+const ACL_REPAIR: &str = "setfacl -b {}";
+
+/// Whether an extended ACL may grant access beyond the mode bits. macOS: any
+/// allow entry (deny-only lists are fine). Linux: any POSIX access ACL.
+/// Anything that cannot be read fails closed.
+#[cfg(target_os = "macos")]
+fn acl_grants_access(path: &Path) -> io::Result<bool> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_to_text(acl: *mut libc::c_void, length: *mut libc::ssize_t) -> *mut libc::c_char;
+        fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: `name` is NUL-terminated; every non-null result is freed once.
+    unsafe {
+        let acl = acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED);
+        if acl.is_null() {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::EOPNOTSUPP) => Ok(false),
+                _ => Err(error),
+            };
+        }
+        let text = acl_to_text(acl, std::ptr::null_mut());
+        acl_free(acl);
+        if text.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let grants = std::ffi::CStr::from_ptr(text)
+            .to_string_lossy()
+            .lines()
+            .any(|line| line.contains(":allow"));
+        acl_free(text.cast());
+        Ok(grants)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn acl_grants_access(path: &Path) -> io::Result<bool> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: both strings are NUL-terminated; a null buffer asks for the size.
+    let size = unsafe {
+        libc::lgetxattr(
+            name.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if size >= 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn acl_grants_access(_: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 fn validate_value(kind: Kind, value: &[u8]) -> Result<()> {
@@ -1035,8 +1127,19 @@ pub(crate) fn validate_date(date: &str) -> Result<()> {
             .iter()
             .enumerate()
             .all(|(position, byte)| matches!(position, 4 | 7) || byte.is_ascii_digit())
-        && (1..=12).contains(&date[5..7].parse::<u32>().unwrap_or(0))
-        && (1..=31).contains(&date[8..10].parse::<u32>().unwrap_or(0));
+        && {
+            let year = date[..4].parse::<u32>().unwrap_or(0);
+            let month = date[5..7].parse::<u32>().unwrap_or(0);
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            (1..=days).contains(&date[8..10].parse::<u32>().unwrap_or(0))
+        };
     if valid {
         Ok(())
     } else {
@@ -1234,6 +1337,49 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_dates_must_exist() {
+        validate_date("2028-02-29").unwrap();
+        for date in [
+            "2026-02-29",
+            "2026-02-30",
+            "2026-04-31",
+            "2026-13-01",
+            "2026-00-10",
+        ] {
+            assert!(validate_date(date).is_err(), "{date}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_allow_acl_is_refused_and_a_deny_only_acl_is_not() {
+        use std::process::Command;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("secret");
+        fs::write(&file, "v").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        inspect_private(&file, false).unwrap();
+        let acl = |entry: &str| {
+            let status = Command::new("chmod")
+                .args(["+a", entry])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        acl("everyone deny delete");
+        inspect_private(&file, false).unwrap();
+        acl("everyone allow read");
+        let finding = inspect_private(&file, false).unwrap_err();
+        assert_eq!(finding.code, "secrets-acl");
+        assert!(
+            finding.repair.starts_with("chmod -N "),
+            "{}",
+            finding.repair
+        );
+    }
 
     #[test]
     fn index_room_is_checked_for_both_indexes() {

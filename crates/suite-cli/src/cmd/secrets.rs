@@ -180,7 +180,8 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
             apply,
         } => {
             import::check_source(&secrets, &dir)?;
-            let rows = import::plan(&dir, &take, &skip)?;
+            let mut rows = import::plan(&dir, &take, &skip)?;
+            import::mark_destination_conflicts(&secrets, &mut rows)?;
             for row in &rows {
                 match (&row.id, row.kind, &row.skipped) {
                     (Some(id), Some(kind), _) => {

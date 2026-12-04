@@ -726,15 +726,19 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     fs::write(tree.join("services/api.env"), "TOKEN=replaced\n").unwrap();
     fs::write(tree.join("io/bot-token/api.env"), "TOKEN=other\n").unwrap();
     let source = tree.display().to_string();
-    let error = home.fails(&["import", &source, "--apply"]);
+    // The preview already skips a row the store would refuse; --apply takes
+    // exactly the rows the preview took.
+    let preview = home.ok(&["import", &source], b"");
     assert!(
-        error.contains("would sit under the secret io/bot-token"),
-        "{error}"
+        preview.contains("would sit under the secret io/bot-token"),
+        "{preview}"
     );
+    home.ok(&["import", &source, "--apply"], b"");
     assert_eq!(
         home.get(&["get", "services/api.env", "--key", "TOKEN"]),
-        ENV_VALUE
+        "replaced"
     );
+    assert!(!store.join("io/bot-token/api.env").exists());
 
     // Both indexes are staged before a value is published: a read-only
     // secrets/ root refuses a new id without leaving its file behind.
@@ -777,6 +781,34 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     assert_eq!(fs::read(&previous).unwrap(), kept);
     assert_eq!(home.get(&["get", "io/rm-token"]), VALUE_TWO);
 
+    // An indexed id whose path became a directory: doctor's repair drops only
+    // the index entry and keeps the secrets below it.
+    home.ok(
+        &["set", "io/shadow", "--kind", "value", "--apply"],
+        b"old\n",
+    );
+    fs::remove_file(store.join("io/shadow")).unwrap();
+    fs::create_dir(store.join("io/shadow")).unwrap();
+    fs::set_permissions(store.join("io/shadow"), fs::Permissions::from_mode(0o700)).unwrap();
+    home.ok(
+        &["set", "io/shadow/inner", "--kind", "value", "--apply"],
+        b"inner\n",
+    );
+    let doctor = home.ok(&["doctor", "--json"], b"");
+    let doctor: serde_json::Value = serde_json::from_str(&doctor).unwrap();
+    let repair = doctor["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["subject"] == "io/shadow")
+        .unwrap()["repair"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(repair, "asuite secrets rm io/shadow --apply");
+    home.ok(&["rm", "io/shadow", "--apply"], b"");
+    assert_eq!(home.get(&["get", "io/shadow/inner"]), "inner");
+
     // Every value is staged before any live value changes: a later target in
     // an owner-only read-only directory leaves earlier ones untouched.
     home.ok(&["set", "zz/a.env", "--kind", "env", "--apply"], b"A=1\n");
@@ -784,13 +816,13 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     let staged = home.root.join("tree-staged");
     fs::create_dir_all(staged.join("services")).unwrap();
     fs::create_dir_all(staged.join("zz")).unwrap();
-    fs::write(staged.join("services/api.env"), "TOKEN=replaced\n").unwrap();
+    fs::write(staged.join("services/api.env"), "TOKEN=again\n").unwrap();
     fs::write(staged.join("zz/b.env"), "B=1\n").unwrap();
     home.fails(&["import", &staged.display().to_string(), "--apply"]);
     fs::set_permissions(store.join("zz"), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         home.get(&["get", "services/api.env", "--key", "TOKEN"]),
-        ENV_VALUE
+        "replaced"
     );
     assert!(!store.join("zz/b.env").exists());
 

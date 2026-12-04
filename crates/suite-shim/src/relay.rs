@@ -518,9 +518,16 @@ fn replay_handshake(
     let mut frames = recorded
         .iter()
         // Without verification, a cached stateless request needs no replay:
-        // it holds no session state. The initialize sequence still does.
+        // it holds no session state. Only a stateless session drops them;
+        // the legacy initialize sequence is always replayed, whatever
+        // metadata its frames carry.
         .filter(|request| {
             probe
+                || !matches!(era, Some(Era::Stateless))
+                || matches!(
+                    request_method(&request.frame).as_deref(),
+                    Some("initialize" | "notifications/initialized")
+                )
                 || !serde_json::from_slice::<Value>(trim_newline(&request.frame))
                     .is_ok_and(|request| valid_stateless_metadata(&request))
         })
@@ -1430,6 +1437,39 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             "the cached stateless request was replayed"
         );
 
+        // In a legacy session, a cached request is replayed even when it
+        // carries the stateless metadata keys.
+        let listed = request_frame("2", "tools/list", stateless_metadata()).unwrap();
+        let initialized = br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let recorded = [
+            RecordedRequest {
+                frame: [&initialized[..], b"\n"].concat(),
+                expected: None,
+            },
+            RecordedRequest {
+                frame: listed,
+                expected: Some(json!({})),
+            },
+        ];
+        replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Initialize("2025-03-26".into())),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut lines = io::BufReader::new(&server).lines();
+        for method in ["notifications/initialized", "tools/list"] {
+            let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(sent["method"], method);
+        }
+
         // The legacy initialize sequence is still replayed, unarmed.
         let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";
         let recorded = [RecordedRequest {
@@ -1448,7 +1488,6 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         assert!(!verifiable);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].1, None);
-        let mut lines = io::BufReader::new(&server).lines();
         let sent: Vec<Value> = (0..2)
             .map(|_| serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap())
             .collect();

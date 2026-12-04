@@ -517,18 +517,12 @@ fn replay_handshake(
 
     let mut frames = recorded
         .iter()
-        // Without verification, a cached stateless request needs no replay:
-        // it holds no session state, and a host may still choose the legacy
-        // era after discovering. The initialize sequence is always replayed,
-        // whatever metadata its frames carry.
+        // Without verification, a cached server/discover needs no replay:
+        // it holds no session state and leaves the era open, and a host may
+        // still choose the legacy era after it. Every other recorded request
+        // is replayed, since a stateless tools/list selects the backend's era.
         .filter(|request| {
-            probe
-                || matches!(
-                    request_method(&request.frame).as_deref(),
-                    Some("initialize" | "notifications/initialized")
-                )
-                || !serde_json::from_slice::<Value>(trim_newline(&request.frame))
-                    .is_ok_and(|request| valid_stateless_metadata(&request))
+            probe || request_method(&request.frame).as_deref() != Some("server/discover")
         })
         .map(|request| (request.frame.clone(), request.expected.clone()))
         .collect::<Vec<_>>();
@@ -1395,7 +1389,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
     }
 
     #[test]
-    fn unverifiable_shared_session_skips_cached_stateless_replay() {
+    fn unverifiable_shared_session_skips_cached_discover_replay() {
         use std::os::unix::net::UnixStream;
 
         let (client, server) = UnixStream::pair().unwrap();
@@ -1491,10 +1485,12 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             None,
         )
         .unwrap();
-        // The cached stateless-shaped tools/list is not replayed.
-        assert!(replay.is_empty(), "{replay:?}");
-        let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(sent["method"], "notifications/initialized");
+        // A stateless tools/list selects the backend's era, so it is replayed.
+        assert_eq!(replay.len(), 1);
+        for method in ["notifications/initialized", "tools/list"] {
+            let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(sent["method"], method);
+        }
 
         // The legacy initialize sequence is still replayed, unarmed.
         let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";
@@ -1520,6 +1516,108 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         assert_eq!(sent[0]["method"], "initialize");
         assert_eq!(sent[0]["id"], 1);
         assert_eq!(sent[1]["method"], "notifications/initialized");
+    }
+
+    #[test]
+    fn unverifiable_shared_replay_does_not_hold_the_first_call() {
+        use std::{io::BufRead, os::unix::net::UnixStream};
+
+        let directory = tempfile::tempdir().unwrap();
+        let spec = backend(directory.path(), "exit 1");
+        // No socket record: the shared session cannot be verified.
+        let captured = snapshot();
+        let (client, server) = UnixStream::pair().unwrap();
+        // The backend answers the replayed initialize only after it has
+        // seen the first live call, so an armed deadline would hold that
+        // call back until the verification timeout.
+        let server_thread = thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            let mut withheld = None;
+            for line in io::BufReader::new(server).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let Some(id) = request.get("id").cloned() else {
+                    continue;
+                };
+                match request["method"].as_str() {
+                    Some("initialize") => withheld = Some(id),
+                    _ => {
+                        write_response(&mut writer, id, json!({"ok":true})).unwrap();
+                        if let Some(id) = withheld.take() {
+                            write_response(
+                                &mut writer,
+                                id,
+                                json!({"protocolVersion":"2025-03-26"}),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        let client = Mutex::new(Some(client));
+        let connect = || {
+            client
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| io::Error::other("one shared session"))
+        };
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#,
+        ] {
+            input_tx.send(frame.as_bytes().to_vec()).unwrap();
+        }
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let relay = scope.spawn(|| {
+                run_inner(
+                    &spec,
+                    Some(captured),
+                    &|_| {},
+                    ChannelReader {
+                        receiver: input_rx,
+                        current: Vec::new(),
+                        offset: 0,
+                    },
+                    SharedOutput(output.clone()),
+                    RelayOptions {
+                        idle_timeout: None,
+                        verification_timeout: Duration::from_secs(30),
+                        connect: Some(&connect),
+                    },
+                )
+            });
+            wait_for_output(&output, r#""ok":true"#);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            drop(input_tx);
+            relay.join().unwrap().unwrap();
+        });
+        server_thread.join().unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let responses: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // The host saw its cached initialize once and the call result; the
+        // replayed initialize reply was swallowed.
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|response| response["id"] == 1)
+                .count(),
+            1,
+            "{output}"
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|response| response["id"] == 10 && response["result"] == json!({"ok":true})),
+            "{output}"
+        );
     }
 
     #[test]

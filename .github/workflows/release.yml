@@ -36,7 +36,9 @@ jobs:
       - name: Install the target and fetch locked dependencies
         run: |
           rustup target add "$TARGET"
-          cargo fetch --locked --target "$TARGET"
+          # Fetch every platform's crates: the offline aarch64 Linux build failed on
+          # age's x86_64-only curve25519-dalek-derive after a target-only fetch.
+          cargo fetch --locked
       - name: Prepare Linux cross-build tools
         if: runner.os == 'Linux'
         run: pip3 install --break-system-packages cargo-zigbuild==0.23.4 ziglang==0.16.0

@@ -241,7 +241,7 @@ fn run_inner(
                         era = Some(Era::Stateless);
                     }
                     start_backend(spec, connect, &events_tx, &mut generation, &mut child)?;
-                    if let Err(error) = replay_handshake(
+                    let verifiable = match replay_handshake(
                         child.as_mut().expect("backend just started"),
                         &recorded,
                         &mut replay,
@@ -249,10 +249,15 @@ fn run_inner(
                         era.as_ref(),
                         metadata,
                     ) {
-                        send_failure = Some(error);
-                        continue;
-                    }
-                    if !replay.is_empty() {
+                        Ok(verifiable) => verifiable,
+                        Err(error) => {
+                            send_failure = Some(error);
+                            continue;
+                        }
+                    };
+                    // Without a socket record there is nothing to wait for;
+                    // replayed responses are still swallowed by id.
+                    if verifiable && !replay.is_empty() {
                         verification_deadline = Some(Instant::now() + verification_timeout);
                     }
                 }
@@ -499,7 +504,7 @@ fn replay_handshake(
     snapshot: Option<&Snapshot>,
     era: Option<&Era>,
     request_metadata: Option<&Value>,
-) -> Result<()> {
+) -> Result<bool> {
     replay.clear();
     // Hosts were answered from the stdio handshake. A shared backend is
     // verified against the socket handshake instead, or not at all without one.
@@ -512,6 +517,13 @@ fn replay_handshake(
 
     let mut frames = recorded
         .iter()
+        // Without verification, a cached stateless request needs no replay:
+        // it holds no session state. The initialize sequence still does.
+        .filter(|request| {
+            probe
+                || !serde_json::from_slice::<Value>(trim_newline(&request.frame))
+                    .is_ok_and(|request| valid_stateless_metadata(&request))
+        })
         .map(|request| (request.frame.clone(), request.expected.clone()))
         .collect::<Vec<_>>();
     if let Some(snapshot) = snapshot {
@@ -616,7 +628,7 @@ fn replay_handshake(
         }
         child.send(&frame)?;
     }
-    Ok(())
+    Ok(probe)
 }
 
 fn is_handshake_method(method: &str) -> bool {
@@ -1374,6 +1386,68 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         };
         assert_eq!(expected(1), None);
         assert!(expected(2).is_some());
+    }
+
+    #[test]
+    fn unverifiable_shared_session_skips_cached_stateless_replay() {
+        use std::os::unix::net::UnixStream;
+
+        let (client, server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let (shared, _reader) = crate::shared::SharedBackend::start(client).unwrap();
+        let mut child = RunningBackend::Shared(shared);
+        // A shared session with no socket record cannot be verified.
+        let captured = snapshot();
+        let discover = request_frame("1", "server/discover", stateless_metadata()).unwrap();
+        assert!(valid_stateless_metadata(
+            &serde_json::from_slice::<Value>(trim_newline(&discover)).unwrap()
+        ));
+        let recorded = [RecordedRequest {
+            frame: discover,
+            expected: Some(json!({})),
+        }];
+        let mut replay = VecDeque::new();
+        let verifiable = replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Stateless),
+            None,
+        )
+        .unwrap();
+        assert!(!verifiable);
+        assert!(replay.is_empty(), "{replay:?}");
+        let mut byte = [0];
+        let read = (&server).read(&mut byte);
+        assert!(
+            read.is_err_and(|error| matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )),
+            "the cached stateless request was replayed"
+        );
+
+        // The legacy initialize sequence is still replayed, unarmed.
+        let initialize = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#;
+        let recorded = [RecordedRequest {
+            frame: initialize.to_vec(),
+            expected: Some(json!({})),
+        }];
+        let verifiable = replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Initialize("2025-03-26".into())),
+            None,
+        )
+        .unwrap();
+        assert!(!verifiable);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].1, None);
     }
 
     #[test]

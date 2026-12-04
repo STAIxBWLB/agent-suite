@@ -136,6 +136,48 @@ fn copy_tail(log: &std::path::Path, out: &mut impl Write) -> std::io::Result<u64
     std::io::copy(&mut log.take(LOG_TAIL), out)
 }
 
+/// Write the backend's capture diagnostics to the private `kept` file.
+/// `Ok(false)` means there was nothing to keep.
+fn keep_details(
+    kept: &std::path::Path,
+    detail: &str,
+    log: Option<&std::path::Path>,
+) -> std::io::Result<bool> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(kept)?;
+    // The create mode passes through the umask; keep it 0600.
+    file.set_permissions(PermissionsExt::from_mode(0o600))?;
+    if !detail.is_empty() {
+        writeln!(file, "{detail}")?;
+    }
+    // The diagnostic above stays even if the log copy fails.
+    let copied = log
+        .map_or(Ok(0), |log| copy_tail(log, &mut file))
+        .unwrap_or(0);
+    Ok(!detail.is_empty() || copied > 0)
+}
+
+/// The warning's pointer to the kept details, or why they could not be kept.
+fn details_note(kept: &std::path::Path, written: std::io::Result<bool>) -> String {
+    match written {
+        Ok(true) => format!("; details: {}", kept.display()),
+        Ok(false) => {
+            let _ = std::fs::remove_file(kept);
+            String::new()
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(kept);
+            format!(
+                "; could not keep the details in {}: {error}",
+                kept.display()
+            )
+        }
+    }
+}
+
 pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
     for (id, version) in versions {
         if let Some(tool) = context.catalog.get(id)
@@ -206,33 +248,7 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                         let log = homes.borrow().last().map(|(_, home, _)| {
                             home.path().join(CAPTURE_SOCKET).with_extension("log")
                         });
-                        let written = (|| -> std::io::Result<bool> {
-                            let mut file = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .mode(0o600)
-                                .open(&kept)?;
-                            // The create mode passes through the umask; keep it 0600.
-                            file.set_permissions(PermissionsExt::from_mode(0o600))?;
-                            if !detail.is_empty() {
-                                writeln!(file, "{detail}")?;
-                            }
-                            // The diagnostic above stays even if the log copy fails.
-                            let copied = log
-                                .map_or(Ok(0), |log| copy_tail(&log, &mut file))
-                                .unwrap_or(0);
-                            Ok(!detail.is_empty() || copied > 0)
-                        })();
-                        let kept = match written {
-                            Ok(true) => Some(kept),
-                            _ => {
-                                let _ = std::fs::remove_file(&kept);
-                                None
-                            }
-                        };
-                        let log = kept.map_or_else(String::new, |kept| {
-                            format!("; details: {}", kept.display())
-                        });
+                        let log = details_note(&kept, keep_details(&kept, detail, log.as_deref()));
                         eprintln!(
                             "{id} {version}: shared MCP capture failed: {summary}{log}; shared sessions skip snapshot verification until `asuite sync --tools {id} --apply` recaptures it"
                         );
@@ -250,7 +266,30 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_TAIL, copy_tail};
+    use super::{LOG_TAIL, copy_tail, details_note, keep_details};
+
+    #[test]
+    fn capture_details_write_failure_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("missing/capture.log");
+        let note = details_note(&kept, keep_details(&kept, "detail", None));
+        assert!(
+            note.starts_with(&format!(
+                "; could not keep the details in {}: ",
+                kept.display()
+            )),
+            "{note}"
+        );
+
+        let kept = dir.path().join("capture.log");
+        let note = details_note(&kept, keep_details(&kept, "detail", None));
+        assert_eq!(note, format!("; details: {}", kept.display()));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "detail\n");
+
+        let empty = dir.path().join("empty.log");
+        assert_eq!(details_note(&empty, keep_details(&empty, "", None)), "");
+        assert!(!empty.exists());
+    }
 
     #[test]
     fn capture_log_copy_keeps_a_bounded_tail() {

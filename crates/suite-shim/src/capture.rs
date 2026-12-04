@@ -437,6 +437,16 @@ impl Session {
             let response: Value = serde_json::from_slice(&frame)
                 .map_err(|error| format!("the {method} response is not JSON\n{error}"))?;
             if response.get("id") == Some(&json!(id)) {
+                // A malformed socket envelope must not be recorded.
+                if self.stream.is_some()
+                    && response.get("result").is_some()
+                    && response.get("error").is_some()
+                {
+                    return Err(format!(
+                        "the socket {method} response carries both result and error"
+                    )
+                    .into());
+                }
                 return Ok(response);
             }
         }
@@ -632,6 +642,23 @@ done
         );
         assert!(
             !summary.contains("socket-only") && detail.contains("socket-only"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn socket_response_with_result_and_error_fails_socket_capture() {
+        let (snapshot, error) = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "tools/list" {
+                response["error"] = json!({"code":-32603,"message":"broken"});
+            }
+            Some(response)
+        });
+        assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        assert!(
+            error.contains("response carries both result and error"),
             "{error}"
         );
     }

@@ -524,6 +524,8 @@ fn replay_handshake(
         // error, not a replayed era.
         .filter(|request| {
             probe
+                // A live-forwarded request (no cached answer) is replayed.
+                || request.expected.is_none()
                 || matches!(
                     request_method(&request.frame).as_deref(),
                     Some("initialize" | "notifications/initialized")
@@ -1505,6 +1507,25 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         assert!(replay.is_empty(), "{replay:?}");
         let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(sent["method"], "notifications/initialized");
+
+        // A stateless request the backend answered live is still replayed.
+        let live = request_frame("3", "tools/list", stateless_metadata()).unwrap();
+        let recorded = [RecordedRequest {
+            frame: live,
+            expected: None,
+        }];
+        replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Stateless),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(sent["id"], "3");
 
         // The legacy initialize sequence is still replayed, unarmed.
         let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";

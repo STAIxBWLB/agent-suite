@@ -396,13 +396,13 @@ impl Secrets {
         }
         let current = self.store_path(id);
         ensure_parent(&self.root, &current)?;
-        let mut staged = vec![Linked::new(&previous, &current)?.0];
+        let mut staged = vec![stage_link(&previous, &current)?];
         let mut removals = Vec::new();
         if present {
-            staged.push(Linked::new(&current, &previous)?.0);
+            staged.push(stage_link(&current, &previous)?);
         } else {
             // The previous file's parent must also permit the eventual unlink.
-            let _probe = Linked::new(&previous, &previous)?;
+            let _probe = stage_link(&previous, &previous)?;
             removals.push(previous);
         }
         staged.push(self.stage_index("prev.toml", &prev_index)?);
@@ -650,7 +650,7 @@ impl Secrets {
             let previous = self.prev_path(id);
             self.check_tree(&previous)?;
             ensure_parent(&self.root, &previous)?;
-            staged.push(Linked::new(&self.store_path(id), &previous)?.0);
+            staged.push(stage_link(&self.store_path(id), &previous)?);
         }
         for (id, value) in values {
             staged.push(self.stage_secret(id, value)?);
@@ -661,7 +661,7 @@ impl Secrets {
             .collect::<Vec<_>>();
         for path in &removals {
             // Check the destination directory before publishing the intent.
-            let _probe = Linked::new(path, path)?;
+            let _probe = stage_link(path, path)?;
         }
         if !retiring.is_empty() {
             staged.push(self.stage_index("prev.toml", &previous)?);
@@ -1272,22 +1272,14 @@ fn temporary_name(purpose: &str) -> String {
 
 /// A hard link to `source` under a temporary name beside `path`, removed
 /// unless published.
-struct Linked(Staged);
-
-impl Linked {
-    fn new(source: &Path, path: &Path) -> Result<Self> {
-        let temporary = path.with_file_name(temporary_name("link"));
-        fs::hard_link(source, &temporary).map_err(|error| path_error("link", &temporary, error))?;
-        Ok(Self(Staged {
-            temporary,
-            path: path.to_path_buf(),
-            published: false,
-        }))
-    }
-
-    fn publish(self) -> Result<()> {
-        self.0.publish()
-    }
+fn stage_link(source: &Path, path: &Path) -> Result<Staged> {
+    let temporary = path.with_file_name(temporary_name("link"));
+    fs::hard_link(source, &temporary).map_err(|error| path_error("link", &temporary, error))?;
+    Ok(Staged {
+        temporary,
+        path: path.to_path_buf(),
+        published: false,
+    })
 }
 
 /// A synced temporary file beside its destination, removed unless published.

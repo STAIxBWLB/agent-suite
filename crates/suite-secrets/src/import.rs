@@ -5,8 +5,13 @@ use crate::{Id, Kind, MAX_VALUE_BYTES, Result, Secrets, validate_value};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
+    ffi::CString,
     fs, io,
-    path::{Path, PathBuf},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
 };
 
 /// Directory names whose files are skipped as archived copies.
@@ -213,13 +218,17 @@ pub fn check_source(secrets: &Secrets, directory: &Path) -> Result<()> {
 /// checked before anything is written.
 pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize> {
     check_source(secrets, directory)?;
+    // Every source is opened below this one descriptor, never by a path.
+    let root = open_at(None, directory.as_os_str().as_bytes(), libc::O_DIRECTORY)
+        .map_err(|error| format!("read {}: {error}", directory.display()))?;
     let mut values = Vec::new();
     for row in rows {
         let (Some(id), Some(kind)) = (&row.id, row.kind) else {
             continue;
         };
         let path = directory.join(&row.source);
-        let value = read_source(&path)?;
+        let value = read_source(&root, &row.source)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
         validate_value(kind, &value).map_err(|error| format!("{}: {error}", path.display()))?;
         values.push((Id::parse(id)?, kind, value));
     }
@@ -247,37 +256,65 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
             },
         );
     }
-    // Every index is checked before any file moves.
-    secrets.check_index_room(&index, &retiring)?;
-    // Every new value is staged before any live value changes.
-    let staged = values
+    let writes = values
         .iter()
-        .map(|(id, _, value)| secrets.stage_secret(id, value))
-        .collect::<Result<Vec<_>>>()?;
-    for (id, previous) in retiring {
-        secrets.retire(id, previous)?;
-    }
-    let mut receipt = Vec::new();
-    for ((id, _, value), staged) in values.iter().zip(staged) {
-        staged.publish()?;
-        receipt.push((id, value.len() as u64));
-    }
-    secrets.write_index("index.toml", &index)?;
-    secrets.receipt("import", &receipt)?;
+        .map(|(id, _, value)| (id, value.as_slice()))
+        .collect::<Vec<_>>();
+    let receipt = values
+        .iter()
+        .map(|(id, _, value)| (id, value.len() as u64))
+        .collect::<Vec<_>>();
+    secrets.commit("import", &index, &retiring, &writes, &[], &receipt)?;
     Ok(values.len())
 }
 
-fn read_source(path: &PathBuf) -> Result<Vec<u8>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
+/// Open `name` below `directory` (the process directory when none), never
+/// following a symlink at the final component.
+fn open_at(directory: Option<&OwnedFd>, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
+    let name = CString::new(name).map_err(|_| io::Error::other("a path holds NUL"))?;
+    let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is NUL-terminated and the descriptor, when given, is open.
+    let descriptor = unsafe {
+        match directory {
+            Some(directory) => libc::openat(directory.as_raw_fd(), name.as_ptr(), flags),
+            None => libc::open(name.as_ptr(), flags),
+        }
+    };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `descriptor` was just opened and is owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+/// Read `relative` below the pinned `root`, refusing a symlink at any
+/// component and anything that is not a regular file (opened non-blocking,
+/// so a FIFO cannot hang the read).
+fn read_source(root: &OwnedFd, relative: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let segments = relative.split('/').collect::<Vec<_>>();
+    let (name, parents) = segments.split_last().ok_or("an empty source path")?;
+    let mut directory = None;
+    for parent in parents {
+        let next = open_at(
+            Some(directory.as_ref().unwrap_or(root)),
+            parent.as_bytes(),
+            libc::O_DIRECTORY,
+        )?;
+        directory = Some(next);
+    }
+    let file = fs::File::from(open_at(
+        Some(directory.as_ref().unwrap_or(root)),
+        name.as_bytes(),
+        libc::O_NONBLOCK,
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err("not a regular file".into());
+    }
     let mut value = Vec::new();
     file.take(MAX_VALUE_BYTES + 1).read_to_end(&mut value)?;
     if value.len() as u64 > MAX_VALUE_BYTES {
-        return Err(io::Error::other(format!("{} grew past 1 MiB", path.display())).into());
+        return Err("grew past 1 MiB".into());
     }
     Ok(value)
 }
@@ -340,6 +377,25 @@ mod tests {
         assert!(glob("x/**", "x/y/z"));
         assert!(glob("a?c", "abc"));
         assert!(!glob("a?c", "a/c"));
+    }
+
+    #[test]
+    fn sources_are_read_below_the_pinned_root_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::create_dir(base.join("real")).unwrap();
+        fs::write(base.join("real/a.env"), "A=1\n").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(base.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let root = open_at(None, base.as_os_str().as_bytes(), libc::O_DIRECTORY).unwrap();
+        assert_eq!(read_source(&root, "real/a.env").unwrap(), b"A=1\n");
+        assert!(read_source(&root, "link/a.env").is_err());
+        let error = read_source(&root, "pipe").unwrap_err();
+        assert_eq!(error.to_string(), "not a regular file");
     }
 
     #[test]

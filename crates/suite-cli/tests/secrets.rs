@@ -736,6 +736,26 @@ fn writes_check_every_destination_and_fresh_homes_work() {
         ENV_VALUE
     );
 
+    // Both indexes are staged before a value is published: a read-only
+    // secrets/ root refuses a new id without leaving its file behind.
+    fs::set_permissions(home.secrets(), fs::Permissions::from_mode(0o500)).unwrap();
+    let output = home.run(
+        &["set", "io/new-token", "--kind", "value", "--apply"],
+        b"v\n",
+        false,
+    );
+    fs::set_permissions(home.secrets(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!output.status.success());
+    assert!(!store.join("io/new-token").exists());
+
+    // A loose index is a doctor finding, not a failed report.
+    let index = home.secrets().join("index.toml");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o644)).unwrap();
+    let doctor = home.ok(&["doctor", "--json"], b"");
+    let doctor: serde_json::Value = serde_json::from_str(&doctor).unwrap();
+    assert_eq!(doctor["findings"][0]["code"], "secrets-mode", "{doctor}");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+
     // Every value is staged before any live value changes: a later target in
     // an owner-only read-only directory leaves earlier ones untouched.
     home.ok(&["set", "zz/a.env", "--kind", "env", "--apply"], b"A=1\n");

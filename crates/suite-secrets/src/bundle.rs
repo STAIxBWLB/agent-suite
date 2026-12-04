@@ -168,7 +168,8 @@ pub fn restore(
     secrets.check_directories()?;
     let _lock = apply.then(|| secrets.lock()).transpose()?;
     let mut current = secrets.read_index("index.toml")?;
-    if apply {
+    // The same read-only destination checks run for preview and apply.
+    {
         secrets.preflight()?;
         let ids = files
             .keys()
@@ -198,39 +199,25 @@ pub fn restore(
     if !apply {
         return Ok(rows);
     }
-    let mut receipt = Vec::new();
     let ids = rows
         .iter()
         .map(|row| Id::parse(&row.id))
         .collect::<Result<Vec<_>>>()?;
     let mut retiring = Vec::new();
-    let changed = rows
-        .iter()
-        .zip(&ids)
-        .filter(|(row, _)| row.state != "unchanged")
-        .collect::<Vec<_>>();
-    for (row, id) in &changed {
+    let mut values = Vec::new();
+    let mut receipt = Vec::new();
+    for (row, id) in rows.iter().zip(&ids) {
+        if row.state == "unchanged" {
+            continue;
+        }
         if row.state == "replaced" {
-            retiring.push((*id, current.get(id.as_str()).cloned()));
+            retiring.push((id, current.get(id.as_str()).cloned()));
         }
         current.insert(id.to_string(), index[id.as_str()].clone());
-    }
-    // Every index is checked before any file moves.
-    secrets.check_index_room(&current, &retiring)?;
-    // Every new value is staged before any live value changes.
-    let staged = changed
-        .iter()
-        .map(|(_, id)| secrets.stage_secret(id, &files[id.as_str()]))
-        .collect::<Result<Vec<_>>>()?;
-    for (id, previous) in retiring {
-        secrets.retire(id, previous)?;
-    }
-    for ((row, id), staged) in changed.into_iter().zip(staged) {
-        staged.publish()?;
+        values.push((id, files[id.as_str()].as_slice()));
         receipt.push((id, row.size));
     }
-    secrets.write_index("index.toml", &current)?;
-    secrets.receipt("restore", &receipt)?;
+    secrets.commit("restore", &current, &retiring, &values, &[], &receipt)?;
     Ok(rows)
 }
 

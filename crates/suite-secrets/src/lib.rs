@@ -305,14 +305,14 @@ impl Secrets {
         } else {
             Vec::new()
         };
-        self.check_index_room(&index, &retiring)?;
-        let staged = self.stage_secret(id, &value)?;
-        for (id, previous) in retiring {
-            self.retire(id, previous)?;
-        }
-        staged.publish()?;
-        self.write_index("index.toml", &index)?;
-        self.receipt("set", &[(id, change.size)])?;
+        self.commit(
+            "set",
+            &index,
+            &retiring,
+            &[(id, &value)],
+            &[],
+            &[(id, change.size)],
+        )?;
         Ok(change)
     }
 
@@ -341,15 +341,12 @@ impl Secrets {
             return Ok(change);
         }
         let entry = index.remove(id.as_str());
-        if present {
-            // Both resulting indexes must fit before the old backup is replaced.
-            self.check_index_room(&index, &[(id, entry.clone())])?;
-            self.retire(id, entry)?;
-            let current = self.store_path(id);
-            fs::remove_file(&current).map_err(|error| path_error("remove", &current, error))?;
-        }
-        self.write_index("index.toml", &index)?;
-        self.receipt("rm", &[(id, size)])?;
+        let (retiring, removing) = if present {
+            (vec![(id, entry)], vec![id])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.commit("rm", &index, &retiring, &[], &removing, &[(id, size)])?;
         Ok(change)
     }
 
@@ -386,9 +383,9 @@ impl Secrets {
         if let (true, Some(entry)) = (present, retired) {
             prev_index.insert(id.to_string(), entry);
         }
-        // Both resulting indexes must fit before either generation moves.
-        fits("index.toml", &index)?;
-        fits("prev.toml", &prev_index)?;
+        // Both resulting indexes are staged before either generation moves.
+        let staged_index = self.stage_index("index.toml", &index)?;
+        let staged_previous = self.stage_index("prev.toml", &prev_index)?;
         let current = self.store_path(id);
         ensure_parent(&self.root, &current)?;
         if present {
@@ -401,9 +398,8 @@ impl Secrets {
         } else {
             fs::rename(&previous, &current)?;
         }
-        self.write_index("index.toml", &index)?;
-        self.write_index("prev.toml", &prev_index)?;
-        sync_directory(&self.root)?;
+        staged_previous.publish()?;
+        staged_index.publish()?;
         self.receipt("undo", &[(id, size)])?;
         Ok(change)
     }
@@ -429,6 +425,17 @@ impl Secrets {
         }
         if !findings.is_empty() {
             // Nothing below a refused directory is read.
+            return Ok(Health {
+                entries: 0,
+                findings,
+            });
+        }
+        for name in ["index.toml", "prev.toml"] {
+            if let Err(finding) = self.inspect_tree(&self.root.join(name)) {
+                findings.push(finding);
+            }
+        }
+        if !findings.is_empty() {
             return Ok(Health {
                 entries: 0,
                 findings,
@@ -582,41 +589,76 @@ impl Secrets {
         }
     }
 
-    /// Make the current value of `id` its previous generation, replacing the
-    /// older one. The live path keeps its value until the caller replaces it
-    /// atomically or removes it.
-    pub(crate) fn retire(&self, id: &Id, entry: Option<Entry>) -> Result<()> {
-        let previous = self.prev_path(id);
-        self.check_tree(&previous)?;
-        let mut prev_index = self.read_index("prev.toml")?;
-        ensure_parent(&self.root, &previous)?;
-        let staged = previous.with_file_name(format!(".retire-{}", std::process::id()));
-        match fs::remove_file(&staged) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(path_error("remove", &staged, error));
-            }
-            _ => {}
-        }
-        fs::hard_link(self.store_path(id), &staged)
-            .map_err(|error| path_error("link", &staged, error))?;
-        fs::rename(&staged, &previous)?;
-        prev_index.insert(id.to_string(), retired_entry(entry));
-        self.write_index("prev.toml", &prev_index)
-    }
-
     /// Refuse a write whose current index, or previous index after retiring
     /// `retiring`, would exceed the bound, before any file moves.
     pub(crate) fn check_index_room(
         &self,
         current: &Index,
         retiring: &[(&Id, Option<Entry>)],
-    ) -> Result<()> {
+    ) -> Result<Index> {
         let mut previous = self.read_index("prev.toml")?;
         for (id, entry) in retiring {
             previous.insert(id.to_string(), retired_entry(entry.clone()));
         }
         fits("index.toml", current)?;
-        fits("prev.toml", &previous).map(drop)
+        fits("prev.toml", &previous)?;
+        Ok(previous)
+    }
+
+    /// Stage everything a write changes, then publish it: links of the
+    /// retired values into `prev/`, the new values, removals, `prev.toml`,
+    /// `index.toml`, then the receipt. Nothing visible changes until every
+    /// file is staged.
+    // ponytail: no journal; a crash between the publishing renames can pair a
+    // value with the other generation's metadata (tracked as a follow-up).
+    pub(crate) fn commit(
+        &self,
+        command: &str,
+        index: &Index,
+        retiring: &[(&Id, Option<Entry>)],
+        values: &[(&Id, &[u8])],
+        removing: &[&Id],
+        receipt: &[(&Id, u64)],
+    ) -> Result<()> {
+        let previous = self.check_index_room(index, retiring)?;
+        let staged_index = self.stage_index("index.toml", index)?;
+        let staged_previous = (!retiring.is_empty())
+            .then(|| self.stage_index("prev.toml", &previous))
+            .transpose()?;
+        let staged_values = values
+            .iter()
+            .map(|(id, value)| self.stage_secret(id, value))
+            .collect::<Result<Vec<_>>>()?;
+        let links = retiring
+            .iter()
+            .map(|(id, _)| {
+                let previous = self.prev_path(id);
+                self.check_tree(&previous)?;
+                ensure_parent(&self.root, &previous)?;
+                Linked::new(&self.store_path(id), &previous)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for link in links {
+            link.publish()?;
+        }
+        for staged in staged_values {
+            staged.publish()?;
+        }
+        for id in removing {
+            let current = self.store_path(id);
+            fs::remove_file(&current).map_err(|error| path_error("remove", &current, error))?;
+        }
+        if let Some(staged) = staged_previous {
+            staged.publish()?;
+        }
+        staged_index.publish()?;
+        self.receipt(command, receipt)
+    }
+
+    fn stage_index(&self, name: &str, index: &Index) -> Result<Staged> {
+        let path = self.root.join(name);
+        self.check_tree(&path)?;
+        stage_private(&self.root, &path, &fits(name, index)?)
     }
 
     /// Refuse an unsafe `secrets/`, `store/` or `prev/` whether or not an
@@ -721,17 +763,12 @@ impl Secrets {
         Ok(toml::to_string(index)?.into_bytes())
     }
 
-    pub(crate) fn write_index(&self, name: &str, index: &Index) -> Result<()> {
-        let path = self.root.join(name);
-        self.check_tree(&path)?;
-        let bytes = fits(name, index)?;
-        write_private(&self.root, &path, &bytes)
-    }
-
     /// A kernel-released lock on `secrets/.lock`, held until the file is dropped.
     pub(crate) fn lock(&self) -> Result<fs::File> {
         ensure_private_dir(&self.root, &self.root)?;
         let path = self.root.join(".lock");
+        // Writers refuse the same lock file readers refuse.
+        self.check_tree(&path)?;
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1013,12 +1050,6 @@ pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-/// Write `bytes` to `path` with mode `0600` through a synced temporary file and
-/// a rename, creating private directories from `root` down.
-pub(crate) fn write_private(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    stage_private(root, path, bytes)?.publish()
 }
 
 /// A hard link to `source` under a temporary name beside `path`, removed

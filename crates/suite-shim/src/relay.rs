@@ -94,11 +94,10 @@ fn run_inner(
                 } else {
                     None
                 };
-                if recorded.len() < 16
-                    && request
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_handshake_method)
+                if request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|method| records(method, recorded.len()))
                 {
                     recorded.push(RecordedRequest { frame, expected });
                 }
@@ -221,7 +220,7 @@ fn run_inner(
                     } else {
                         None
                     };
-                    if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
+                    if method.is_some_and(|method| records(method, recorded.len())) {
                         recorded.push(RecordedRequest { frame, expected });
                     }
                     continue;
@@ -241,7 +240,7 @@ fn run_inner(
                         era = Some(Era::Stateless);
                     }
                     start_backend(spec, connect, &events_tx, &mut generation, &mut child)?;
-                    if let Err(error) = replay_handshake(
+                    let verifiable = match replay_handshake(
                         child.as_mut().expect("backend just started"),
                         &recorded,
                         &mut replay,
@@ -249,14 +248,19 @@ fn run_inner(
                         era.as_ref(),
                         metadata,
                     ) {
-                        send_failure = Some(error);
-                        continue;
-                    }
-                    if !replay.is_empty() {
+                        Ok(verifiable) => verifiable,
+                        Err(error) => {
+                            send_failure = Some(error);
+                            continue;
+                        }
+                    };
+                    // Without a socket record there is nothing to wait for;
+                    // replayed responses are still swallowed by id.
+                    if verifiable && !replay.is_empty() {
                         verification_deadline = Some(Instant::now() + verification_timeout);
                     }
                 }
-                if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
+                if method.is_some_and(|method| records(method, recorded.len())) {
                     recorded.push(RecordedRequest {
                         frame: frame.clone(),
                         expected: None,
@@ -291,9 +295,12 @@ fn run_inner(
                     }
                 };
                 let response_id = response.get("id").cloned();
-                if let Some(index) = replay
-                    .iter()
-                    .position(|(id, _)| response_id.as_ref() == Some(id))
+                // Only a response envelope answers a replayed request; a
+                // backend request with a colliding id goes to the host.
+                if response.get("method").is_none()
+                    && let Some(index) = replay
+                        .iter()
+                        .position(|(id, _)| response_id.as_ref() == Some(id))
                 {
                     let (_, expected_result) = replay.remove(index).unwrap();
                     if expected_result.is_some()
@@ -499,7 +506,7 @@ fn replay_handshake(
     snapshot: Option<&Snapshot>,
     era: Option<&Era>,
     request_metadata: Option<&Value>,
-) -> Result<()> {
+) -> Result<bool> {
     replay.clear();
     // Hosts were answered from the stdio handshake. A shared backend is
     // verified against the socket handshake instead, or not at all without one.
@@ -512,6 +519,23 @@ fn replay_handshake(
 
     let mut frames = recorded
         .iter()
+        // Without verification, a cached stateless request needs no replay
+        // (#80): each one carries its own metadata, and a host may still
+        // choose the legacy era after discovering. The initialize sequence is
+        // always replayed, whatever metadata its frames carry. A later call
+        // missing its metadata then gets the backend's own not-initialized
+        // error, not a replayed era.
+        .filter(|request| {
+            probe
+                // A live-forwarded request (no cached answer) is replayed.
+                || request.expected.is_none()
+                || matches!(
+                    request_method(&request.frame).as_deref(),
+                    Some("initialize" | "notifications/initialized")
+                )
+                || !serde_json::from_slice::<Value>(trim_newline(&request.frame))
+                    .is_ok_and(|request| valid_stateless_metadata(&request))
+        })
         .map(|request| (request.frame.clone(), request.expected.clone()))
         .collect::<Vec<_>>();
     if let Some(snapshot) = snapshot {
@@ -616,7 +640,16 @@ fn replay_handshake(
         }
         child.send(&frame)?;
     }
-    Ok(())
+    Ok(probe)
+}
+
+/// Whether a handshake request is kept for replay. Other handshake calls
+/// stop at 16, so repeated cached discovery cannot crowd out the legacy
+/// initialize sequence, which is kept up to a hard bound of 32.
+fn records(method: &str, recorded: usize) -> bool {
+    is_handshake_method(method)
+        && (recorded < 16
+            || (recorded < 32 && matches!(method, "initialize" | "notifications/initialized")))
 }
 
 fn is_handshake_method(method: &str) -> bool {
@@ -1374,6 +1407,286 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         };
         assert_eq!(expected(1), None);
         assert!(expected(2).is_some());
+    }
+
+    #[test]
+    fn unverifiable_shared_session_skips_cached_stateless_replay() {
+        use std::os::unix::net::UnixStream;
+
+        let (client, server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let (shared, _reader) = crate::shared::SharedBackend::start(client).unwrap();
+        let mut child = RunningBackend::Shared(shared);
+        // A shared session with no socket record cannot be verified.
+        let captured = snapshot();
+        let discover = request_frame("1", "server/discover", stateless_metadata()).unwrap();
+        assert!(valid_stateless_metadata(
+            &serde_json::from_slice::<Value>(trim_newline(&discover)).unwrap()
+        ));
+        let recorded = [RecordedRequest {
+            frame: discover,
+            expected: Some(json!({})),
+        }];
+        let mut replay = VecDeque::new();
+        let verifiable = replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Stateless),
+            None,
+        )
+        .unwrap();
+        assert!(!verifiable);
+        assert!(replay.is_empty(), "{replay:?}");
+        let mut byte = [0];
+        let read = (&server).read(&mut byte);
+        assert!(
+            read.is_err_and(|error| matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )),
+            "the cached stateless request was replayed"
+        );
+
+        // A host that discovered statelessly and then chose the legacy era:
+        // the cached discover is not replayed before initialize.
+        let discover = request_frame("d", "server/discover", stateless_metadata()).unwrap();
+        let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";
+        let recorded = [
+            RecordedRequest {
+                frame: discover,
+                expected: Some(json!({})),
+            },
+            RecordedRequest {
+                frame: initialize.to_vec(),
+                expected: Some(json!({})),
+            },
+        ];
+        replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Initialize("2025-03-26".into())),
+            None,
+        )
+        .unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut lines = io::BufReader::new(&server).lines();
+        for method in ["initialize", "notifications/initialized"] {
+            let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(sent["method"], method);
+        }
+
+        // A legacy notifications/initialized is replayed even when it
+        // carries the stateless metadata keys.
+        let listed = request_frame("2", "tools/list", stateless_metadata()).unwrap();
+        let initialized = br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let recorded = [
+            RecordedRequest {
+                frame: [&initialized[..], b"\n"].concat(),
+                expected: None,
+            },
+            RecordedRequest {
+                frame: listed,
+                expected: Some(json!({})),
+            },
+        ];
+        replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Initialize("2025-03-26".into())),
+            None,
+        )
+        .unwrap();
+        // The cached stateless tools/list is not replayed.
+        assert!(replay.is_empty(), "{replay:?}");
+        let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(sent["method"], "notifications/initialized");
+
+        // A stateless request the backend answered live is still replayed.
+        let live = request_frame("3", "tools/list", stateless_metadata()).unwrap();
+        let recorded = [RecordedRequest {
+            frame: live,
+            expected: None,
+        }];
+        replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Stateless),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(sent["id"], "3");
+
+        // The legacy initialize sequence is still replayed, unarmed.
+        let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";
+        let recorded = [RecordedRequest {
+            frame: initialize.to_vec(),
+            expected: Some(json!({})),
+        }];
+        let verifiable = replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Initialize("2025-03-26".into())),
+            None,
+        )
+        .unwrap();
+        assert!(!verifiable);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].1, None);
+        let sent: Vec<Value> = (0..2)
+            .map(|_| serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap())
+            .collect();
+        assert_eq!(sent[0]["method"], "initialize");
+        assert_eq!(sent[0]["id"], 1);
+        assert_eq!(sent[1]["method"], "notifications/initialized");
+    }
+
+    #[test]
+    fn unverifiable_shared_replay_does_not_hold_the_first_call() {
+        use std::{io::BufRead, os::unix::net::UnixStream};
+
+        let directory = tempfile::tempdir().unwrap();
+        let spec = backend(directory.path(), "exit 1");
+        // No socket record: the shared session cannot be verified.
+        let captured = snapshot();
+        let (client, server) = UnixStream::pair().unwrap();
+        // The backend answers the replayed initialize only after it has
+        // seen the first live call, so an armed deadline would hold that
+        // call back until the verification timeout.
+        let server_thread = thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            let mut withheld = None;
+            for line in io::BufReader::new(server).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let Some(id) = request.get("id").cloned() else {
+                    continue;
+                };
+                match request["method"].as_str() {
+                    Some("initialize") => withheld = Some(id),
+                    _ => {
+                        // A server request whose id collides with the
+                        // replayed initialize must still reach the host.
+                        let collide = withheld.clone().unwrap();
+                        writeln!(
+                            writer,
+                            "{}",
+                            json!({"jsonrpc":"2.0","id":collide,"method":"sampling/createMessage","params":{}})
+                        )
+                        .unwrap();
+                        write_response(&mut writer, id, json!({"ok":true})).unwrap();
+                        if let Some(id) = withheld.take() {
+                            write_response(
+                                &mut writer,
+                                id,
+                                json!({"protocolVersion":"2025-03-26"}),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        let client = Mutex::new(Some(client));
+        let connect = || {
+            client
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| io::Error::other("one shared session"))
+        };
+        let (input_tx, input_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{}}"#,
+        ] {
+            input_tx.send(frame.as_bytes().to_vec()).unwrap();
+        }
+        thread::scope(|scope| {
+            let relay = scope.spawn(|| {
+                run_inner(
+                    &spec,
+                    Some(captured),
+                    &|_| {},
+                    ChannelReader {
+                        receiver: input_rx,
+                        current: Vec::new(),
+                        offset: 0,
+                    },
+                    SharedOutput(output.clone()),
+                    RelayOptions {
+                        idle_timeout: None,
+                        verification_timeout: Duration::from_secs(30),
+                        connect: Some(&connect),
+                    },
+                )
+            });
+            // Poll without panicking inside the scope, so a regression
+            // fails the test instead of hanging the join.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = false;
+            while !seen && Instant::now() < deadline {
+                seen = String::from_utf8_lossy(&output.lock().unwrap()).contains(r#""ok":true"#);
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(input_tx);
+            relay.join().unwrap().unwrap();
+            assert!(seen, "the first call was held back");
+        });
+        server_thread.join().unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let responses: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            responses
+                .iter()
+                .any(|frame| frame["method"] == "sampling/createMessage"),
+            "{output}"
+        );
+        // The host saw its cached initialize once and the call result; the
+        // replayed initialize reply was swallowed.
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|response| response["id"] == 1 && response.get("method").is_none())
+                .count(),
+            1,
+            "{output}"
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|response| response["id"] == 10 && response["result"] == json!({"ok":true})),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn cached_discovery_cannot_crowd_out_the_initialize_sequence() {
+        assert!(records("server/discover", 15));
+        assert!(!records("server/discover", 16));
+        assert!(records("initialize", 16));
+        assert!(records("notifications/initialized", 31));
+        assert!(!records("initialize", 32));
+        assert!(!records("tools/call", 0));
     }
 
     #[test]

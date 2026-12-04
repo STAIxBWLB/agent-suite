@@ -77,7 +77,7 @@ pub fn export(
     }
     // Hold the lock so the bundle is one consistent generation and its receipt follows it.
     secrets.check_directories()?;
-    let _lock = apply.then(|| secrets.lock()).transpose()?;
+    let _lock = secrets.operation_lock(apply)?;
     let (archive, sizes) = {
         let index = secrets.read_index("index.toml")?;
         let mut files = BTreeMap::new();
@@ -166,7 +166,7 @@ pub fn restore(
     }
     let (index, files) = unpack(&decrypt(&encrypted, &identities)?)?;
     secrets.check_directories()?;
-    let _lock = apply.then(|| secrets.lock()).transpose()?;
+    let _lock = secrets.operation_lock(apply)?;
     let mut current = secrets.read_index("index.toml")?;
     // The same read-only destination checks run for preview and apply.
     {

@@ -111,7 +111,7 @@ impl InstalledFixture {
             .unwrap();
 
         let install = Command::new(env!("CARGO_BIN_EXE_asuite"))
-            .args(["install", id])
+            .args(["install", id, "--version", &version.to_string()])
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &home)

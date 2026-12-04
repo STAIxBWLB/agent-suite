@@ -29,7 +29,7 @@ Set `AGENT_SUITE_HOME` to choose the store directory. It defaults to `$AGENTHUB_
 
 Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
 
-Install and update honor catalog pins. Set `--version` on install to select an exact version. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
+Implicit installs and updates select the newest registry or release version at or above the catalog minimum. If lookup fails, the report names the minimum used as a fallback. Implicit operations keep newer active versions. Set `--version` on install to select an exact version, including a version below the minimum. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
 
 ## Host sync
 

@@ -20,7 +20,7 @@ scratch="$(mktemp -d)"
 export HOME="$scratch/home" AGENT_SUITE_HOME="$scratch/suite" AGENTHUB_HOME="$scratch/hub"
 mkdir -p "$HOME" "$AGENTHUB_HOME"
 target/release/examples/shim-bench-fixture "$AGENT_SUITE_HOME"
-target/release/asuite install bench
+target/release/asuite install bench --version 1.0.0
 export ASUITE_BENCH_BACKEND_MARKER="$scratch/backend-started"
 python3 scripts/bench-mcp-shim.py target/release/asuite bench --output mcp-shim-benchmark.json
 ```

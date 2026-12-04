@@ -35,6 +35,13 @@ impl Fixture {
         fs::write(catalog_path.join("catalog.toml"), catalog).unwrap();
         let home = root.join("home");
         fs::create_dir(&home).unwrap();
+        let registry_bin = root.join("registry-bin");
+        fs::create_dir(&registry_bin).unwrap();
+        for name in ["curl", "bun"] {
+            let stub = registry_bin.join(name);
+            fs::write(&stub, "#!/bin/sh\nexit 22\n").unwrap();
+            fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         Self {
             _temp: temp,
             store: Store::new(catalog_path),
@@ -54,7 +61,14 @@ impl Fixture {
         let mut command = Command::new(path.as_ref());
         command
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(self.home.parent().unwrap().join("registry-bin"))
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
             .env("HOME", &self.home)
             .env("AGENT_SUITE_HOME", self.store.home())
             .env("AGENTHUB_HOME", self._temp.path().join("hub"));
@@ -76,6 +90,14 @@ impl Fixture {
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn set_release_latest(&self, version: &str) {
+        fs::write(
+            self.home.parent().unwrap().join("registry-bin/curl"),
+            format!("#!/bin/sh\nfor arg do case \"$arg\" in --head) head=1 ;; esac; done\n[ \"$head\" = 1 ] || exit 22\nprintf '%s' https://github.com/example/fixture/releases/tag/v{version}\n"),
+        )
+        .unwrap();
     }
 
     fn stage(&self, id: &str, version: &str, body: &str, manifest: Option<Value>) {
@@ -136,31 +158,6 @@ impl Drop for Running {
     }
 }
 
-fn list_offline(fixture: &Fixture, args: &[&str]) -> Output {
-    let stub_bin = fixture.home.join("stub-bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    let curl = stub_bin.join("curl");
-    fs::write(
-        &curl,
-        "#!/bin/sh\nprintf '%s' https://github.com/example/fixture/releases/tag/v1.5.0\n",
-    )
-    .unwrap();
-    fs::set_permissions(curl, fs::Permissions::from_mode(0o755)).unwrap();
-    let output = fixture
-        .command(env!("CARGO_BIN_EXE_asuite"))
-        .env("PATH", stub_bin)
-        .arg("list")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
 #[test]
 fn list_skips_registry_lookups_for_inactive_tools() {
     let fixture = Fixture::new(
@@ -202,6 +199,7 @@ exit 1
 #[test]
 fn implicit_install_and_update_hold_newer_active_versions() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.set_release_latest("1.5.0");
     fixture.stage("fixture", "1.0.0", "exit 0", None);
     fixture.stage("fixture", "2.0.0", "exit 0", None);
     fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
@@ -214,32 +212,35 @@ fn implicit_install_and_update_hold_newer_active_versions() {
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("would downgrade"));
-    assert!(text.contains("asuite install fixture --version 1.0.0"));
+    assert!(text.contains("asuite install fixture --version 1.5.0"));
     let install = fixture.checked(&["install", "fixture", "--json"]);
     assert_eq!(install["held"], plan["held"]);
 
-    let list: Value = serde_json::from_slice(&list_offline(&fixture, &["--json"]).stdout).unwrap();
+    let list = fixture.checked(&["list", "--json"]);
     let tool = &list["tools"][0];
     assert_eq!(tool["held"], true);
     assert_eq!(tool["latest"], "2.0.0");
     assert_eq!(tool["pin"], "1.0.0");
-    let text = list_offline(&fixture, &[]);
+    assert_eq!(tool["target"], "1.5.0");
+    let text = fixture.run(&["list"]);
+    assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("latest 2.0.0"));
-    assert!(text.contains("held (pin 1.0.0)"));
+    assert!(text.contains("held (target 1.5.0)"));
 
     let lowered = fixture.checked(&["install", "fixture", "--version", "1.0.0", "--json"]);
     assert_eq!(lowered["changes"][0]["current"], "1.0.0");
     let plan = fixture.checked(&["update", "--dry-run", "--json"]);
-    assert_eq!(plan["activate"], json!({}));
+    assert_eq!(plan["activate"], json!({"fixture": "1.5.0"}));
     assert_eq!(plan["held"], json!([]));
-    let list: Value = serde_json::from_slice(&list_offline(&fixture, &["--json"]).stdout).unwrap();
+    let list = fixture.checked(&["list", "--json"]);
     assert_eq!(list["tools"][0]["latest"], "1.5.0");
 }
 
 #[test]
 fn all_held_install_and_update_use_activation_json() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.set_release_latest("1.0.0");
     fixture.stage("fixture", "2.0.0", "exit 0", None);
     fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
 
@@ -256,6 +257,7 @@ fn all_held_install_and_update_use_activation_json() {
 #[test]
 fn held_adoption_links_to_the_current_version() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.set_release_latest("1.0.0");
     fixture.stage("fixture", "3.0.0", "printf 'current'", None);
     fixture.checked(&["install", "fixture", "--version", "3.0.0", "--json"]);
     let user = fixture.bin("fixture");
@@ -279,6 +281,70 @@ fn held_adoption_links_to_the_current_version() {
         fixture.store.home().join("bin/fixture")
     );
     assert_eq!(fixture.command(&user).output().unwrap().stdout, b"current");
+}
+
+#[test]
+fn implicit_targets_follow_the_registry_above_the_minimum() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fixture.set_release_latest("1.1.0");
+    for version in ["0.9.0", "1.0.0", "1.1.0"] {
+        fixture.stage("fixture", version, "exit 0", None);
+    }
+    let installed = fixture.checked(&["install", "fixture", "--json"]);
+    assert_eq!(installed["changes"][0]["current"], "1.1.0");
+    let exact = fixture.checked(&["install", "fixture", "--version", "0.9.0", "--json"]);
+    assert_eq!(exact["changes"][0]["current"], "0.9.0");
+    let updated = fixture.checked(&["update", "fixture", "--json"]);
+    assert_eq!(updated["changes"][0]["current"], "1.1.0");
+    let list = fixture.checked(&["list", "--json"]);
+    assert_eq!(list["tools"][0]["target"], "1.1.0");
+    assert_eq!(list["tools"][0]["held"], false);
+
+    fixture.set_release_latest("0.8.0");
+    fixture.checked(&["install", "fixture", "--version", "0.9.0", "--json"]);
+    let updated = fixture.checked(&["update", "fixture", "--json"]);
+    assert_eq!(updated["changes"][0]["current"], "1.0.0");
+    let list = fixture.checked(&["list", "--json"]);
+    assert_eq!(list["tools"][0]["target"], "1.0.0");
+    assert_eq!(list["tools"][0]["registry_fallback"], false);
+}
+
+#[test]
+fn registry_failure_reports_the_minimum_without_a_false_hold() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for version in ["0.9.0", "1.0.0", "1.2.0"] {
+        fixture.stage("fixture", version, "exit 0", None);
+    }
+    fixture.checked(&["install", "fixture", "--version", "0.9.0", "--json"]);
+    let update = fixture.checked(&["update", "--json"]);
+    assert_eq!(update["changes"][0]["current"], "1.0.0");
+    assert_eq!(update["registry_fallbacks"], json!({"fixture": "1.0.0"}));
+
+    fixture.checked(&["install", "fixture", "--version", "1.2.0", "--json"]);
+    let plan = fixture.checked(&["update", "--dry-run", "--json"]);
+    assert_eq!(plan["registry_fallbacks"], json!({"fixture": "1.0.0"}));
+    assert_eq!(plan["activate"], json!({}));
+    assert_eq!(plan["held"], json!([]));
+    let update = fixture.checked(&["update", "--json"]);
+    assert_eq!(update["changes"], json!([]));
+    assert_eq!(update["held"], json!([]));
+    let list = fixture.checked(&["list", "--json"]);
+    let tool = &list["tools"][0];
+    assert_eq!(tool["current"], "1.2.0");
+    assert_eq!(tool["latest"], "1.2.0");
+    assert_eq!(tool["target"], "1.0.0");
+    assert_eq!(tool["registry_fallback"], true);
+    assert_eq!(tool["held"], false);
+    for args in [&["update", "--dry-run"][..], &["list"]] {
+        let output = fixture.run(args);
+        assert!(output.status.success());
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.contains("registry lookup failed; using catalog minimum 1.0.0"),
+            "{output}"
+        );
+        assert!(!output.contains("held"), "{output}");
+    }
 }
 
 #[test]
@@ -357,7 +423,7 @@ printf 'old\n'
         b"new\n"
     );
 
-    let list: Value = serde_json::from_slice(&list_offline(&fixture, &["--json"]).stdout).unwrap();
+    let list = fixture.checked(&["list", "--json"]);
     assert_eq!(list["tools"][0]["current"], "2.0.0");
     assert_eq!(list["tools"][0]["latest"], "2.0.0");
     assert_eq!(list["tools"][0]["live_processes"][0]["pid"], child.0.id());

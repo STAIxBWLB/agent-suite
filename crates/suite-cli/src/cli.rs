@@ -278,12 +278,76 @@ fn latest(context: &Context, tool: &Tool) -> Result<Version> {
     }
 }
 
+struct TargetVersion {
+    version: Version,
+    fallback: bool,
+}
+
+fn resolve_target(context: &Context, tool: &Tool) -> Result<TargetVersion> {
+    let (version, fallback) = match latest(context, tool) {
+        Ok(latest) => (
+            tool.pin
+                .as_ref()
+                .filter(|minimum| latest.cmp_precedence(minimum).is_lt())
+                .cloned()
+                .unwrap_or(latest),
+            false,
+        ),
+        Err(error) => (tool.pin.clone().ok_or(error)?, true),
+    };
+    Ok(TargetVersion { version, fallback })
+}
+
+fn resolve_targets<'a>(
+    context: &Context,
+    tools: impl Iterator<Item = &'a Tool>,
+) -> BTreeMap<&'a str, Result<TargetVersion>> {
+    std::thread::scope(|scope| {
+        let lookups: Vec<_> = tools
+            .map(|tool| {
+                (
+                    tool.id.as_str(),
+                    scope.spawn(move || resolve_target(context, tool)),
+                )
+            })
+            .collect();
+        lookups
+            .into_iter()
+            .map(|(id, lookup)| {
+                (
+                    id,
+                    lookup.join().unwrap_or_else(|_| {
+                        Err(format!("latest version lookup failed for {id}").into())
+                    }),
+                )
+            })
+            .collect()
+    })
+}
+
 #[derive(Serialize)]
 struct Hold {
     id: String,
     current: Version,
     pin: Option<Version>,
     candidate: Version,
+}
+
+#[derive(Default)]
+struct TargetNotes {
+    held: Vec<Hold>,
+    registry_fallbacks: BTreeMap<String, Version>,
+}
+
+impl TargetNotes {
+    fn reportable_holds(&self) -> Vec<&Hold> {
+        // Still keep the active version after a failed lookup, but report
+        // the fallback instead of claiming the registry is behind current.
+        self.held
+            .iter()
+            .filter(|hold| !self.registry_fallbacks.contains_key(&hold.id))
+            .collect()
+    }
 }
 
 fn install(
@@ -294,42 +358,64 @@ fn install(
     update: bool,
     options: Options,
 ) -> Result<()> {
+    let tools = ids
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|id| {
+            context
+                .catalog
+                .get(&id)
+                .ok_or_else(|| format!("unknown tool {id}").into())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut targets = if version.is_none() {
+        resolve_targets(context, tools.iter().copied())
+    } else {
+        BTreeMap::new()
+    };
     let mut selection = BTreeMap::new();
-    let mut held = Vec::new();
-    for id in ids.into_iter().collect::<BTreeSet<_>>() {
-        let tool = context
-            .catalog
-            .get(&id)
-            .ok_or_else(|| format!("unknown tool {id}"))?;
-        let mut candidate = match version.or(tool.pin.as_ref()) {
-            Some(version) => version.to_owned(),
-            None => latest(context, tool)?,
+    let mut notes = TargetNotes::default();
+    for tool in tools {
+        let id = &tool.id;
+        let mut candidate = if let Some(version) = version {
+            version.clone()
+        } else {
+            let target = targets
+                .remove(id.as_str())
+                .expect("selected tool has a target")?;
+            if target.fallback {
+                notes
+                    .registry_fallbacks
+                    .insert(id.clone(), target.version.clone());
+            }
+            target.version
         };
         if version.is_none()
             && adopt
             && let Some(adopted) = tool
                 .binaries
                 .iter()
-                .filter_map(|bin| activate::adopted_version(&context.user_bin.join(bin), &id))
+                .filter_map(|bin| activate::adopted_version(&context.user_bin.join(bin), id))
                 .max()
         {
             candidate = candidate.max(adopted);
         }
-        selection.insert(id, candidate);
+        selection.insert(id.clone(), candidate);
     }
     if version.is_none() {
         check_candidates(
             context,
             &mut selection,
-            &mut held,
+            &mut notes.held,
             update && options.dry_run,
         )?;
     }
     if options.dry_run {
-        return show_plan(&selection, &held, adopt, options);
+        return show_plan(&selection, &notes, adopt, options);
     }
     if selection.is_empty() && !adopt {
-        return show_no_activation(&held, options.json);
+        return show_no_activation(&notes, options.json);
     }
     let candidates = selection.clone();
     let prepared = candidates
@@ -348,10 +434,10 @@ fn install(
         .collect::<Result<Vec<_>>>()?;
     let locked = context.store.lock()?;
     if version.is_none() {
-        check_candidates(context, &mut selection, &mut held, false)?;
+        check_candidates(context, &mut selection, &mut notes.held, false)?;
     }
     if adopt {
-        for hold in &mut held {
+        for hold in &mut notes.held {
             // Resolve the pointer again under the lock before provisioning links.
             let current = activate::pointer(&context.store, &hold.id, "current")?
                 .filter(|current| current.cmp_precedence(&hold.candidate).is_gt())
@@ -366,7 +452,7 @@ fn install(
         }
     }
     if selection.is_empty() {
-        return show_no_activation(&held, options.json);
+        return show_no_activation(&notes, options.json);
     }
     for (id, install) in prepared {
         if selection.get(&id) == candidates.get(&id) {
@@ -382,7 +468,7 @@ fn install(
         adopt,
     )?;
     if adopt {
-        for hold in &held {
+        for hold in &notes.held {
             selection.remove(&hold.id);
         }
         result
@@ -392,7 +478,7 @@ fn install(
     let console_warnings = sync::refresh_console(context, &selection);
     drop(locked);
     mcp_shim::capture(context, &selection);
-    show_activation(&result, &console_warnings, &held, adopt, options.json)
+    show_activation(&result, &console_warnings, &notes, adopt, options.json)
 }
 
 fn check_candidates(
@@ -431,7 +517,7 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         Ok(BTreeMap::from([(id.to_owned(), version)]))
     };
     if options.dry_run {
-        return show_plan(&selected()?, &[], false, options);
+        return show_plan(&selected()?, &TargetNotes::default(), false, options);
     }
     let locked = context.store.lock()?;
     let candidates = selected()?;
@@ -446,7 +532,7 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
     show_activation(
         &result,
         &sync::refresh_console(context, &candidates),
-        &[],
+        &TargetNotes::default(),
         false,
         options.json,
     )
@@ -459,6 +545,8 @@ struct ToolState {
     current: Option<Version>,
     previous: Option<Version>,
     latest: Option<Version>,
+    target: Option<Version>,
+    registry_fallback: bool,
     pin: Option<Version>,
     held: bool,
     live_processes: Vec<LiveProcess>,
@@ -478,19 +566,14 @@ fn list(context: &Context, json: bool) -> Result<()> {
         Ok(live) => (live, None),
         Err(error) => (process::leases(&context.store)?, Some(error.to_string())),
     };
-    let registry_versions: BTreeMap<_, _> = std::thread::scope(|scope| {
-        let lookups: Vec<_> = context
+    let targets = resolve_targets(
+        context,
+        context
             .catalog
             .tools
             .iter()
-            .filter(|tool| selected.contains_key(&tool.id))
-            .map(|tool| (tool.id.as_str(), scope.spawn(move || latest(context, tool))))
-            .collect();
-        lookups
-            .into_iter()
-            .filter_map(|(id, lookup)| lookup.join().ok()?.ok().map(|version| (id, version)))
-            .collect()
-    });
+            .filter(|tool| selected.contains_key(&tool.id)),
+    );
     let tools = context
         .catalog
         .tools
@@ -500,22 +583,22 @@ fn list(context: &Context, json: bool) -> Result<()> {
             let installed = activate::installed_versions(&context.store, id)?;
             let current = selected.get(id);
             let pin = tool.pin.as_ref();
-            let registry = registry_versions.get(id);
-            let candidate = pin.or(registry);
-            let held = current
-                .zip(candidate)
-                .is_some_and(|(current, candidate)| current.cmp_precedence(candidate).is_gt());
-            let latest = [pin, registry, current]
-                .into_iter()
-                .flatten()
-                .max()
-                .cloned();
+            let resolved = targets.get(id).and_then(|target| target.as_ref().ok());
+            let target = resolved.map(|target| &target.version).or(pin);
+            let registry_fallback = resolved.is_some_and(|target| target.fallback);
+            let held = !registry_fallback
+                && current
+                    .zip(target)
+                    .is_some_and(|(current, target)| current.cmp_precedence(target).is_gt());
+            let latest = current.into_iter().chain(target).max().cloned();
             Ok(ToolState {
                 id: tool.id.clone(),
                 installed,
                 current: current.cloned(),
                 previous: activate::pointer(&context.store, id, "previous")?,
                 latest,
+                target: target.cloned(),
+                registry_fallback,
                 pin: pin.cloned(),
                 held,
                 live_processes: live
@@ -547,12 +630,14 @@ fn list(context: &Context, json: bool) -> Result<()> {
             .latest
             .as_ref()
             .map_or_else(|| "unknown".into(), Version::to_string);
-        let pin = version_text(tool.pin.as_ref());
-        let pin_status = if tool.held {
-            format!("held (pin {pin})")
-        } else {
-            format!("pin {pin}")
-        };
+        let minimum = version_text(tool.pin.as_ref());
+        let mut disposition = format!("min {minimum}");
+        if tool.held {
+            disposition.push_str(&format!(
+                "  held (target {})",
+                version_text(tool.target.as_ref())
+            ));
+        }
         report.note(
             &format!(
                 "{}  installed [{}]  current {}  previous {}  latest {}  {}",
@@ -561,10 +646,15 @@ fn list(context: &Context, json: bool) -> Result<()> {
                 version_text(tool.current.as_ref()),
                 version_text(tool.previous.as_ref()),
                 latest,
-                pin_status
+                disposition
             ),
             "value",
         );
+        if tool.registry_fallback
+            && let Some(minimum) = &tool.pin
+        {
+            show_registry_fallback(&mut report, &tool.id, minimum);
+        }
         show_processes(&mut report, &tool.live_processes);
     }
     show_compatibility(&mut report, &status.compatibility);
@@ -576,7 +666,7 @@ fn version_text(version: Option<&Version>) -> String {
     version.map_or_else(|| "-".into(), Version::to_string)
 }
 
-fn show_no_activation(held: &[Hold], json: bool) -> Result<()> {
+fn show_no_activation(notes: &TargetNotes, json: bool) -> Result<()> {
     show_activation(
         &Activation {
             changes: Vec::new(),
@@ -586,7 +676,7 @@ fn show_no_activation(held: &[Hold], json: bool) -> Result<()> {
             inspection_warning: None,
         },
         &[],
-        held,
+        notes,
         false,
         json,
     )
@@ -594,21 +684,25 @@ fn show_no_activation(held: &[Hold], json: bool) -> Result<()> {
 
 fn show_plan(
     selection: &BTreeMap<String, Version>,
-    held: &[Hold],
+    notes: &TargetNotes,
     adopt: bool,
     options: Options,
 ) -> Result<()> {
+    let held = notes.reportable_holds();
     if options.json {
         #[derive(Serialize)]
         struct Plan<'a> {
             dry_run: bool,
             activate: &'a BTreeMap<String, Version>,
-            held: &'a [Hold],
+            held: &'a [&'a Hold],
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            registry_fallbacks: &'a BTreeMap<String, Version>,
         }
         return write_json(&Plan {
             dry_run: options.dry_run,
             activate: selection,
-            held,
+            held: &held,
+            registry_fallbacks: &notes.registry_fallbacks,
         });
     }
     let (mut report, color) = report();
@@ -620,29 +714,36 @@ fn show_plan(
             report.note(&format!("{id} {version}"), "value");
         }
     }
-    show_holds(&mut report, held, adopt, true);
+    show_holds(&mut report, &held, adopt, true);
+    for (id, minimum) in &notes.registry_fallbacks {
+        show_registry_fallback(&mut report, id, minimum);
+    }
     print_report(&report, color)
 }
 
 fn show_activation(
     result: &Activation,
     console_warnings: &[String],
-    held: &[Hold],
+    notes: &TargetNotes,
     adopt: bool,
     json: bool,
 ) -> Result<()> {
+    let held = notes.reportable_holds();
     if json {
         #[derive(Serialize)]
         struct ActivationOutput<'a> {
             #[serde(flatten)]
             activation: &'a Activation,
             console_warnings: &'a [String],
-            held: &'a [Hold],
+            held: &'a [&'a Hold],
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            registry_fallbacks: &'a BTreeMap<String, Version>,
         }
         return write_json(&ActivationOutput {
             activation: result,
             console_warnings,
-            held,
+            held: &held,
+            registry_fallbacks: &notes.registry_fallbacks,
         });
     }
     let (mut report, color) = report();
@@ -674,19 +775,19 @@ fn show_activation(
         report.bullet("warn", warning, false);
     }
     show_inspection_warning(&mut report, result.inspection_warning.as_deref());
-    show_holds(&mut report, held, adopt, false);
+    show_holds(&mut report, &held, adopt, false);
+    for (id, minimum) in &notes.registry_fallbacks {
+        show_registry_fallback(&mut report, id, minimum);
+    }
     print_report(&report, color)
 }
 
-fn show_holds(report: &mut Report, held: &[Hold], adopt: bool, dry_run: bool) {
+fn show_holds(report: &mut Report, held: &[&Hold], adopt: bool, dry_run: bool) {
     for hold in held {
         report.note(
             &format!(
-                "{} held at {} (pin {}): candidate {} would downgrade",
-                hold.id,
-                hold.current,
-                version_text(hold.pin.as_ref()),
-                hold.candidate
+                "{} held at {}: target {} would downgrade",
+                hold.id, hold.current, hold.candidate
             ),
             "value",
         );
@@ -702,6 +803,13 @@ fn show_holds(report: &mut Report, held: &[Hold], adopt: bool, dry_run: bool) {
             ));
         }
     }
+}
+
+fn show_registry_fallback(report: &mut Report, id: &str, minimum: &Version) {
+    report.note(
+        &format!("{id}: registry lookup failed; using catalog minimum {minimum}"),
+        "hint",
+    );
 }
 
 fn gc_command(context: &Context, options: Options) -> Result<()> {

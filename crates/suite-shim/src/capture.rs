@@ -48,6 +48,20 @@ fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
     if !socket.lazy {
         return Err("the socket handshake is not stable across sessions".into());
     }
+    // Matching passes do not make a list the socket says can change stable.
+    let resources_change = socket
+        .server_discover
+        .as_ref()
+        .and_then(|discover| discover.pointer("/capabilities/resources/listChanged"))
+        == Some(&Value::Bool(true));
+    if resources_change
+        && (socket.resources_list.is_some() || socket.resources_templates_list.is_some())
+    {
+        return Err(
+            "the socket advertises changing resource lists, which a cached answer cannot verify"
+                .into(),
+        );
+    }
     let coverage = |snapshot: &Snapshot| {
         (
             snapshot.initialize.keys().cloned().collect::<Vec<_>>(),
@@ -140,6 +154,12 @@ fn capture_once(
             session.stop();
             continue;
         };
+        socket_shape(
+            shared,
+            &format!("initialize {version}"),
+            "initialize",
+            &initialize_result,
+        )?;
         session.notify("notifications/initialized", json!({}))?;
         let response = session.request(index as u64 + 100, "tools/list", json!({}))?;
         let tools_list = response.get("result").cloned();
@@ -152,6 +172,12 @@ fn capture_once(
             ));
         }
         if let Some(tools_list) = tools_list {
+            socket_shape(
+                shared,
+                &format!("tools/list after initialize {version}"),
+                "tools/list",
+                &tools_list,
+            )?;
             initialize.insert(
                 (*version).to_owned(),
                 InitializeSnapshot {
@@ -172,7 +198,13 @@ fn capture_once(
                 Some(error) if stdio.is_some_and(captured) => {
                     Err(rpc_failure(&format!("socket {method}"), error))
                 }
-                _ => Ok(response.get("result").cloned()),
+                _ => {
+                    let result = response.get("result").cloned();
+                    if let Some(result) = &result {
+                        socket_shape(shared, method, method, result)?;
+                    }
+                    Ok(result)
+                }
             }
         };
     let server_discover = result(
@@ -220,6 +252,7 @@ fn capture_once(
                     ));
                 }
                 if let Some(result) = response.get("result").cloned() {
+                    socket_shape(shared, "skills/get", "skills/get", &result)?;
                     skills_get.insert(key, result);
                 }
             }
@@ -258,6 +291,31 @@ fn capture_once(
         resources_list,
         resources_templates_list,
     })
+}
+
+/// A socket result must have the shape its method defines before it counts as
+/// covered; a stdio result is kept as the backend sent it.
+fn socket_shape(
+    shared: Option<&Connector<'_>>,
+    call: &str,
+    method: &str,
+    result: &Value,
+) -> Result<()> {
+    let list = match method {
+        "tools/list" => Some("tools"),
+        "skills/list" => Some("skills"),
+        "resources/list" => Some("resources"),
+        "resources/templates/list" => Some("resourceTemplates"),
+        _ => None,
+    };
+    let valid = match list {
+        Some(field) => result.get(field).is_some_and(Value::is_array),
+        None => result.is_object(),
+    };
+    if shared.is_none() || valid {
+        return Ok(());
+    }
+    Err(format!("socket {call} returned a malformed result\n{result}").into())
 }
 
 /// A failure whose first line names only the call and JSON-RPC code; the
@@ -574,6 +632,42 @@ done
         );
         assert!(
             !summary.contains("socket-only") && detail.contains("socket-only"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn null_socket_tools_list_fails_socket_capture() {
+        let (snapshot, error) = capture_with(|request| {
+            if request["method"] == "tools/list" {
+                return Some(json!({"result": null}));
+            }
+            socket_answer(request, false)
+        });
+        assert!(snapshot.lazy);
+        assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        assert!(
+            error.starts_with("socket tools/list after initialize ")
+                && error.contains("returned a malformed result\nnull"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn socket_with_changing_resource_lists_cannot_verify() {
+        let snapshot = |list_changed: bool| -> Snapshot {
+            serde_json::from_value(json!({
+                "lazy": true,
+                "server_discover": {"capabilities": {"resources": {"listChanged": list_changed}}},
+                "resources_list": {"resources": []},
+            }))
+            .unwrap()
+        };
+        verifiable(&snapshot(false), snapshot(false)).unwrap();
+        let error = verifiable(&snapshot(false), snapshot(true)).unwrap_err();
+        assert!(
+            error.to_string().contains("changing resource lists"),
             "{error}"
         );
     }

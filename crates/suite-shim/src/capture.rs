@@ -318,7 +318,9 @@ impl Session {
         shared: Option<&Connector<'_>>,
     ) -> Result<Self> {
         if let Some(connect) = shared {
-            let stream = connect(working_directory)?;
+            // The connector's error can carry backend text; keep it off the summary line.
+            let stream = connect(working_directory)
+                .map_err(|error| format!("socket connection failed\n{error}"))?;
             // Bound writes as well as reads so a stalled backend cannot hold sync.
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             return Ok(Self {
@@ -580,6 +582,21 @@ done
         );
         assert!(!summary.contains("secret://skill"), "{summary}");
         assert!(detail.contains("secret://skill"), "{detail}");
+    }
+
+    #[test]
+    fn connector_error_text_stays_off_the_summary_line() {
+        let directory = TempDir::new().unwrap();
+        let backend = stdio_backend(directory.path());
+        let connect = |_: &Path| -> io::Result<UnixStream> {
+            Err(io::Error::other("backend secret in hello rejection"))
+        };
+        let (snapshot, error) = capture(&backend, Some(&connect)).unwrap();
+        assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert_eq!(summary, "socket connection failed");
+        assert!(detail.contains("backend secret"), "{detail}");
     }
 
     #[test]

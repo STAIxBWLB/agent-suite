@@ -1,7 +1,7 @@
 use crate::{
     hello::hello_frame,
     peercred::{effective_uid, peer_uid},
-    socket::{path_error, prepare_socket_path, validate_socket_path},
+    socket::{check_private_directory, path_error, prepare_socket_path, validate_socket_path},
 };
 use std::{
     fs::{self, File, Metadata, OpenOptions, TryLockError},
@@ -34,7 +34,7 @@ const MAX_PROBE_RESPONSE: usize = 65536;
 ///
 /// The start deadline includes lock contention, backend startup and hello confirmation.
 /// The caller can use its stdio backend if this operation fails.
-#[allow(clippy::too_many_arguments)] // two call sites in suite-cli: mcp-shim and snapshot capture
+#[allow(clippy::too_many_arguments)] // call site: mcp-shim
 pub fn connect_or_start(
     suite_home: &Path,
     tool: &str,
@@ -45,9 +45,67 @@ pub fn connect_or_start(
     shim_lease: BorrowedFd<'_>,
     cwd: &Path,
 ) -> io::Result<UnixStream> {
+    let socket =
+        std::path::absolute(suite_home).and_then(|home| prepare_socket_path(&home, tool, version));
+    connect_socket(
+        socket,
+        suite_home,
+        tool,
+        version,
+        backend,
+        env_allowlist,
+        idle_timeout,
+        shim_lease,
+        cwd,
+    )
+}
+
+/// Like [`connect_or_start`], with the socket at `socket` instead of the versioned
+/// path under a suite home. Its directory must already exist, owned by this user
+/// with mode 0700. The hello still names `tool` and `version`.
+#[allow(clippy::too_many_arguments)] // call site: snapshot capture
+pub fn connect_or_start_at(
+    socket: &Path,
+    tool: &str,
+    version: &str,
+    backend: &Path,
+    env_allowlist: &[String],
+    idle_timeout: Duration,
+    shim_lease: BorrowedFd<'_>,
+    cwd: &Path,
+) -> io::Result<UnixStream> {
+    let directory = socket.parent().unwrap_or(Path::new("/"));
+    let prepared = validate_socket_path(socket)
+        .and_then(|()| check_private_directory(directory, effective_uid()))
+        .map(|()| socket.to_path_buf());
+    connect_socket(
+        prepared,
+        directory,
+        tool,
+        version,
+        backend,
+        env_allowlist,
+        idle_timeout,
+        shim_lease,
+        cwd,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_socket(
+    socket: io::Result<std::path::PathBuf>,
+    context: &Path,
+    tool: &str,
+    version: &str,
+    backend: &Path,
+    env_allowlist: &[String],
+    idle_timeout: Duration,
+    shim_lease: BorrowedFd<'_>,
+    cwd: &Path,
+) -> io::Result<UnixStream> {
     let deadline = Instant::now() + START_TIMEOUT;
     let try_shared = || {
-        let path = prepare_socket_path(&std::path::absolute(suite_home)?, tool, version)?;
+        let path = socket?;
         let mut handshake = hello_frame(tool, version, cwd, env_allowlist)?;
         handshake.extend_from_slice(HELLO_PROBE);
         loop {
@@ -94,7 +152,7 @@ pub fn connect_or_start(
         path_error(
             error,
             "connect shared MCP session under",
-            suite_home,
+            context,
             "use the stdio backend or check the shared backend and runtime directory before retrying",
         )
     })
@@ -734,7 +792,30 @@ fn wait_socket(stream: &UnixStream, events: libc::c_short, deadline: Instant) ->
 mod tests {
     use super::*;
     use crate::SocketListener;
-    use std::os::unix::fs::symlink;
+    use std::os::{fd::AsFd, unix::fs::symlink};
+
+    #[test]
+    fn explicit_socket_requires_a_private_directory() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let lease = open_start_lock(&home.path().join("lease")).unwrap();
+        let socket = home.path().join("s.sock");
+        for mode in [0o755, 0o770] {
+            fs::set_permissions(home.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let error = connect_or_start_at(
+                &socket,
+                "fixture",
+                "1.0.0",
+                Path::new("/usr/bin/false"),
+                &[],
+                Duration::from_secs(1),
+                lease.as_fd(),
+                home.path(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            assert!(!home.path().join("s.log").exists());
+        }
+    }
 
     #[test]
     fn startup_failure_kills_wrapper_descendants_and_preserves_private_log() {

@@ -201,6 +201,13 @@ fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
             ));
         }
     }
+    check_private_directory(path, uid)
+}
+
+/// Refuse a runtime directory that is a symlink, not a directory, owned by
+/// another UID or not mode 0700.
+pub(crate) fn check_private_directory(path: &Path, uid: u32) -> io::Result<()> {
+    let inspect_parent = "check ownership and write access on the parent directory, then retry";
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| path_error(error, "inspect runtime directory", path, inspect_parent))?;
     let problem = if metadata.file_type().is_symlink() {

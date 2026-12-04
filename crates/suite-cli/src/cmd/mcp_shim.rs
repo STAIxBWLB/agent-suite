@@ -2,7 +2,7 @@ use super::Context;
 use semver::Version;
 use std::{
     collections::BTreeMap,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::AsFd,
         unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -119,6 +119,23 @@ fn runtime_error(
     format!("{id}: {error}; inspect the installed launcher or review host registration with `asuite sync --tools {id}` before applying changes").into()
 }
 
+/// Socket file name inside a private capture home.
+const CAPTURE_SOCKET: &str = "s.sock";
+/// Bytes of a capture backend's log kept beside a failed snapshot.
+const LOG_TAIL: u64 = 64 * 1024;
+
+/// Copy at most the last [`LOG_TAIL`] bytes of `log`, naming what was left out.
+/// The backend may still be appending, so the read is bounded too.
+fn copy_tail(log: &std::path::Path, out: &mut impl Write) -> std::io::Result<u64> {
+    let mut log = std::fs::File::open(log)?;
+    let skip = log.metadata()?.len().saturating_sub(LOG_TAIL);
+    if skip > 0 {
+        writeln!(out, "[backend log: first {skip} bytes omitted]")?;
+        log.seek(SeekFrom::Start(skip))?;
+    }
+    std::io::copy(&mut log.take(LOG_TAIL), out)
+}
+
 pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
     for (id, version) in versions {
         if let Some(tool) = context.catalog.get(id)
@@ -156,9 +173,11 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                                 homes.len() - 1
                             }
                         };
+                        // A fixed short socket name keeps the path within sockaddr_un
+                        // for any tool ID and version; the hello carries both.
                         // ponytail: a backend left idle by capture exits after one second.
-                        suite_mux::connect_or_start(
-                            homes[index].1.path(),
+                        suite_mux::connect_or_start_at(
+                            &homes[index].1.path().join(CAPTURE_SOCKET),
                             id,
                             &version,
                             &backend.program,
@@ -175,29 +194,25 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                         // log) goes to a private file; stderr gets the summary.
                         let (summary, detail) = error.split_once('\n').unwrap_or((&error, ""));
                         let log = homes.borrow().last().map(|(_, home)| {
-                            home.path()
-                                .join("run/mcp")
-                                .join(id)
-                                .join(format!("{version}.log"))
+                            home.path().join(CAPTURE_SOCKET).with_extension("log")
                         });
-                        let written = (|| -> std::io::Result<u64> {
+                        let written = (|| -> std::io::Result<bool> {
                             let mut file = std::fs::OpenOptions::new()
                                 .write(true)
                                 .create_new(true)
                                 .mode(0o600)
                                 .open(&kept)?;
-                            let mut size = match log.map(std::fs::File::open) {
-                                Some(Ok(mut log)) => std::io::copy(&mut log, &mut file)?,
-                                _ => 0,
-                            };
                             if !detail.is_empty() {
                                 writeln!(file, "{detail}")?;
-                                size += 1;
                             }
-                            Ok(size)
+                            // The diagnostic above stays even if the log copy fails.
+                            let copied = log
+                                .map_or(Ok(0), |log| copy_tail(&log, &mut file))
+                                .unwrap_or(0);
+                            Ok(!detail.is_empty() || copied > 0)
                         })();
                         let kept = match written {
-                            Ok(size) if size > 0 => Some(kept),
+                            Ok(true) => Some(kept),
                             _ => {
                                 let _ = std::fs::remove_file(&kept);
                                 None
@@ -218,5 +233,31 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                 "{id} {version}: MCP snapshot capture failed: {error}; run asuite sync --tools {id} --apply to retry"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOG_TAIL, copy_tail};
+
+    #[test]
+    fn capture_log_copy_keeps_a_bounded_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("s.log");
+        let mut text = vec![b'a'; 10];
+        text.extend(std::iter::repeat_n(b'b', LOG_TAIL as usize));
+        std::fs::write(&log, &text).unwrap();
+        let mut out = Vec::new();
+        copy_tail(&log, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (note, tail) = out.split_once('\n').unwrap();
+        assert_eq!(note, "[backend log: first 10 bytes omitted]");
+        assert_eq!(tail.len() as u64, LOG_TAIL);
+        assert!(tail.bytes().all(|byte| byte == b'b'));
+
+        std::fs::write(&log, "short").unwrap();
+        let mut out = Vec::new();
+        copy_tail(&log, &mut out).unwrap();
+        assert_eq!(out, b"short");
     }
 }

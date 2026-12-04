@@ -438,6 +438,12 @@ impl Session {
                 .map_err(|error| format!("the {method} response is not JSON\n{error}"))?;
             if response.get("id") == Some(&json!(id)) {
                 // A malformed socket envelope must not be recorded.
+                if self.stream.is_some() && response.get("jsonrpc") != Some(&json!("2.0")) {
+                    return Err(format!(
+                        "the socket {method} response is not a JSON-RPC 2.0 envelope\n{response}"
+                    )
+                    .into());
+                }
                 if self.stream.is_some()
                     && response.get("result").is_some()
                     && response.get("error").is_some()
@@ -565,7 +571,18 @@ done
                     .as_object_mut()
                     .and_then(|response| response.remove("_unterminated"))
                     .is_some();
+                // `_jsonrpc` overrides the version; null removes it.
+                let version = response
+                    .as_object_mut()
+                    .and_then(|response| response.remove("_jsonrpc"));
                 response["jsonrpc"] = json!("2.0");
+                match version {
+                    Some(Value::Null) => {
+                        response.as_object_mut().unwrap().remove("jsonrpc");
+                    }
+                    Some(version) => response["jsonrpc"] = version,
+                    None => {}
+                }
                 response["id"] = id;
                 if unterminated {
                     let _ = write!(writer, "{response}");
@@ -684,6 +701,32 @@ done
         assert!(summary.contains("(code not an integer)"), "{error}");
         assert!(!summary.contains("secret-token"), "{error}");
         assert!(detail.contains("secret-token"), "{error}");
+    }
+
+    #[test]
+    fn socket_response_without_jsonrpc_2_fails_socket_capture() {
+        let missing = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "tools/list" {
+                response["_jsonrpc"] = Value::Null;
+            }
+            Some(response)
+        });
+        let wrong = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "tools/list" {
+                response["_jsonrpc"] = json!("1.0");
+            }
+            Some(response)
+        });
+        for (snapshot, error) in [missing, wrong] {
+            assert!(snapshot.socket.is_none());
+            let error = error.unwrap();
+            assert!(
+                error.contains("tools/list response is not a JSON-RPC 2.0 envelope\n"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

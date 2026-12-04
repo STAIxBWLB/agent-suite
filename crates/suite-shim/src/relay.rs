@@ -295,9 +295,12 @@ fn run_inner(
                     }
                 };
                 let response_id = response.get("id").cloned();
-                if let Some(index) = replay
-                    .iter()
-                    .position(|(id, _)| response_id.as_ref() == Some(id))
+                // Only a response envelope answers a replayed request; a
+                // backend request with a colliding id goes to the host.
+                if response.get("method").is_none()
+                    && let Some(index) = replay
+                        .iter()
+                        .position(|(id, _)| response_id.as_ref() == Some(id))
                 {
                     let (_, expected_result) = replay.remove(index).unwrap();
                     if expected_result.is_some()
@@ -1576,6 +1579,15 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 match request["method"].as_str() {
                     Some("initialize") => withheld = Some(id),
                     _ => {
+                        // A server request whose id collides with the
+                        // replayed initialize must still reach the host.
+                        let collide = withheld.clone().unwrap();
+                        writeln!(
+                            writer,
+                            "{}",
+                            json!({"jsonrpc":"2.0","id":collide,"method":"sampling/createMessage","params":{}})
+                        )
+                        .unwrap();
                         write_response(&mut writer, id, json!({"ok":true})).unwrap();
                         if let Some(id) = withheld.take() {
                             write_response(
@@ -1637,12 +1649,18 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        assert!(
+            responses
+                .iter()
+                .any(|frame| frame["method"] == "sampling/createMessage"),
+            "{output}"
+        );
         // The host saw its cached initialize once and the call result; the
         // replayed initialize reply was swallowed.
         assert_eq!(
             responses
                 .iter()
-                .filter(|response| response["id"] == 1)
+                .filter(|response| response["id"] == 1 && response.get("method").is_none())
                 .count(),
             1,
             "{output}"

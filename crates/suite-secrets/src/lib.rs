@@ -1,0 +1,911 @@
+//! Run-time credential store under `<suite home>/secrets`.
+//!
+//! Values live in plain `0600` files. Nothing in this crate puts a value or a
+//! digest of one into an error, a receipt or a report: only [`Secrets::get`]
+//! returns one, to its caller.
+
+pub mod bundle;
+pub mod dotenv;
+pub mod import;
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fmt, fs,
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Largest value `set`, `import` and `restore` accept.
+pub const MAX_VALUE_BYTES: u64 = 1024 * 1024;
+
+/// A validated secret id: one to four `/`-separated segments of `[a-z0-9][a-z0-9._-]*`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Id(String);
+
+impl Id {
+    pub fn parse(text: &str) -> Result<Self> {
+        let segments = text.split('/').collect::<Vec<_>>();
+        if (1..=4).contains(&segments.len())
+            && segments.iter().all(|segment| valid_segment(segment))
+        {
+            return Ok(Self(text.to_owned()));
+        }
+        // The text is not echoed: a value typed where an id belongs must not be printed.
+        Err(
+            "invalid secret id: use one to four segments of [a-z0-9][a-z0-9._-]* separated by /"
+                .into(),
+        )
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+fn valid_segment(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A dotenv file.
+    Env,
+    /// One value; a trailing newline is ignored.
+    Value,
+    /// Opaque bytes.
+    File,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Value => "value",
+            Self::File => "file",
+        }
+    }
+}
+
+impl FromStr for Kind {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        match text {
+            "env" => Ok(Self::Env),
+            "value" => Ok(Self::Value),
+            "file" => Ok(Self::File),
+            _ => Err(format!("unknown kind {text:?}: use env, value or file")),
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Index metadata of one secret. It never holds the value or a digest of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub created: String,
+    pub updated: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+impl Entry {
+    pub fn expired(&self) -> bool {
+        self.expires
+            .as_deref()
+            .is_some_and(|date| today().as_str() > date)
+    }
+}
+
+pub(crate) type Index = BTreeMap<String, Entry>;
+
+/// One row of `list`.
+#[derive(Debug, Serialize)]
+pub struct Listing {
+    pub id: String,
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Bytes on disk, or none when the file is missing.
+    pub size: Option<u64>,
+    pub created: String,
+    pub updated: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    /// `none`, `valid` or `expired`.
+    pub expiry: &'static str,
+}
+
+/// What a write did, or would do without `apply`.
+#[derive(Debug, Serialize)]
+pub struct Change {
+    /// `add`, `replace`, `remove` or `undo`.
+    pub action: &'static str,
+    pub id: String,
+    pub size: u64,
+    pub applied: bool,
+}
+
+/// A doctor finding with the command that repairs it.
+#[derive(Debug, Serialize)]
+pub struct Finding {
+    pub code: &'static str,
+    pub subject: String,
+    pub detail: String,
+    pub repair: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Health {
+    pub entries: usize,
+    pub findings: Vec<Finding>,
+}
+
+pub struct Secrets {
+    root: PathBuf,
+}
+
+impl Secrets {
+    /// The store of the suite home `suite_home`; nothing is created until a write.
+    pub fn new(suite_home: &Path) -> Result<Self> {
+        Ok(Self {
+            root: std::path::absolute(suite_home)?.join("secrets"),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn store_path(&self, id: &Id) -> PathBuf {
+        self.root.join("store").join(id.as_str())
+    }
+
+    fn prev_path(&self, id: &Id) -> PathBuf {
+        self.root.join("prev").join(id.as_str())
+    }
+
+    pub fn list(&self) -> Result<Vec<Listing>> {
+        let index = self.read_index("index.toml")?;
+        index
+            .into_iter()
+            .map(|(id, entry)| {
+                let path = self.store_path(&Id::parse(&id)?);
+                let size = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(path_error("inspect", &path, error)),
+                };
+                let expiry = match (&entry.expires, entry.expired()) {
+                    (None, _) => "none",
+                    (Some(_), false) => "valid",
+                    (Some(_), true) => "expired",
+                };
+                Ok(Listing {
+                    id,
+                    kind: entry.kind,
+                    description: entry.description,
+                    size,
+                    created: entry.created,
+                    updated: entry.updated,
+                    expires: entry.expires,
+                    expiry,
+                })
+            })
+            .collect()
+    }
+
+    /// The absolute path of a present secret, after the same checks as a read.
+    pub fn path(&self, id: &Id) -> Result<PathBuf> {
+        let path = self.store_path(id);
+        self.check_tree(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(format!(
+                "secret {id} does not exist; list ids with `asuite secrets list`"
+            )
+            .into()),
+            Err(error) => Err(path_error("inspect", &path, error)),
+        }
+    }
+
+    /// The secret's kind and bytes.
+    pub fn get(&self, id: &Id) -> Result<(Kind, Vec<u8>)> {
+        let path = self.path(id)?;
+        let kind = self
+            .read_index("index.toml")?
+            .get(id.as_str())
+            .map_or(Kind::File, |entry| entry.kind);
+        Ok((kind, read_private(&path)?))
+    }
+
+    pub fn set(
+        &self,
+        id: &Id,
+        kind: Kind,
+        value: Vec<u8>,
+        description: Option<String>,
+        expires: Option<String>,
+        apply: bool,
+    ) -> Result<Change> {
+        validate_value(kind, &value).map_err(|error| format!("secret {id}: {error}"))?;
+        if let Some(date) = &expires {
+            validate_date(date)?;
+        }
+        let _lock = apply.then(|| self.lock()).transpose()?;
+        let mut index = self.read_index("index.toml")?;
+        let previous = index.get(id.as_str()).cloned();
+        let present = self.exists(id)?;
+        let change = Change {
+            action: if present { "replace" } else { "add" },
+            id: id.to_string(),
+            size: value.len() as u64,
+            applied: apply,
+        };
+        if !apply {
+            return Ok(change);
+        }
+        let now = now();
+        if present {
+            self.retire(id, previous.clone())?;
+        }
+        self.write_secret(id, &value)?;
+        index.insert(
+            id.to_string(),
+            Entry {
+                kind,
+                // A new value keeps the description unless replaced; its expiry is unknown.
+                description: description.or_else(|| {
+                    previous
+                        .as_ref()
+                        .and_then(|entry| entry.description.clone())
+                }),
+                created: previous.map_or_else(|| now.clone(), |entry| entry.created),
+                updated: now,
+                expires,
+            },
+        );
+        self.write_index("index.toml", &index)?;
+        self.receipt("set", &[(id, change.size)])?;
+        Ok(change)
+    }
+
+    pub fn remove(&self, id: &Id, apply: bool) -> Result<Change> {
+        let _lock = apply.then(|| self.lock()).transpose()?;
+        let mut index = self.read_index("index.toml")?;
+        let present = self.exists(id)?;
+        if !present && !index.contains_key(id.as_str()) {
+            return Err(
+                format!("secret {id} does not exist; list ids with `asuite secrets list`").into(),
+            );
+        }
+        let size = if present {
+            fs::symlink_metadata(self.store_path(id))?.len()
+        } else {
+            0
+        };
+        let change = Change {
+            action: "remove",
+            id: id.to_string(),
+            size,
+            applied: apply,
+        };
+        if !apply {
+            return Ok(change);
+        }
+        let entry = index.remove(id.as_str());
+        if present {
+            self.retire(id, entry)?;
+        }
+        self.write_index("index.toml", &index)?;
+        self.receipt("rm", &[(id, size)])?;
+        Ok(change)
+    }
+
+    /// Swap the current and the previous generation of `id`.
+    pub fn undo(&self, id: &Id, apply: bool) -> Result<Change> {
+        let _lock = apply.then(|| self.lock()).transpose()?;
+        let previous = self.prev_path(id);
+        self.check_tree(&previous)?;
+        let size = match fs::symlink_metadata(&previous) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("secret {id} has no previous generation").into());
+            }
+            Err(error) => return Err(path_error("inspect", &previous, error)),
+        };
+        let change = Change {
+            action: "undo",
+            id: id.to_string(),
+            size,
+            applied: apply,
+        };
+        if !apply {
+            return Ok(change);
+        }
+        let current = self.store_path(id);
+        let present = self.exists(id)?;
+        let swap = self
+            .root
+            .join("prev")
+            .join(format!(".undo-{}", std::process::id()));
+        if present {
+            fs::rename(&current, &swap)?;
+        }
+        ensure_parent(&self.root, &current)?;
+        fs::rename(&previous, &current)?;
+        if present {
+            fs::rename(&swap, &previous)?;
+        }
+        let mut index = self.read_index("index.toml")?;
+        let mut prev_index = self.read_index("prev.toml")?;
+        let restored = prev_index.remove(id.as_str());
+        let retired = index.remove(id.as_str());
+        if let Some(entry) = restored {
+            index.insert(id.to_string(), entry);
+        }
+        if let (true, Some(entry)) = (present, retired) {
+            prev_index.insert(id.to_string(), entry);
+        }
+        self.write_index("index.toml", &index)?;
+        self.write_index("prev.toml", &prev_index)?;
+        sync_directory(&self.root)?;
+        self.receipt("undo", &[(id, size)])?;
+        Ok(change)
+    }
+
+    /// Modes, symlinks, index drift, expiry and unclassifiable files.
+    pub fn doctor(&self) -> Result<Health> {
+        let mut findings = Vec::new();
+        for directory in [
+            self.root.clone(),
+            self.root.join("store"),
+            self.root.join("prev"),
+        ] {
+            match inspect_private(&directory, true) {
+                Err(finding) if finding.code != "missing" => findings.push(finding),
+                _ => {}
+            }
+        }
+        if !findings.is_empty() {
+            // Nothing below a refused directory is read.
+            return Ok(Health {
+                entries: 0,
+                findings,
+            });
+        }
+        let index = self.read_index("index.toml")?;
+        let files = self.walk_store()?;
+        for (id, path) in &files {
+            if let Err(finding) = self.inspect_tree(path) {
+                if !findings
+                    .iter()
+                    .any(|known: &Finding| known.subject == finding.subject)
+                {
+                    findings.push(finding);
+                }
+                continue;
+            }
+            if !index.contains_key(id.as_str()) {
+                let name = id.as_str().rsplit('/').next().unwrap_or_default();
+                findings.push(match import::classify(name) {
+                    Some(kind) => Finding {
+                        code: "secret-unindexed",
+                        subject: id.to_string(),
+                        detail: format!("{} has no index entry", path.display()),
+                        repair: format!(
+                            "asuite secrets set {id} --kind {kind} --apply < {}",
+                            shell_quote(path)
+                        ),
+                    },
+                    None => Finding {
+                        code: "secret-unclassifiable",
+                        subject: id.to_string(),
+                        detail: format!(
+                            "{} has no index entry and its name does not look like a credential",
+                            path.display()
+                        ),
+                        repair: format!("asuite secrets rm {id} --apply"),
+                    },
+                });
+            }
+        }
+        for (id, entry) in &index {
+            if !files.iter().any(|(file, _)| file.as_str() == id) {
+                findings.push(Finding {
+                    code: "secret-missing",
+                    subject: id.clone(),
+                    detail: format!("index entry {id} has no file"),
+                    repair: format!("asuite secrets rm {id} --apply"),
+                });
+            } else if entry.expired() {
+                findings.push(Finding {
+                    code: "secret-expired",
+                    subject: id.clone(),
+                    detail: format!(
+                        "{id} expired on {}",
+                        entry.expires.as_deref().unwrap_or_default()
+                    ),
+                    repair: format!("asuite secrets set {id} --kind {} --apply", entry.kind),
+                });
+            }
+        }
+        Ok(Health {
+            entries: index.len(),
+            findings,
+        })
+    }
+
+    /// Every file under `store/` as (id, path); a name that is not a valid id is skipped.
+    pub(crate) fn walk_store(&self) -> Result<Vec<(Id, PathBuf)>> {
+        let mut files = Vec::new();
+        let store = self.root.join("store");
+        let mut pending = vec![store.clone()];
+        while let Some(directory) = pending.pop() {
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(path_error("read", &directory, error)),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let relative = path.strip_prefix(&store)?.to_string_lossy().into_owned();
+                if let Ok(id) = Id::parse(&relative) {
+                    files.push((id, path));
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    pub(crate) fn exists(&self, id: &Id) -> Result<bool> {
+        let path = self.store_path(id);
+        self.check_tree(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(path_error("inspect", &path, error)),
+        }
+    }
+
+    /// Move the current value of `id` to `prev/`, replacing the older generation.
+    pub(crate) fn retire(&self, id: &Id, entry: Option<Entry>) -> Result<()> {
+        let previous = self.prev_path(id);
+        self.check_tree(&previous)?;
+        ensure_parent(&self.root, &previous)?;
+        fs::rename(self.store_path(id), &previous)?;
+        let mut prev_index = self.read_index("prev.toml")?;
+        let now = now();
+        prev_index.insert(
+            id.to_string(),
+            entry.unwrap_or(Entry {
+                kind: Kind::File,
+                description: None,
+                created: now.clone(),
+                updated: now,
+                expires: None,
+            }),
+        );
+        self.write_index("prev.toml", &prev_index)
+    }
+
+    pub(crate) fn write_secret(&self, id: &Id, value: &[u8]) -> Result<()> {
+        let path = self.store_path(id);
+        self.check_tree(&path)?;
+        write_private(&self.root, &path, value)
+    }
+
+    pub(crate) fn read_index(&self, name: &str) -> Result<Index> {
+        let path = self.root.join(name);
+        self.check_tree(&path)?;
+        match read_private(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| format!("{} is not UTF-8", path.display()))?;
+                let index: Index = toml::from_str(&text)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                for id in index.keys() {
+                    Id::parse(id).map_err(|error| format!("{}: {error}", path.display()))?;
+                }
+                Ok(index)
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(Index::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn index_bytes(index: &Index) -> Result<Vec<u8>> {
+        Ok(toml::to_string(index)?.into_bytes())
+    }
+
+    pub(crate) fn write_index(&self, name: &str, index: &Index) -> Result<()> {
+        let path = self.root.join(name);
+        self.check_tree(&path)?;
+        write_private(&self.root, &path, &Self::index_bytes(index)?)
+    }
+
+    /// A kernel-released lock on `secrets/.lock`, held until the file is dropped.
+    pub(crate) fn lock(&self) -> Result<fs::File> {
+        ensure_private_dir(&self.root, &self.root)?;
+        let path = self.root.join(".lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|error| path_error("open lock", &path, error))?;
+        file.lock()
+            .map_err(|error| path_error("lock", &path, error))?;
+        Ok(file)
+    }
+
+    /// Append one receipt naming the command, the ids and their sizes.
+    pub(crate) fn receipt(&self, command: &str, ids: &[(&Id, u64)]) -> Result<()> {
+        let path = self.root.join("receipts.jsonl");
+        self.check_tree(&path)?;
+        let line = serde_json::json!({
+            "at": now(),
+            "command": command,
+            "ids": ids
+                .iter()
+                .map(|(id, size)| serde_json::json!({"id": id.as_str(), "size": size}))
+                .collect::<Vec<_>>(),
+        });
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|error| path_error("open", &path, error))?;
+        writeln!(file, "{line}")?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Refuse a symlink, a foreign owner or group or world access on every
+    /// existing component from `secrets/` down to `path`.
+    pub(crate) fn check_tree(&self, path: &Path) -> Result<()> {
+        self.inspect_tree(path)
+            .map_err(|finding| format!("{}; {}", finding.detail, finding.repair).into())
+    }
+
+    fn inspect_tree(&self, path: &Path) -> std::result::Result<(), Finding> {
+        let relative = path.strip_prefix(&self.root).unwrap_or(Path::new(""));
+        let mut current = self.root.clone();
+        let mut components = vec![None];
+        components.extend(relative.components().map(Some));
+        let last = components.len() - 1;
+        for (position, component) in components.into_iter().enumerate() {
+            if let Some(component) = component {
+                current.push(component);
+            }
+            match inspect_private(&current, position < last) {
+                Ok(()) => {}
+                Err(finding) if finding.code == "missing" => return Ok(()),
+                Err(finding) => return Err(finding),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check one path: `directory` expects a `0700` directory, otherwise a `0600` file.
+fn inspect_private(path: &Path, directory: bool) -> std::result::Result<(), Finding> {
+    let finding = |code, detail: String, repair: String| Finding {
+        code,
+        subject: path.display().to_string(),
+        detail,
+        repair,
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(finding("missing", String::new(), String::new()));
+        }
+        Err(error) => {
+            return Err(finding(
+                "secrets-unreadable",
+                format!("cannot inspect {}: {error}", path.display()),
+                format!("ls -ld {}", shell_quote(path)),
+            ));
+        }
+    };
+    let quoted = shell_quote(path);
+    if metadata.file_type().is_symlink() {
+        return Err(finding(
+            "secrets-symlink",
+            format!("{} is a symlink", path.display()),
+            format!("rm {quoted}  # then set the secret again with asuite secrets set"),
+        ));
+    }
+    if metadata.is_dir() != directory {
+        return Err(finding(
+            "secrets-type",
+            format!(
+                "{} is not a {}",
+                path.display(),
+                if directory {
+                    "directory"
+                } else {
+                    "regular file"
+                }
+            ),
+            format!("mv {quoted} {}", shell_quote(&path.with_extension("aside"))),
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(finding(
+            "secrets-owner",
+            format!("{} is owned by another user", path.display()),
+            format!("chown \"$(id -u)\" {quoted}"),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        let wanted = if directory { "700" } else { "600" };
+        return Err(finding(
+            "secrets-mode",
+            format!(
+                "{} is group or world accessible (mode {mode:o})",
+                path.display()
+            ),
+            format!("chmod {wanted} {quoted}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_value(kind: Kind, value: &[u8]) -> Result<()> {
+    if value.is_empty() {
+        return Err("the value is empty; pass it on standard input".into());
+    }
+    if value.len() as u64 > MAX_VALUE_BYTES {
+        return Err(format!("the value is larger than {MAX_VALUE_BYTES} bytes").into());
+    }
+    match kind {
+        Kind::Env => dotenv::parse(value).map(|_| ()),
+        Kind::Value if value.contains(&0) => Err("a value secret cannot contain NUL".into()),
+        Kind::Value | Kind::File => Ok(()),
+    }
+}
+
+/// The value of a `value` secret without its trailing newline.
+pub fn trim_value(value: &[u8]) -> &[u8] {
+    let value = value.strip_suffix(b"\n").unwrap_or(value);
+    value.strip_suffix(b"\r").unwrap_or(value)
+}
+
+pub(crate) fn validate_date(date: &str) -> Result<()> {
+    let bytes = date.as_bytes();
+    let valid = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(position, byte)| matches!(position, 4 | 7) || byte.is_ascii_digit())
+        && (1..=12).contains(&date[5..7].parse::<u32>().unwrap_or(0))
+        && (1..=31).contains(&date[8..10].parse::<u32>().unwrap_or(0));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("invalid date {date:?}: use YYYY-MM-DD").into())
+    }
+}
+
+/// Read a private file without following a final symlink.
+pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+            if error.kind() == io::ErrorKind::NotFound {
+                Box::new(error)
+            } else {
+                path_error("read", path, error)
+            }
+        })?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Write `bytes` to `path` with mode `0600` through a synced temporary file and
+/// a rename, creating private directories from `root` down.
+pub(crate) fn write_private(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or("a secret path has no parent")?;
+    ensure_private_dir(root, parent)?;
+    let name = path.file_name().ok_or("a secret path has no file name")?;
+    let temporary = parent.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)
+            .map_err(|error| path_error("create", &temporary, error))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path).map_err(|error| path_error("replace", path, error))?;
+        sync_directory(parent)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+fn ensure_parent(root: &Path, path: &Path) -> Result<()> {
+    ensure_private_dir(root, path.parent().ok_or("a secret path has no parent")?)
+}
+
+/// Create every directory from `root` down to `directory` with mode `0700`,
+/// refusing an existing one that is a symlink or not private.
+pub(crate) fn ensure_private_dir(root: &Path, directory: &Path) -> Result<()> {
+    let relative = directory.strip_prefix(root).unwrap_or(Path::new(""));
+    let mut current = root.to_path_buf();
+    let mut steps = vec![current.clone()];
+    for component in relative.components() {
+        current.push(component);
+        steps.push(current.clone());
+    }
+    for step in steps {
+        match fs::DirBuilder::new().mode(0o700).create(&step) {
+            Ok(()) => fs::set_permissions(&step, fs::Permissions::from_mode(0o700))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(path_error("create", &step, error)),
+        }
+        if let Err(finding) = inspect_private(&step, true) {
+            return Err(format!("{}; {}", finding.detail, finding.repair).into());
+        }
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn path_error(
+    operation: &str,
+    path: &Path,
+    error: io::Error,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    format!("{operation} {}: {error}", path.display()).into()
+}
+
+pub fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// The current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// Today's UTC date as `YYYY-MM-DD`.
+pub(crate) fn today() -> String {
+    now()[..10].to_owned()
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (H. Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_follow_the_spec() {
+        for valid in [
+            "a",
+            "services/cloudflare.env",
+            "sites/portal/prod.env",
+            "a/b/c/d",
+        ] {
+            Id::parse(valid).unwrap();
+        }
+        for invalid in [
+            "",
+            "A",
+            "a/b/c/d/e",
+            "../x",
+            "a//b",
+            "/a",
+            "a/",
+            ".env",
+            "a b",
+            "-x",
+        ] {
+            assert!(Id::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn civil_dates_match_known_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(civil_from_days(20_513), (2026, 3, 1));
+        validate_date("2026-12-04").unwrap();
+        assert!(validate_date("2026-13-01").is_err());
+    }
+}

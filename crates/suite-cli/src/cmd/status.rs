@@ -37,8 +37,20 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         &paths.environment(),
         &paths.hub,
     )?;
+    // Status reports the store; it does not fail because of it.
+    let secrets = suite_secrets::Secrets::new(context.store.home())
+        .and_then(|secrets| secrets.doctor())
+        .map_err(|error| error.to_string());
     if json {
-        return write_json(&status);
+        let mut value = serde_json::to_value(&status)?;
+        value["secrets"] = match &secrets {
+            Ok(health) => serde_json::json!({
+                "entries": health.entries,
+                "findings": health.findings.len(),
+            }),
+            Err(error) => serde_json::json!({ "error": error }),
+        };
+        return write_json(&value);
     }
     let (mut human, color) = report();
     human.section("Suite status", None);
@@ -78,5 +90,19 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         }
     }
     doctor::show_findings(&mut human, &status.findings);
+    match &secrets {
+        Ok(health) => human.note(
+            &format!(
+                "Secrets  {} entries  {} findings",
+                health.entries,
+                health.findings.len()
+            ),
+            "value",
+        ),
+        Err(error) => {
+            human.note(&format!("Secrets  unreadable: {error}"), "value");
+            human.note("asuite secrets doctor", "hint");
+        }
+    }
     print_report(&human, color)
 }

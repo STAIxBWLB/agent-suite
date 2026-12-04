@@ -1,0 +1,318 @@
+//! `export` and `restore`: one age-encrypted tar of `store/` and `index.toml`,
+//! to X25519 recipients only.
+
+// age 0.13 deprecates classic X25519 in favor of post-quantum recipients. The
+// spec (#78) fixes X25519 so bundles open with the existing bootstrap identity.
+#![allow(deprecated)]
+
+use crate::{Entry, Id, Index, MAX_VALUE_BYTES, Result, Secrets, read_private};
+use age::x25519;
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    str::FromStr,
+};
+
+#[derive(Debug, Serialize)]
+pub struct Exported {
+    pub ids: usize,
+    pub bytes: u64,
+    pub verified: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Restored {
+    pub id: String,
+    /// `added`, `replaced` or `unchanged`.
+    pub state: &'static str,
+    pub size: u64,
+}
+
+pub fn export(
+    secrets: &Secrets,
+    to: &Path,
+    recipients: &[String],
+    identity: Option<&Path>,
+) -> Result<Exported> {
+    let recipients = recipients
+        .iter()
+        .map(|recipient| {
+            x25519::Recipient::from_str(recipient).map_err(|_| {
+                format!("invalid recipient {recipient:?}: expected an age1 X25519 recipient")
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if recipients.is_empty() {
+        return Err("name at least one --recipient".into());
+    }
+    let identities = identity.map(read_identities).transpose()?;
+    let (archive, ids) = {
+        // Hold the lock so the bundle is one consistent generation.
+        let _lock = secrets.lock()?;
+        let index = secrets.read_index("index.toml")?;
+        let mut files = BTreeMap::new();
+        for (id, path) in secrets.walk_store()? {
+            secrets.check_tree(&path)?;
+            files.insert(id.to_string(), read_private(&path)?);
+        }
+        if let Some(id) = index.keys().find(|id| !files.contains_key(*id)) {
+            return Err(format!(
+                "index entry {id} has no file; run `asuite secrets doctor` before exporting"
+            )
+            .into());
+        }
+        if let Some(id) = files.keys().find(|id| !index.contains_key(*id)) {
+            return Err(format!(
+                "{id} has no index entry; run `asuite secrets doctor` before exporting"
+            )
+            .into());
+        }
+        (
+            archive(&Secrets::index_bytes(&index)?, &files)?,
+            files.len(),
+        )
+    };
+    let encryptor = age::Encryptor::with_recipients(
+        recipients
+            .iter()
+            .map(|recipient| recipient as &dyn age::Recipient),
+    )?;
+    let mut encrypted = Vec::new();
+    let mut writer = encryptor.wrap_output(&mut encrypted)?;
+    writer.write_all(&archive)?;
+    writer.finish()?;
+    if encrypted.is_empty() {
+        return Err("encryption produced an empty bundle".into());
+    }
+    let verified = match &identities {
+        Some(identities) => {
+            if decrypt(&encrypted, identities)? != archive {
+                return Err("the bundle did not decrypt to the exported store".into());
+            }
+            true
+        }
+        None => false,
+    };
+    write_bundle(to, &encrypted)?;
+    Ok(Exported {
+        ids,
+        bytes: encrypted.len() as u64,
+        verified,
+    })
+}
+
+pub fn restore(
+    secrets: &Secrets,
+    file: &Path,
+    identity: &Path,
+    apply: bool,
+) -> Result<Vec<Restored>> {
+    let identities = read_identities(identity)?;
+    let encrypted = fs::read(file).map_err(|error| format!("read {}: {error}", file.display()))?;
+    if encrypted.is_empty() {
+        return Err(format!("{} is empty", file.display()).into());
+    }
+    let (index, files) = unpack(&decrypt(&encrypted, &identities)?)?;
+    let _lock = apply.then(|| secrets.lock()).transpose()?;
+    let mut current = secrets.read_index("index.toml")?;
+    let mut rows = Vec::new();
+    for (id, value) in &files {
+        let parsed = Id::parse(id)?;
+        let present = secrets.exists(&parsed)?;
+        let state = if !present {
+            "added"
+        } else if current.get(id) == index.get(id)
+            && read_private(&secrets.store_path(&parsed))? == *value
+        {
+            "unchanged"
+        } else {
+            "replaced"
+        };
+        rows.push(Restored {
+            id: id.clone(),
+            state,
+            size: value.len() as u64,
+        });
+    }
+    if !apply {
+        return Ok(rows);
+    }
+    let mut receipt = Vec::new();
+    let ids = rows
+        .iter()
+        .map(|row| Id::parse(&row.id))
+        .collect::<Result<Vec<_>>>()?;
+    for (row, id) in rows.iter().zip(&ids) {
+        if row.state == "unchanged" {
+            continue;
+        }
+        if row.state == "replaced" {
+            secrets.retire(id, current.get(id.as_str()).cloned())?;
+        }
+        secrets.write_secret(id, &files[id.as_str()])?;
+        current.insert(id.to_string(), index[id.as_str()].clone());
+        receipt.push((id, row.size));
+    }
+    secrets.write_index("index.toml", &current)?;
+    secrets.receipt("restore", &receipt)?;
+    Ok(rows)
+}
+
+fn archive(index: &[u8], files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut append = |path: &str, bytes: &[u8]| -> Result<()> {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o600);
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, path, bytes)?;
+        Ok(())
+    };
+    append("index.toml", index)?;
+    for (id, value) in files {
+        append(&format!("store/{id}"), value)?;
+    }
+    Ok(builder.into_inner()?)
+}
+
+/// Accept only regular `index.toml` and `store/<id>` entries, each once, and
+/// an index that names exactly the bundled files.
+fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
+    let mut index = None;
+    let mut files = BTreeMap::new();
+    for entry in tar::Archive::new(archive).entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            return Err("the bundle holds an entry that is not a regular file".into());
+        }
+        if entry.size() > MAX_VALUE_BYTES {
+            return Err("the bundle holds an entry larger than 1 MiB".into());
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        if path == "index.toml" && index.is_none() {
+            let text = String::from_utf8(bytes).map_err(|_| "the bundle index is not UTF-8")?;
+            index = Some(
+                toml::from_str::<BTreeMap<String, Entry>>(&text)
+                    .map_err(|error| format!("the bundle index is invalid: {error}"))?,
+            );
+        } else if let Some(id) = path.strip_prefix("store/")
+            && Id::parse(id).is_ok()
+            && !files.contains_key(id)
+        {
+            files.insert(id.to_owned(), bytes);
+        } else {
+            return Err(format!("the bundle holds an unexpected entry {path:?}").into());
+        }
+    }
+    let index = index.ok_or("the bundle has no index.toml")?;
+    if !index.keys().eq(files.keys()) {
+        return Err("the bundle index and its files name different ids".into());
+    }
+    Ok((index, files))
+}
+
+fn decrypt(encrypted: &[u8], identities: &[x25519::Identity]) -> Result<Vec<u8>> {
+    let decryptor = age::Decryptor::new_buffered(encrypted)
+        .map_err(|error| format!("cannot read the bundle: {error}"))?;
+    let mut reader = decryptor
+        .decrypt(
+            identities
+                .iter()
+                .map(|identity| identity as &dyn age::Identity),
+        )
+        .map_err(|error| format!("cannot decrypt the bundle: {error}"))?;
+    let mut plain = Vec::new();
+    // A truncated bundle fails here: the final STREAM chunk is authenticated.
+    reader
+        .read_to_end(&mut plain)
+        .map_err(|error| format!("cannot decrypt the bundle: {error}"))?;
+    Ok(plain)
+}
+
+/// X25519 identities of an age identity file. Errors name the line number only.
+fn read_identities(path: &Path) -> Result<Vec<x25519::Identity>> {
+    let text = String::from_utf8(
+        read_private(path).map_err(|error| format!("read identity {}: {error}", path.display()))?,
+    )
+    .map_err(|_| format!("identity file {} is not UTF-8", path.display()))?;
+    let mut identities = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        identities.push(x25519::Identity::from_str(line).map_err(|_| {
+            format!(
+                "identity file {} line {}: not an X25519 age identity",
+                path.display(),
+                number + 1
+            )
+        })?);
+    }
+    if identities.is_empty() {
+        return Err(format!("identity file {} holds no identity", path.display()).into());
+    }
+    Ok(identities)
+}
+
+/// Write through a synced temporary file in the target directory, then rename.
+fn write_bundle(to: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = match to.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = to.file_name().ok_or("--to needs a file name")?;
+    let temporary = directory.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)
+            .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, to).map_err(|error| format!("write {}: {error}", to.display()))?;
+        fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_refuses_unexpected_entries() {
+        let files = BTreeMap::from([("a/b".to_owned(), b"v".to_vec())]);
+        let index = b"[\"a/b\"]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\n";
+        unpack(&archive(index, &files).unwrap()).unwrap();
+        let extra = BTreeMap::from([("a/c".to_owned(), b"v".to_vec())]);
+        assert!(unpack(&archive(index, &extra).unwrap()).is_err());
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "../escape", &b"x"[..])
+            .unwrap_or(());
+        assert!(unpack(&builder.into_inner().unwrap()).is_err());
+    }
+}

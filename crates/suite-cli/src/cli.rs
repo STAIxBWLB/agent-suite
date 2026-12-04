@@ -6,6 +6,8 @@ mod doctor;
 mod mcp_shim;
 #[path = "cmd/ps.rs"]
 mod ps;
+#[path = "cmd/secrets.rs"]
+mod secrets;
 #[path = "cmd/status.rs"]
 mod status;
 #[path = "cmd/sync.rs"]
@@ -108,6 +110,11 @@ enum Command {
     Doctor {
         #[arg(long)]
         json: bool,
+    },
+    /// Store run-time credentials and pass them to commands.
+    Secrets {
+        #[command(subcommand)]
+        command: secrets::Command,
     },
     /// Show command usage.
     Help,
@@ -243,6 +250,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Status { json } => status::run(&context, json),
         Command::Ps { json } => ps::run(&context, json),
         Command::Doctor { json } => doctor::run(&context, json),
+        Command::Secrets { command } => secrets::run(context.store.home(), command),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }

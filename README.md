@@ -19,6 +19,7 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite status` | Report installed and running versions and host alignment. |
 | `asuite ps` | List family processes by layer, with counts, RSS and endpoints. |
 | `asuite doctor` | Diagnose store and host health and print repair commands. |
+| `asuite secrets` | Store run-time credentials and pass them to commands. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 
@@ -44,6 +45,19 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 `asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. The three commands are read-only. Review any repair command before running it.
 
+## Secrets
+
+`asuite secrets` keeps run-time credentials for agents, jobs, scripts and sites in `<suite home>/secrets/`: one `0600` file per id under `store/`, metadata in `index.toml`, and one previous generation under `prev/`. An id is one to four `/`-separated segments of `[a-z0-9][a-z0-9._-]*`, such as `services/cloudflare.env`. A kind is `env` (dotenv), `value` (one value; a trailing newline is ignored) or `file` (opaque bytes). Every command refuses a symlink, a foreign owner, or group or world access on the store and the secret, naming the path.
+
+- Read: `list [--json]` shows ids, kinds, sizes, dates and expiry; `path <id>` prints the file path; `check <id>...` sets only the exit status; `get <id> [--key NAME]` prints the value.
+- Run: `exec [--env VAR=<id>[#KEY]]... [--env-file <id>]... -- <command> [args]` resolves every reference first, starts nothing when one is missing, and then replaces itself with the command. Use it for scheduled jobs and agent-run commands.
+- Write: `set <id> --kind K [--description T] [--expires DATE]` reads the value from standard input, never from an argument. `rm <id>` moves the value to `prev/`; `undo <id>` swaps the two generations. A write previews by default and changes files only with `--apply`, under a lock, and appends a receipt to `receipts.jsonl` that names the command, the ids and their sizes.
+- Import: `import <dir> [--take GLOB]... [--skip GLOB]...` proposes an id and kind for each file, classifying by name and extension only, and names the reason for each skipped file. `--apply` copies the taken files; the source is never changed.
+- Transfer: `export --to FILE --recipient R... [--identity PATH]` writes one age-encrypted bundle of `store/` and `index.toml` to X25519 recipients, comparing a decrypted copy first when `--identity` is given. `restore FILE --identity PATH` previews ids as added, replaced or unchanged, and `--apply` writes them; an id the bundle lacks stays.
+- `doctor [--json]` reports modes, symlinks, files without an index entry, entries without a file, expired entries and files whose names do not look like credentials, each with a repair command. `asuite status` and `asuite doctor` include its summary line.
+
+No value reaches an error, a receipt, a log or a JSON field, and no MCP tool serves secrets.
+
 ## Release dry run
 
 A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archives in GitHub Actions. The release workflow retains prerelease archives as Actions artifacts. Both macOS targets require the release signing credentials and `APPLE_TEAM_ID` for Developer ID signing, hardened runtime and notarization.
@@ -51,6 +65,7 @@ A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archi
 ## Boundaries
 
 - Machine and OS setup stays in `STAIxBWLB/dotfiles`, which installs only `asuite`.
+- `dot secrets` holds the bootstrap set (SSH key, shell secrets, the age identity); `asuite secrets` holds run-time credentials.
 - The shared skill catalog belongs to `askill`.
 - Each tool keeps its own domain logic and describes itself through `manifest --json`.
 

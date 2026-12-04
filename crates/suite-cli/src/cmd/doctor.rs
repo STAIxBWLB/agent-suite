@@ -11,8 +11,11 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         &paths.environment(),
         &paths.hub,
     )?;
+    let secrets = suite_secrets::Secrets::new(context.store.home())?.doctor()?;
     if json {
-        return write_json(&result);
+        let mut value = serde_json::to_value(&result)?;
+        value["secrets"] = serde_json::to_value(&secrets)?;
+        return write_json(&value);
     }
     let (mut human, color) = report();
     human.section("Doctor", None);
@@ -34,6 +37,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         human.next(command);
     }
     show_findings(&mut human, &result.findings);
+    super::secrets::show_health(&mut human, &secrets);
     print_report(&human, color)
 }
 

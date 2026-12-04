@@ -638,15 +638,26 @@ impl Secrets {
                 Linked::new(&self.store_path(id), &previous)
             })
             .collect::<Result<Vec<_>>>()?;
+        // A removal first moves the live value aside in its own directory, so
+        // a directory that refuses the removal fails before `prev/` changes.
+        let hidden = removing
+            .iter()
+            .map(|id| {
+                let current = self.store_path(id);
+                let aside = current.with_file_name(temporary_name("rm"));
+                fs::rename(&current, &aside)
+                    .map_err(|error| path_error("remove", &current, error))?;
+                Ok(aside)
+            })
+            .collect::<Result<Vec<_>>>()?;
         for link in links {
             link.publish()?;
         }
         for staged in staged_values {
             staged.publish()?;
         }
-        for id in removing {
-            let current = self.store_path(id);
-            fs::remove_file(&current).map_err(|error| path_error("remove", &current, error))?;
+        for aside in hidden {
+            fs::remove_file(&aside).map_err(|error| path_error("remove", &aside, error))?;
         }
         if let Some(staged) = staged_previous {
             staged.publish()?;
@@ -1052,18 +1063,21 @@ pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A short temporary basename, unique in this process, whatever the length
+/// of the destination's own name.
+fn temporary_name(purpose: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(".{purpose}-{}-{serial}", std::process::id())
+}
+
 /// A hard link to `source` under a temporary name beside `path`, removed
 /// unless published.
 struct Linked(Staged);
 
 impl Linked {
     fn new(source: &Path, path: &Path) -> Result<Self> {
-        let name = path.file_name().ok_or("a secret path has no file name")?;
-        let temporary = path.with_file_name(format!(
-            ".{}.link-{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        let temporary = path.with_file_name(temporary_name("link"));
         fs::hard_link(source, &temporary).map_err(|error| path_error("link", &temporary, error))?;
         Ok(Self(Staged {
             temporary,
@@ -1107,12 +1121,7 @@ impl Drop for Staged {
 pub(crate) fn stage_private(root: &Path, path: &Path, bytes: &[u8]) -> Result<Staged> {
     let parent = path.parent().ok_or("a secret path has no parent")?;
     ensure_private_dir(root, parent)?;
-    let name = path.file_name().ok_or("a secret path has no file name")?;
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+    let temporary = parent.join(temporary_name("tmp"));
     // A name create_new refused belongs to someone else and is never removed.
     let mut file = fs::OpenOptions::new()
         .write(true)

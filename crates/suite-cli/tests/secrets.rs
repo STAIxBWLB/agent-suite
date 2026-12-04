@@ -756,6 +756,27 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     assert_eq!(doctor["findings"][0]["code"], "secrets-mode", "{doctor}");
     fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
 
+    // An id whose last segment is 255 bytes fits on disk, so it can be written.
+    let long = format!("long/{}", "x".repeat(255));
+    home.ok(&["set", &long, "--kind", "value", "--apply"], b"long\n");
+    assert_eq!(home.get(&["get", &long]), "long");
+
+    // A live directory that refuses the removal fails rm before prev/ changes.
+    for value in [VALUE_ONE, VALUE_TWO] {
+        home.ok(
+            &["set", "io/rm-token", "--kind", "value", "--apply"],
+            format!("{value}\n").as_bytes(),
+        );
+    }
+    let previous = home.secrets().join("prev/io/rm-token");
+    let kept = fs::read(&previous).unwrap();
+    fs::set_permissions(store.join("io"), fs::Permissions::from_mode(0o500)).unwrap();
+    let output = home.run(&["rm", "io/rm-token", "--apply"], b"", false);
+    fs::set_permissions(store.join("io"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&previous).unwrap(), kept);
+    assert_eq!(home.get(&["get", "io/rm-token"]), VALUE_TWO);
+
     // Every value is staged before any live value changes: a later target in
     // an owner-only read-only directory leaves earlier ones untouched.
     home.ok(&["set", "zz/a.env", "--kind", "env", "--apply"], b"A=1\n");

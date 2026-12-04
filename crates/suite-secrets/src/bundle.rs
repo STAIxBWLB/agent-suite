@@ -267,13 +267,33 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
     let mut index = None;
     let mut files = BTreeMap::new();
     let mut end = 0;
-    for entry in tar::Archive::new(archive).entries()? {
+    // Raw members: the default iterator would consume PAX and GNU link
+    // records silently. Only a GNU long name for the next file is accepted,
+    // which the exporter writes for a path over 100 bytes.
+    let mut long_name: Option<String> = None;
+    for entry in tar::Archive::new(archive).entries()?.raw(true) {
         let mut entry = entry?;
         end = entry.raw_file_position() + entry.size().div_ceil(512) * 512;
-        if entry.header().entry_type() != tar::EntryType::Regular {
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::GNULongName && long_name.is_none() && entry.size() <= 4096 {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            while bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            long_name = Some(
+                String::from_utf8(bytes)
+                    .map_err(|_| "the bundle holds a name that is not UTF-8")?,
+            );
+            continue;
+        }
+        if kind != tar::EntryType::Regular {
             return Err("the bundle holds an entry that is not a regular file".into());
         }
-        let path = entry.path()?.to_string_lossy().into_owned();
+        let path = match long_name.take() {
+            Some(path) => path,
+            None => entry.path()?.to_string_lossy().into_owned(),
+        };
         let limit = if path == "index.toml" {
             MAX_INDEX_BYTES
         } else {
@@ -295,6 +315,9 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
         } else {
             return Err(format!("the bundle holds an unexpected entry {path:?}").into());
         }
+    }
+    if long_name.is_some() {
+        return Err("the bundle ends with a name record and no file".into());
     }
     // The iterator also stops at a bare EOF; require the two zero end blocks.
     let rest = usize::try_from(end)
@@ -420,6 +443,28 @@ mod tests {
             .append_data(&mut header, "../escape", &b"x"[..])
             .unwrap_or(());
         assert!(unpack(&builder.into_inner().unwrap()).is_err());
+    }
+
+    #[test]
+    fn unpack_reads_long_names_and_refuses_other_records() {
+        let id = format!("a/{}", "b".repeat(200));
+        let files = BTreeMap::from([(id.clone(), b"v".to_vec())]);
+        let index = format!("[\"{id}\"]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\n");
+        let (_, unpacked) = unpack(&archive(index.as_bytes(), &files).unwrap()).unwrap();
+        assert!(unpacked.contains_key(&id));
+        // A PAX record before a valid member is refused.
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("comment", &b"x"[..])])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(index.len() as u64);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "index.toml", index.as_bytes())
+            .unwrap();
+        let error = unpack(&builder.into_inner().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 
     #[test]

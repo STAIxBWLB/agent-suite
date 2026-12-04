@@ -53,8 +53,9 @@ pub(super) enum Command {
     /// Store the value read from standard input.
     Set {
         id: String,
+        /// env, value or file. Parsed here, not by clap, which would echo it.
         #[arg(long)]
-        kind: Kind,
+        kind: String,
         #[arg(long)]
         description: Option<String>,
         #[arg(long, value_name = "YYYY-MM-DD")]
@@ -123,8 +124,12 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Check { ids } => {
-            for id in ids {
-                secrets.get(&Id::parse(&id)?)?;
+            // The answer is the exit status alone.
+            let present = ids
+                .iter()
+                .all(|id| Id::parse(id).is_ok_and(|id| secrets.get(&id).is_ok()));
+            if !present {
+                process::exit(1);
             }
             Ok(())
         }
@@ -150,6 +155,7 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
                         .into(),
                 );
             }
+            let kind = kind.parse::<Kind>()?;
             let mut value = Vec::new();
             io::stdin()
                 .lock()

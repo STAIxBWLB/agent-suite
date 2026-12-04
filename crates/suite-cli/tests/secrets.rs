@@ -138,8 +138,11 @@ impl Home {
         }
         for (source, bytes) in sources {
             let bytes = String::from_utf8_lossy(&bytes);
-            for value in VALUES {
-                assert!(!bytes.contains(value), "{value} leaked into {source}");
+            for (number, value) in VALUES.iter().enumerate() {
+                assert!(
+                    !bytes.contains(value),
+                    "fixture value {number} leaked into {source}"
+                );
             }
         }
     }
@@ -779,6 +782,14 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     let error = home.fails(&["list"]);
     assert!(error.contains("invalid index at line"), "{error}");
     fs::write(&index, saved).unwrap();
+
+    // check answers with its exit status alone.
+    let output = home.run(&["check", "io/bot-token", "io/absent"], b"", false);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+
+    // A value pasted into --kind is not echoed (the output scan covers stderr).
+    home.fails(&["set", "io/x", "--kind", VALUE_TWO]);
 
     // An empty index still refuses a symlinked store.
     let mut empty = Home::new();

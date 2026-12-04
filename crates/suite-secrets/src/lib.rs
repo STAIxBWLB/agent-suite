@@ -95,7 +95,8 @@ impl FromStr for Kind {
             "env" => Ok(Self::Env),
             "value" => Ok(Self::Value),
             "file" => Ok(Self::File),
-            _ => Err(format!("unknown kind {text:?}: use env, value or file")),
+            // The text is never echoed: it may be a value pasted into the wrong place.
+            _ => Err("unknown kind: use env, value or file".to_owned()),
         }
     }
 }
@@ -280,10 +281,6 @@ impl Secrets {
             return Ok(change);
         }
         let now = now();
-        if present {
-            self.retire(id, previous.clone())?;
-        }
-        self.write_secret(id, &value)?;
         index.insert(
             id.to_string(),
             Entry {
@@ -294,11 +291,23 @@ impl Secrets {
                         .as_ref()
                         .and_then(|entry| entry.description.clone())
                 }),
-                created: previous.map_or_else(|| now.clone(), |entry| entry.created),
+                created: previous
+                    .as_ref()
+                    .map_or_else(|| now.clone(), |entry| entry.created.clone()),
                 updated: now,
                 expires,
             },
         );
+        let retiring = if present {
+            vec![(id, previous)]
+        } else {
+            Vec::new()
+        };
+        self.check_index_room(&index, &retiring)?;
+        for (id, previous) in retiring {
+            self.retire(id, previous)?;
+        }
+        self.write_secret(id, &value)?;
         self.write_index("index.toml", &index)?;
         self.receipt("set", &[(id, change.size)])?;
         Ok(change)
@@ -354,6 +363,7 @@ impl Secrets {
             }
             Err(error) => return Err(path_error("inspect", &previous, error)),
         };
+        let present = self.exists(id)?;
         let change = Change {
             action: "undo",
             id: id.to_string(),
@@ -364,7 +374,6 @@ impl Secrets {
             return Ok(change);
         }
         let current = self.store_path(id);
-        let present = self.exists(id)?;
         let swap = self
             .root
             .join("prev")
@@ -395,13 +404,19 @@ impl Secrets {
     /// Modes, symlinks, index drift, expiry and unclassifiable files.
     pub fn doctor(&self) -> Result<Health> {
         let mut findings = Vec::new();
+        // Children of a refused root are never inspected: that would traverse it.
         for directory in [
             self.root.clone(),
             self.root.join("store"),
             self.root.join("prev"),
         ] {
             match inspect_private(&directory, true) {
-                Err(finding) if finding.code != "missing" => findings.push(finding),
+                Err(finding) if finding.code != "missing" => {
+                    findings.push(finding);
+                    if directory == self.root {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
@@ -564,18 +579,30 @@ impl Secrets {
         fs::hard_link(self.store_path(id), &staged)
             .map_err(|error| path_error("link", &staged, error))?;
         fs::rename(&staged, &previous)?;
-        let now = now();
-        prev_index.insert(
-            id.to_string(),
-            entry.unwrap_or(Entry {
-                kind: Kind::File,
-                description: None,
-                created: now.clone(),
-                updated: now,
-                expires: None,
-            }),
-        );
+        prev_index.insert(id.to_string(), retired_entry(entry));
         self.write_index("prev.toml", &prev_index)
+    }
+
+    /// Refuse a write whose current index, or previous index after retiring
+    /// `retiring`, would exceed the bound, before any file moves.
+    pub(crate) fn check_index_room(
+        &self,
+        current: &Index,
+        retiring: &[(&Id, Option<Entry>)],
+    ) -> Result<()> {
+        let mut previous = self.read_index("prev.toml")?;
+        for (id, entry) in retiring {
+            previous.insert(id.to_string(), retired_entry(entry.clone()));
+        }
+        for (name, index) in [("index.toml", current), ("prev.toml", &previous)] {
+            if Self::index_bytes(index)?.len() as u64 > MAX_INDEX_BYTES {
+                return Err(format!(
+                    "{name} would exceed {MAX_INDEX_BYTES} bytes; remove unused secrets or shorten descriptions"
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     /// Refuse an unsafe `secrets/`, `store/` or `prev/` whether or not an
@@ -748,6 +775,20 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+/// The previous-generation entry of a value that had none in the index.
+fn retired_entry(entry: Option<Entry>) -> Entry {
+    entry.unwrap_or_else(|| {
+        let now = now();
+        Entry {
+            kind: Kind::File,
+            description: None,
+            created: now.clone(),
+            updated: now,
+            expires: None,
+        }
+    })
 }
 
 /// Parse an index; an error names the line only, since the parser's own
@@ -1042,6 +1083,32 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_room_is_checked_for_both_indexes() {
+        let home = tempfile::tempdir().unwrap();
+        let secrets = Secrets::new(home.path()).unwrap();
+        let id = Id::parse("a/b").unwrap();
+        let entry = |description: Option<String>| Entry {
+            kind: Kind::Value,
+            description,
+            created: "x".into(),
+            updated: "x".into(),
+            expires: None,
+        };
+        let large = Some("d".repeat(MAX_INDEX_BYTES as usize));
+        let small = Index::from([(id.to_string(), entry(None))]);
+        secrets.check_index_room(&small, &[(&id, None)]).unwrap();
+        let big = Index::from([(id.to_string(), entry(large.clone()))]);
+        assert!(secrets.check_index_room(&big, &[]).is_err());
+        let error = secrets
+            .check_index_room(&small, &[(&id, Some(entry(large)))])
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("prev.toml would exceed"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn ids_follow_the_spec() {

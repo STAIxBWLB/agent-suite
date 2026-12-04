@@ -191,15 +191,25 @@ pub fn restore(
         .iter()
         .map(|row| Id::parse(&row.id))
         .collect::<Result<Vec<_>>>()?;
-    for (row, id) in rows.iter().zip(&ids) {
-        if row.state == "unchanged" {
-            continue;
-        }
+    let mut retiring = Vec::new();
+    let changed = rows
+        .iter()
+        .zip(&ids)
+        .filter(|(row, _)| row.state != "unchanged")
+        .collect::<Vec<_>>();
+    for (row, id) in &changed {
         if row.state == "replaced" {
-            secrets.retire(id, current.get(id.as_str()).cloned())?;
+            retiring.push((*id, current.get(id.as_str()).cloned()));
         }
-        secrets.write_secret(id, &files[id.as_str()])?;
         current.insert(id.to_string(), index[id.as_str()].clone());
+    }
+    // Every index is checked before any file moves.
+    secrets.check_index_room(&current, &retiring)?;
+    for (id, previous) in retiring {
+        secrets.retire(id, previous)?;
+    }
+    for (row, id) in changed {
+        secrets.write_secret(id, &files[id.as_str()])?;
         receipt.push((id, row.size));
     }
     secrets.write_index("index.toml", &current)?;
@@ -357,25 +367,27 @@ fn write_bundle(to: &Path, bytes: &[u8]) -> Result<()> {
         name.to_string_lossy(),
         std::process::id()
     ));
-    let written = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    // A name create_new refused belongs to someone else and is never removed.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    let staged = (|| -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, to).map_err(|error| format!("write {}: {error}", to.display()))?;
-        fs::File::open(directory)?.sync_all()?;
         Ok(())
     })();
-    if written.is_err() {
+    if staged.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    written
+    staged?;
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]

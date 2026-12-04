@@ -207,13 +207,12 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
     secrets.preflight()?;
     secrets.check_writable(&values.iter().map(|(id, _, _)| id).collect::<Vec<_>>())?;
     let now = crate::now();
-    let mut receipt = Vec::new();
-    for (id, kind, value) in &values {
+    let mut retiring = Vec::new();
+    for (id, kind, _) in &values {
         let previous = index.get(id.as_str()).cloned();
         if secrets.exists(id)? {
-            secrets.retire(id, previous.clone())?;
+            retiring.push((id, previous.clone()));
         }
-        secrets.write_secret(id, value)?;
         index.insert(
             id.to_string(),
             crate::Entry {
@@ -226,6 +225,15 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
                 expires: None,
             },
         );
+    }
+    // Every index is checked before any file moves.
+    secrets.check_index_room(&index, &retiring)?;
+    for (id, previous) in retiring {
+        secrets.retire(id, previous)?;
+    }
+    let mut receipt = Vec::new();
+    for (id, _, value) in &values {
+        secrets.write_secret(id, value)?;
         receipt.push((id, value.len() as u64));
     }
     secrets.write_index("index.toml", &index)?;

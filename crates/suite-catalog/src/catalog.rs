@@ -29,6 +29,7 @@ pub struct Tool {
     pub id: String,
     pub kind: Kind,
     pub source: String,
+    /// Minimum version for implicit installs and updates.
     pub pin: Option<Version>,
     pub binaries: Vec<String>,
     pub mcp: Option<Mcp>,

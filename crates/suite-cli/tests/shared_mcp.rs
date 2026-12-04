@@ -105,11 +105,20 @@ mcp = { server = "long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
         stage(&suite, "plain-fixture", VERSION, false);
         stage(&suite, LONG_ID, VERSION, true);
     }
+    let lookup = temp.join("lookup");
+    fs::create_dir(&lookup).unwrap();
+    let curl = lookup.join("curl");
+    fs::write(&curl, "#!/bin/sh\nexit 22\n").unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let fixture_path = std::env::join_paths(
+        std::iter::once(lookup).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
     let command = |program: &str| {
         let mut command = Command::new(program);
         command
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("PATH", &fixture_path)
             .env("HOME", &home)
             .env("AGENT_SUITE_HOME", &suite)
             .env("AGENTHUB_HOME", &hub);

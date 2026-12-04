@@ -23,10 +23,9 @@ suite-mux = { path = "../suite-mux" }
 suite-secrets = { path = "../suite-secrets" }
 suite-shim = { path = "../suite-shim" }
 suite-supervisor = { path = "../suite-supervisor" }
+tempfile = "3"
 
 
 [dev-dependencies]
 age = { version = "0.13", default-features = false, features = ["legacy"] }
 toml = "0.9"
-
-tempfile = "3"

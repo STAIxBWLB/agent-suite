@@ -34,8 +34,14 @@ def reply(request, context):
             "cacheScope": "private",
             "_meta": {STAT + "serverInfo": INFO},
         }
+    elif method == "tools/list" and context["shared"] and os.environ.get("ASUITE_FIXTURE_SOCKET_TOOLS_ERROR"):
+        return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": "fixture"}}
     elif method == "tools/list":
-        result = {"tools": [{"name": "context", "inputSchema": {"type": "object"}}]}
+        # Like vmem, the socket serves a schema that differs from stdio.
+        transport = "socket" if context["shared"] else "stdio"
+        if context["shared"] and os.environ.get("ASUITE_FIXTURE_PER_PROCESS"):
+            transport += f"-{os.getpid()}"
+        result = {"tools": [{"name": "context", "description": transport, "inputSchema": {"type": "object"}}]}
     elif method == "skills/list":
         result = {"skills": []}
     elif method in ("resources/list", "resources/templates/list"):
@@ -84,7 +90,7 @@ class Session(socketserver.StreamRequestHandler):
             return
         hello = json.loads(raw)
         assert set(hello) == {"v", "tool", "version", "cwd", "env", "pid"}
-        assert hello["v"] == 1 and hello["tool"] == "shared-fixture" and hello["version"] == INFO["version"]
+        assert hello["v"] == 1 and hello["tool"] == "FIXTURE_TOOL_ID" and hello["version"] == INFO["version"]
         assert Path(hello["cwd"]).is_absolute()
         assert isinstance(hello["env"], dict) and all(type(value) is str for value in hello["env"].values())
         assert type(hello["pid"]) is int and hello["pid"] > 0
@@ -139,6 +145,8 @@ def main():
         env = {key: os.environ[key] for key in ["FIXTURE"] if key in os.environ}
         exchange(sys.stdin.buffer, sys.stdout.buffer, dict(cwd=os.getcwd(), env=env, pid=os.getpid(), shared=False, version=INFO["version"]))
         return
+    if os.environ.get("ASUITE_FIXTURE_NO_LISTEN"):
+        sys.exit("fixture: socket listener disabled")
     assert args.idle_exit_ms is not None and args.idle_exit_ms > 0
     server = Server(args.listen, args.idle_exit_ms / 1000)
     try:

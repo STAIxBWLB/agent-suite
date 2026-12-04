@@ -13,6 +13,11 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Snapshot {
     pub lazy: bool,
+    /// The handshake over the shared socket, which may differ from stdio.
+    /// Hosts are always answered from the stdio handshake; this only verifies
+    /// shared sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<Box<Snapshot>>,
     #[serde(default)]
     pub initialize: std::collections::BTreeMap<String, InitializeSnapshot>,
     #[serde(default)]
@@ -42,7 +47,7 @@ pub struct Backend {
     pub args: Vec<OsString>,
 }
 
-pub use capture::capture;
+pub use capture::{Connector, capture};
 
 pub fn run(
     backend: &Backend,

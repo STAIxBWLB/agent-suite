@@ -10,7 +10,10 @@ use std::{
     ffi::OsString,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::{DirBuilderExt, PermissionsExt},
+    },
     path::PathBuf,
 };
 use suite_shim::{Backend, Snapshot};
@@ -29,6 +32,15 @@ pub fn stale_path(store: &Store, tool: &str, version: &Version) -> PathBuf {
         .join("snapshots")
         .join(tool)
         .join(format!("{version}.stale"))
+}
+
+/// Where a failed shared capture keeps its private backend log.
+pub fn capture_log_path(store: &Store, tool: &str, version: &Version) -> PathBuf {
+    store
+        .home()
+        .join("snapshots")
+        .join(tool)
+        .join(format!("{version}.capture.log"))
 }
 
 pub fn mark_stale(store: &Store, tool: &str, version: &Version, detail: &str) -> Result<()> {
@@ -118,18 +130,26 @@ pub fn load(store: &Store, tool: &str, version: &Version) -> Result<Option<Snaps
         .map_err(|error| format!("parse snapshot {}: {error}", path.display()).into())
 }
 
-pub fn ensure(store: &Store, tool: &Tool, version: &Version) -> Result<()> {
+/// Capture a missing or stale snapshot. `capture` receives the backend, the
+/// shared environment allowlist when the installed manifest is shared, and the lease.
+pub fn ensure(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+    capture: impl FnOnce(&Backend, Option<&[String]>, BorrowedFd<'_>) -> Result<Snapshot>,
+) -> Result<()> {
     let locked = store.lock()?;
     let receipt = store.read_receipt(&tool.id, version)?;
-    let mcp = receipt
+    let declares_mcp = receipt
         .manifest
         .as_ref()
         .and_then(|manifest| manifest.mcp.as_ref())
-        .or(tool.mcp.as_ref());
-    let Some(mcp) = mcp else {
+        .or(tool.mcp.as_ref())
+        .is_some();
+    if !declares_mcp {
         return Ok(());
-    };
-    let _lease = process::lease(&locked, &tool.id, version)?;
+    }
+    let lease = process::lease(&locked, &tool.id, version)?;
     drop(locked);
     let snapshot_file = snapshot_path(store, &tool.id, version);
     let directory = snapshot_file
@@ -156,12 +176,24 @@ pub fn ensure(store: &Store, tool: &Tool, version: &Version) -> Result<()> {
             return Err(format!("claim stale marker {}: {error}", marker.display()).into());
         }
     };
-    if !had_stale_marker && matches!(load(store, &tool.id, version), Ok(Some(_))) {
+    // Same transport rule as `mcp-shim`: shared only when the installed manifest says so.
+    // Classify from the installed manifest so a launcher error cannot hide a
+    // missing socket handshake; resolve errors flow through `result` so a
+    // claimed stale marker is restored.
+    let shared = receipt
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.mcp.as_ref())
+        .is_some_and(|mcp| mcp.shared);
+    // A shared tool's snapshot without a socket handshake stays eligible for recapture.
+    if !had_stale_marker
+        && matches!(load(store, &tool.id, version), Ok(Some(snapshot)) if !shared || snapshot.socket.is_some())
+    {
         return Ok(());
     }
     let result = (|| {
-        let backend = backend_for(store, tool, version, &receipt, mcp)?;
-        let snapshot = suite_shim::capture(&backend)?;
+        let (backend, shared_env) = backend(store, tool, version)?;
+        let snapshot = capture(&backend, shared_env.as_deref(), lease.as_fd())?;
         let bytes = serde_json::to_vec(&snapshot)?;
         let temporary = tempfile::Builder::new()
             .prefix(".snapshot-")

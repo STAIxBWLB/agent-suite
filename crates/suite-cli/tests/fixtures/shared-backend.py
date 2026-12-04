@@ -90,7 +90,7 @@ class Session(socketserver.StreamRequestHandler):
             return
         hello = json.loads(raw)
         assert set(hello) == {"v", "tool", "version", "cwd", "env", "pid"}
-        assert hello["v"] == 1 and hello["tool"] == "shared-fixture" and hello["version"] == INFO["version"]
+        assert hello["v"] == 1 and hello["tool"] == "FIXTURE_TOOL_ID" and hello["version"] == INFO["version"]
         assert Path(hello["cwd"]).is_absolute()
         assert isinstance(hello["env"], dict) and all(type(value) is str for value in hello["env"].values())
         assert type(hello["pid"]) is int and hello["pid"] > 0

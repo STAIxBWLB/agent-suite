@@ -75,9 +75,17 @@ pub fn connect_or_start_at(
     cwd: &Path,
 ) -> io::Result<UnixStream> {
     let directory = socket.parent().unwrap_or(Path::new("/"));
-    let prepared = validate_socket_path(socket)
-        .and_then(|()| check_private_directory(directory, effective_uid()))
-        .map(|()| socket.to_path_buf());
+    // The backend runs in another directory, so a relative path would differ there.
+    let prepared = (if socket.is_absolute() {
+        validate_socket_path(socket)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("socket path {} is not absolute", socket.display()),
+        ))
+    })
+    .and_then(|()| check_private_directory(directory, effective_uid()))
+    .map(|()| socket.to_path_buf());
     connect_socket(
         prepared,
         directory,
@@ -815,6 +823,19 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
             assert!(!home.path().join("s.log").exists());
         }
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let error = connect_or_start_at(
+            Path::new("s.sock"),
+            "fixture",
+            "1.0.0",
+            Path::new("/usr/bin/false"),
+            &[],
+            Duration::from_secs(1),
+            lease.as_fd(),
+            home.path(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     }
 
     #[test]

@@ -603,8 +603,10 @@ fn replay_handshake(
         if let Some(id) = id {
             let result = match socket {
                 None => expected.and_then(|expected| expected.get("result").cloned()),
-                Some(socket) => socket
-                    .zip(request.as_ref())
+                // Like stdio, verify only what was served from cache or probed;
+                // a live answer already came from the backend.
+                Some(socket) => expected
+                    .and(socket.zip(request.as_ref()))
                     .and_then(|(socket, request)| {
                         snapshot_response(socket, request, &mut socket_era)
                     })
@@ -1329,6 +1331,49 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         assert!(!output.contains("socket-only"), "{output}");
         assert_eq!(shared_replay(None, true).0, 0);
         assert_eq!(shared_replay(Some(snapshot()), true).0, 1);
+    }
+
+    #[test]
+    fn shared_replay_leaves_live_answers_unverified() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (shared, _reader) = crate::shared::SharedBackend::start(client).unwrap();
+        let mut child = RunningBackend::Shared(shared);
+        let mut captured = snapshot();
+        captured.socket = Some(Box::new(snapshot()));
+        let frame = |id: u64| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{}}}}}}"#)
+                .into_bytes()
+        };
+        let recorded = [
+            RecordedRequest {
+                frame: frame(1),
+                expected: None,
+            },
+            RecordedRequest {
+                frame: frame(2),
+                expected: Some(json!({})),
+            },
+        ];
+        let mut replay = VecDeque::new();
+        replay_handshake(
+            &mut child,
+            &recorded,
+            &mut replay,
+            Some(&captured),
+            Some(&Era::Initialize("2025-03-26".into())),
+            None,
+        )
+        .unwrap();
+        let expected = |id: u64| {
+            replay
+                .iter()
+                .find(|(key, _)| *key == json!(id))
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(expected(1), None);
+        assert!(expected(2).is_some());
     }
 
     #[test]

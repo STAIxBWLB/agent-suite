@@ -13,6 +13,8 @@ use suite_catalog::{
 };
 
 const VERSION: &str = "1.0.0";
+/// 70 bytes: the socket path the capture once derived from it exceeded sockaddr_un.
+const LONG_ID: &str = "long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 const FIXTURE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn checked(output: Output) -> Output {
@@ -40,7 +42,8 @@ fn stage(suite: &Path, id: &str, version: &str, shared: bool) {
         .install_staged(tool, &version, |root| {
             let program = root.join("server.py");
             let source = include_str!("fixtures/shared-backend.py")
-                .replace("FIXTURE_PACKAGE_VERSION", &version.to_string());
+                .replace("FIXTURE_PACKAGE_VERSION", &version.to_string())
+                .replace("FIXTURE_TOOL_ID", id);
             fs::write(&program, source)?;
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
             Ok(StagedPackage {
@@ -84,6 +87,14 @@ source = "fixture/plain-fixture"
 pin = "1.0.0"
 binaries = ["plain-fixture"]
 mcp = { server = "plain-fixture" }
+
+[[tools]]
+id = "long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+kind = "release"
+source = "fixture/long-fixture"
+pin = "1.0.0"
+binaries = ["long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+mcp = { server = "long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
 "#,
     )
     .unwrap();
@@ -92,6 +103,7 @@ mcp = { server = "plain-fixture" }
         stage(&suite, "shared-fixture", "2.0.0", true);
     } else {
         stage(&suite, "plain-fixture", VERSION, false);
+        stage(&suite, LONG_ID, VERSION, true);
     }
     let command = |program: &str| {
         let mut command = Command::new(program);
@@ -202,6 +214,22 @@ mcp = { server = "plain-fixture" }
             assert!(recaptured["socket"].is_object(), "{recaptured}");
             assert!(!kept.exists());
         }
+        // Capture uses a short private socket, so a long tool ID still records `socket`.
+        checked(command(binary).args(["install", LONG_ID]).output().unwrap());
+        let mut long = command(binary);
+        long.args(["sync", "--tools", LONG_ID, "--apply"]);
+        let long = checked(long.output().unwrap());
+        let snapshot: serde_json::Value = serde_json::from_slice(
+            &fs::read(suite.join(format!("snapshots/{LONG_ID}/{VERSION}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            snapshot["socket"].is_object(),
+            "{snapshot}\n{}\n{}",
+            String::from_utf8_lossy(&long.stderr),
+            fs::read_to_string(suite.join(format!("snapshots/{LONG_ID}/{VERSION}.capture.log")))
+                .unwrap_or_default()
+        );
         // A claimed stale marker survives a capture whose launcher cannot be resolved.
         let marker = snapshots.join(format!("{VERSION}.stale"));
         fs::write(&marker, "handshake result differs").unwrap();

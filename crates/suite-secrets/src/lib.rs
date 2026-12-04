@@ -306,10 +306,11 @@ impl Secrets {
             Vec::new()
         };
         self.check_index_room(&index, &retiring)?;
+        let staged = self.stage_secret(id, &value)?;
         for (id, previous) in retiring {
             self.retire(id, previous)?;
         }
-        self.write_secret(id, &value)?;
+        staged.publish()?;
         self.write_index("index.toml", &index)?;
         self.receipt("set", &[(id, change.size)])?;
         Ok(change)
@@ -389,17 +390,16 @@ impl Secrets {
         fits("index.toml", &index)?;
         fits("prev.toml", &prev_index)?;
         let current = self.store_path(id);
-        let swap = self
-            .root
-            .join("prev")
-            .join(format!(".undo-{}", std::process::id()));
-        if present {
-            fs::rename(&current, &swap)?;
-        }
         ensure_parent(&self.root, &current)?;
-        fs::rename(&previous, &current)?;
         if present {
-            fs::rename(&swap, &previous)?;
+            // Link both generations under temporary names first; the live path
+            // keeps a value at every step and a failed link changes nothing.
+            let to_current = Linked::new(&previous, &current)?;
+            let to_previous = Linked::new(&current, &previous)?;
+            to_current.publish()?;
+            to_previous.publish()?;
+        } else {
+            fs::rename(&previous, &current)?;
         }
         self.write_index("index.toml", &index)?;
         self.write_index("prev.toml", &prev_index)?;
@@ -436,6 +436,11 @@ impl Secrets {
         }
         let index = self.read_index("index.toml")?;
         let (files, unsafe_entries) = self.walk_store()?;
+        // An entry below a directory that was not read is not known to be missing.
+        let unread = unsafe_entries
+            .iter()
+            .map(|finding| PathBuf::from(&finding.subject))
+            .collect::<Vec<_>>();
         findings.extend(unsafe_entries);
         for (id, path) in &files {
             if let Err(finding) = self.inspect_tree(path) {
@@ -486,6 +491,10 @@ impl Secrets {
             }
         }
         for (id, entry) in &index {
+            let path = self.root.join("store").join(id);
+            if unread.iter().any(|directory| path.starts_with(directory)) {
+                continue;
+            }
             if !files.iter().any(|(file, _)| file.as_str() == id) {
                 findings.push(Finding {
                     code: "secret-missing",
@@ -676,10 +685,11 @@ impl Secrets {
         }
     }
 
-    pub(crate) fn write_secret(&self, id: &Id, value: &[u8]) -> Result<()> {
+    /// Stage a new value of `id`; the live value changes only on `publish`.
+    pub(crate) fn stage_secret(&self, id: &Id, value: &[u8]) -> Result<Staged> {
         let path = self.store_path(id);
         self.check_tree(&path)?;
-        write_private(&self.root, &path, value)
+        stage_private(&self.root, &path, value)
     }
 
     pub(crate) fn read_index(&self, name: &str) -> Result<Index> {
@@ -1008,6 +1018,62 @@ pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
 /// Write `bytes` to `path` with mode `0600` through a synced temporary file and
 /// a rename, creating private directories from `root` down.
 pub(crate) fn write_private(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    stage_private(root, path, bytes)?.publish()
+}
+
+/// A hard link to `source` under a temporary name beside `path`, removed
+/// unless published.
+struct Linked(Staged);
+
+impl Linked {
+    fn new(source: &Path, path: &Path) -> Result<Self> {
+        let name = path.file_name().ok_or("a secret path has no file name")?;
+        let temporary = path.with_file_name(format!(
+            ".{}.link-{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        fs::hard_link(source, &temporary).map_err(|error| path_error("link", &temporary, error))?;
+        Ok(Self(Staged {
+            temporary,
+            path: path.to_path_buf(),
+            published: false,
+        }))
+    }
+
+    fn publish(self) -> Result<()> {
+        self.0.publish()
+    }
+}
+
+/// A synced temporary file beside its destination, removed unless published.
+pub(crate) struct Staged {
+    temporary: PathBuf,
+    path: PathBuf,
+    published: bool,
+}
+
+impl Staged {
+    /// Rename the staged file over its destination.
+    pub(crate) fn publish(mut self) -> Result<()> {
+        fs::rename(&self.temporary, &self.path)
+            .map_err(|error| path_error("replace", &self.path, error))?;
+        self.published = true;
+        sync_directory(self.path.parent().ok_or("a secret path has no parent")?)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+/// Write `bytes` to a temporary file beside `path`, creating private
+/// directories from `root` down; nothing visible changes until `publish`.
+pub(crate) fn stage_private(root: &Path, path: &Path, bytes: &[u8]) -> Result<Staged> {
     let parent = path.parent().ok_or("a secret path has no parent")?;
     ensure_private_dir(root, parent)?;
     let name = path.file_name().ok_or("a secret path has no file name")?;
@@ -1016,24 +1082,23 @@ pub(crate) fn write_private(root: &Path, path: &Path, bytes: &[u8]) -> Result<()
         name.to_string_lossy(),
         std::process::id()
     ));
-    let written = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .map_err(|error| path_error("create", &temporary, error))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path).map_err(|error| path_error("replace", path, error))?;
-        sync_directory(parent)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written
+    // A name create_new refused belongs to someone else and is never removed.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|error| path_error("create", &temporary, error))?;
+    let staged = Staged {
+        temporary,
+        path: path.to_path_buf(),
+        published: false,
+    };
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(staged)
 }
 
 fn ensure_parent(root: &Path, path: &Path) -> Result<()> {

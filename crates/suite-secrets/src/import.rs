@@ -249,12 +249,17 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
     }
     // Every index is checked before any file moves.
     secrets.check_index_room(&index, &retiring)?;
+    // Every new value is staged before any live value changes.
+    let staged = values
+        .iter()
+        .map(|(id, _, value)| secrets.stage_secret(id, value))
+        .collect::<Result<Vec<_>>>()?;
     for (id, previous) in retiring {
         secrets.retire(id, previous)?;
     }
     let mut receipt = Vec::new();
-    for (id, _, value) in &values {
-        secrets.write_secret(id, value)?;
+    for ((id, _, value), staged) in values.iter().zip(staged) {
+        staged.publish()?;
         receipt.push((id, value.len() as u64));
     }
     secrets.write_index("index.toml", &index)?;

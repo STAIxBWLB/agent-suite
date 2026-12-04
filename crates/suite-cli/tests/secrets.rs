@@ -676,7 +676,16 @@ fn unsafe_trees_overlaps_and_bad_indexes_are_refused_before_writing() {
     let prev_index = secrets.join("prev.toml");
     fs::write(&prev_index, "not toml [").unwrap();
     fs::set_permissions(&prev_index, fs::Permissions::from_mode(0o600)).unwrap();
-    home.fails(&["set", "io/bot-token", "--kind", "value", "--apply"]);
+    let output = home.run(
+        &["set", "io/bot-token", "--kind", "value", "--apply"],
+        b"replacement\n",
+        false,
+    );
+    assert!(
+        !output.status.success() && text(&output.stderr).contains("prev.toml"),
+        "{}",
+        text(&output.stderr)
+    );
     home.fails(&["rm", "io/bot-token", "--apply"]);
     assert_eq!(home.get(&["get", "io/bot-token"]), VALUE_ONE);
     fs::remove_file(&prev_index).unwrap();
@@ -727,6 +736,23 @@ fn writes_check_every_destination_and_fresh_homes_work() {
         ENV_VALUE
     );
 
+    // Every value is staged before any live value changes: a later target in
+    // an owner-only read-only directory leaves earlier ones untouched.
+    home.ok(&["set", "zz/a.env", "--kind", "env", "--apply"], b"A=1\n");
+    fs::set_permissions(store.join("zz"), fs::Permissions::from_mode(0o500)).unwrap();
+    let staged = home.root.join("tree-staged");
+    fs::create_dir_all(staged.join("services")).unwrap();
+    fs::create_dir_all(staged.join("zz")).unwrap();
+    fs::write(staged.join("services/api.env"), "TOKEN=replaced\n").unwrap();
+    fs::write(staged.join("zz/b.env"), "B=1\n").unwrap();
+    home.fails(&["import", &staged.display().to_string(), "--apply"]);
+    fs::set_permissions(store.join("zz"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        home.get(&["get", "services/api.env", "--key", "TOKEN"]),
+        ENV_VALUE
+    );
+    assert!(!store.join("zz/b.env").exists());
+
     // Export never replaces the identity it verifies with.
     let identity = age::x25519::Identity::generate();
     let identity_file = home.root.join("identity.txt");
@@ -766,7 +792,16 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     // A receipt that cannot be appended refuses a write before anything moves.
     let receipts = home.secrets().join("receipts.jsonl");
     fs::set_permissions(&receipts, fs::Permissions::from_mode(0o400)).unwrap();
-    home.fails(&["set", "io/bot-token", "--kind", "value", "--apply"]);
+    let output = home.run(
+        &["set", "io/bot-token", "--kind", "value", "--apply"],
+        b"replacement\n",
+        false,
+    );
+    assert!(
+        !output.status.success() && text(&output.stderr).contains("receipts.jsonl"),
+        "{}",
+        text(&output.stderr)
+    );
     assert_eq!(home.get(&["get", "io/bot-token"]), VALUE_ONE);
     fs::set_permissions(&receipts, fs::Permissions::from_mode(0o600)).unwrap();
 

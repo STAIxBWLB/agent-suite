@@ -26,7 +26,22 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         }
         let raw = line[split + 1..].trim_ascii();
         let value = match raw {
-            [quote @ (b'"' | b'\''), inner @ .., last] if last == quote => inner.to_vec(),
+            // A quoted value ends at its closing quote; only a comment may follow.
+            [quote @ (b'"' | b'\''), rest @ ..] => {
+                let close = rest
+                    .iter()
+                    .position(|byte| byte == quote)
+                    .ok_or_else(|| format!("line {}: unclosed quote", number + 1))?;
+                let after = rest[close + 1..].trim_ascii_start();
+                if !after.is_empty() && !after.starts_with(b"#") {
+                    return Err(format!(
+                        "line {}: unexpected text after a quoted value",
+                        number + 1
+                    )
+                    .into());
+                }
+                rest[..close].to_vec()
+            }
             _ => {
                 // An unquoted value ends at ` #`.
                 let end = raw
@@ -78,6 +93,10 @@ mod tests {
             ]
         );
         assert_eq!(get(text, "D").unwrap(), b"plain");
+        let quoted = parse(b"Q=\"a #b\" # note\n").unwrap();
+        assert_eq!(quoted, [("Q".into(), b"a #b".to_vec())]);
+        assert!(parse(b"Q=\"open\n").is_err());
+        assert!(parse(b"Q=\"a\"b\n").is_err());
         assert!(get(text, "E").is_err());
     }
 

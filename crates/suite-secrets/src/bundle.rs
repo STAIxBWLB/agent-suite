@@ -76,6 +76,7 @@ pub fn export(
         return Err("--to names the --identity file; write the bundle elsewhere".into());
     }
     // Hold the lock so the bundle is one consistent generation and its receipt follows it.
+    secrets.check_directories()?;
     let _lock = apply.then(|| secrets.lock()).transpose()?;
     let (archive, sizes) = {
         let index = secrets.read_index("index.toml")?;
@@ -164,6 +165,7 @@ pub fn restore(
         return Err(format!("{} is empty", file.display()).into());
     }
     let (index, files) = unpack(&decrypt(&encrypted, &identities)?)?;
+    secrets.check_directories()?;
     let _lock = apply.then(|| secrets.lock()).transpose()?;
     let mut current = secrets.read_index("index.toml")?;
     if apply {
@@ -215,11 +217,16 @@ pub fn restore(
     }
     // Every index is checked before any file moves.
     secrets.check_index_room(&current, &retiring)?;
+    // Every new value is staged before any live value changes.
+    let staged = changed
+        .iter()
+        .map(|(_, id)| secrets.stage_secret(id, &files[id.as_str()]))
+        .collect::<Result<Vec<_>>>()?;
     for (id, previous) in retiring {
         secrets.retire(id, previous)?;
     }
-    for (row, id) in changed {
-        secrets.write_secret(id, &files[id.as_str()])?;
+    for ((row, id), staged) in changed.into_iter().zip(staged) {
+        staged.publish()?;
         receipt.push((id, row.size));
     }
     secrets.write_index("index.toml", &current)?;
@@ -313,6 +320,13 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
     let index = index.ok_or("the bundle has no index.toml")?;
     if !index.keys().eq(files.keys()) {
         return Err("the bundle index and its files name different ids".into());
+    }
+    // An id and its descendant cannot both be files.
+    if let Some(id) = files.keys().find(|id| {
+        let segments = id.split('/').collect::<Vec<_>>();
+        (1..segments.len()).any(|depth| files.contains_key(&segments[..depth].join("/")))
+    }) {
+        return Err(format!("the bundle secret {id} sits under another bundled secret").into());
     }
     for (id, entry) in &index {
         validate_value(entry.kind, &files[id])

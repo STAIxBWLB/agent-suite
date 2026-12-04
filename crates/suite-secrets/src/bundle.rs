@@ -58,6 +58,11 @@ pub fn export(
     }
     let identities = identity.map(read_identities).transpose()?;
     check_destination(secrets, to)?;
+    if let Some(identity) = identity
+        && resolve(identity)? == resolve(to)?
+    {
+        return Err("--to names the --identity file; write the bundle elsewhere".into());
+    }
     let (archive, ids) = {
         // Hold the lock so the bundle is one consistent generation.
         let _lock = secrets.lock()?;
@@ -87,10 +92,11 @@ pub fn export(
             )
             .into());
         }
-        (
-            archive(&Secrets::index_bytes(&index)?, &files)?,
-            files.len(),
-        )
+        let archive = archive(&Secrets::index_bytes(&index)?, &files)?;
+        // Publish only what restore accepts.
+        unpack(&archive)
+            .map_err(|error| format!("the store cannot be restored from a bundle: {error}"))?;
+        (archive, files.len())
     };
     let encryptor = age::Encryptor::with_recipients(
         recipients
@@ -137,6 +143,11 @@ pub fn restore(
     let mut current = secrets.read_index("index.toml")?;
     if apply {
         secrets.preflight()?;
+        let ids = files
+            .keys()
+            .map(|id| Id::parse(id))
+            .collect::<Result<Vec<_>>>()?;
+        secrets.check_writable(&ids.iter().collect::<Vec<_>>())?;
     }
     let mut rows = Vec::new();
     for (id, value) in &files {

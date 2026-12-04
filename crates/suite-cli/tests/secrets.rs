@@ -691,3 +691,73 @@ fn unsafe_trees_overlaps_and_bad_indexes_are_refused_before_writing() {
     assert!(!home.root.join("b.age").exists());
     home.assert_no_leak();
 }
+
+#[test]
+#[allow(deprecated)] // X25519 is what the spec requires; see suite-secrets bundle.rs.
+fn writes_check_every_destination_and_fresh_homes_work() {
+    use age::secrecy::ExposeSecret;
+    // A suite home that does not exist yet is created on the first write.
+    let mut home = Home::new();
+    fs::remove_dir(home.suite()).unwrap();
+    seed(&mut home);
+    let store = home.secrets().join("store");
+
+    // An import whose later id collides refuses before replacing anything.
+    let tree = home.root.join("tree");
+    fs::create_dir_all(tree.join("services")).unwrap();
+    fs::create_dir_all(tree.join("io/bot-token")).unwrap();
+    fs::write(tree.join("services/api.env"), "TOKEN=replaced\n").unwrap();
+    fs::write(tree.join("io/bot-token/api.env"), "TOKEN=other\n").unwrap();
+    let source = tree.display().to_string();
+    let error = home.fails(&["import", &source, "--apply"]);
+    assert!(
+        error.contains("would sit under the secret io/bot-token"),
+        "{error}"
+    );
+    assert_eq!(
+        home.get(&["get", "services/api.env", "--key", "TOKEN"]),
+        ENV_VALUE
+    );
+
+    // Export never replaces the identity it verifies with.
+    let identity = age::x25519::Identity::generate();
+    let identity_file = home.root.join("identity.txt");
+    let private = format!("{}\n", identity.to_string().expose_secret());
+    fs::write(&identity_file, &private).unwrap();
+    fs::set_permissions(&identity_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let identity_arg = identity_file.display().to_string();
+    let recipient = identity.to_public().to_string();
+    let error = home.fails(&[
+        "export",
+        "--to",
+        &identity_arg,
+        "--recipient",
+        &recipient,
+        "--identity",
+        &identity_arg,
+    ]);
+    assert!(error.contains("names the --identity file"), "{error}");
+    assert_eq!(fs::read_to_string(&identity_file).unwrap(), private);
+
+    // A FIFO at a secret path is not a regular file.
+    let status = Command::new("mkfifo")
+        .arg(store.join("io/fifo-token"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let error = home.fails(&["path", "io/fifo-token"]);
+    assert!(error.contains("is not a regular file"), "{error}");
+    fs::remove_file(store.join("io/fifo-token")).unwrap();
+
+    // An empty index still refuses a symlinked store.
+    let mut empty = Home::new();
+    fs::create_dir(empty.secrets()).unwrap();
+    fs::set_permissions(empty.secrets(), fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&store, empty.secrets().join("store")).unwrap();
+    let error = empty.fails(&["list"]);
+    assert!(error.contains("is a symlink"), "{error}");
+    let error = empty.fails(&["import", &source]);
+    assert!(error.contains("is a symlink"), "{error}");
+    home.assert_no_leak();
+    empty.assert_no_leak();
+}

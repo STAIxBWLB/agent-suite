@@ -166,6 +166,7 @@ fn proposed_id(source: &str) -> std::result::Result<String, String> {
 /// Refuse a source that holds the store or lies inside it, aliases included,
 /// so an import never writes into the tree it reads.
 pub fn check_source(secrets: &Secrets, directory: &Path) -> Result<()> {
+    secrets.check_directories()?;
     let source = fs::canonicalize(directory)
         .map_err(|error| format!("read {}: {error}", directory.display()))?;
     let root = secrets.resolved_root()?;
@@ -197,6 +198,7 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
     let _lock = secrets.lock()?;
     let mut index = secrets.read_index("index.toml")?;
     secrets.preflight()?;
+    secrets.check_writable(&values.iter().map(|(id, _, _)| id).collect::<Vec<_>>())?;
     let now = crate::now();
     let mut receipt = Vec::new();
     for (id, kind, value) in &values {

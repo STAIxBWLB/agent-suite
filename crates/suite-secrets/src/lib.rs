@@ -10,7 +10,7 @@ pub mod import;
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -194,6 +194,7 @@ impl Secrets {
     }
 
     pub fn list(&self) -> Result<Vec<Listing>> {
+        self.check_directories()?;
         let index = self.read_index("index.toml")?;
         index
             .into_iter()
@@ -264,6 +265,7 @@ impl Secrets {
         let _lock = apply.then(|| self.lock()).transpose()?;
         let mut index = self.read_index("index.toml")?;
         self.preflight()?;
+        self.check_writable(&[id])?;
         let previous = index.get(id.as_str()).cloned();
         let present = self.exists(id)?;
         let change = Change {
@@ -547,6 +549,42 @@ impl Secrets {
         self.write_index("prev.toml", &prev_index)
     }
 
+    /// Refuse an unsafe `secrets/`, `store/` or `prev/` whether or not an
+    /// operation reaches a secret below it.
+    pub(crate) fn check_directories(&self) -> Result<()> {
+        for name in ["store", "prev"] {
+            self.inspect_tree_as(&self.root.join(name), true)
+                .map_err(|finding| format!("{}; {}", finding.detail, finding.repair))?;
+        }
+        Ok(())
+    }
+
+    /// Check every path a write of `ids` touches before anything moves: the
+    /// trees above them, and no id below another secret or above one.
+    pub(crate) fn check_writable(&self, ids: &[&Id]) -> Result<()> {
+        let batch = ids.iter().map(|id| id.as_str()).collect::<BTreeSet<_>>();
+        for id in ids {
+            for base in [self.root.join("store"), self.root.join("prev")] {
+                let segments = id.as_str().split('/').collect::<Vec<_>>();
+                for depth in 1..segments.len() {
+                    let prefix = segments[..depth].join("/");
+                    let taken = batch.contains(prefix.as_str())
+                        || fs::symlink_metadata(base.join(&prefix))
+                            .is_ok_and(|metadata| !metadata.is_dir());
+                    if taken {
+                        return Err(format!("{id} would sit under the secret {prefix}").into());
+                    }
+                }
+                let path = base.join(id.as_str());
+                if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                    return Err(format!("{id} is a directory of other secrets").into());
+                }
+                self.check_tree(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The store root with symlinks resolved, through its nearest existing ancestor.
     pub(crate) fn resolved_root(&self) -> Result<PathBuf> {
         resolve(&self.root)
@@ -555,6 +593,7 @@ impl Secrets {
     /// Read both indexes and check the receipt path, so a write that moves
     /// files cannot fail on them halfway.
     pub(crate) fn preflight(&self) -> Result<()> {
+        self.check_directories()?;
         self.read_index("index.toml")?;
         self.read_index("prev.toml")?;
         self.check_tree(&self.root.join("receipts.jsonl"))
@@ -731,7 +770,11 @@ fn inspect_private(path: &Path, directory: bool) -> std::result::Result<(), Find
             format!("rm {quoted}  # then set the secret again with asuite secrets set"),
         ));
     }
-    if metadata.is_dir() != directory {
+    if if directory {
+        !metadata.is_dir()
+    } else {
+        !metadata.is_file()
+    } {
         return Err(finding(
             "secrets-type",
             format!(
@@ -863,6 +906,13 @@ fn ensure_parent(root: &Path, path: &Path) -> Result<()> {
 /// Create every directory from `root` down to `directory` with mode `0700`,
 /// refusing an existing one that is a symlink or not private.
 pub(crate) fn ensure_private_dir(root: &Path, directory: &Path) -> Result<()> {
+    if let Some(home) = root.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home)
+            .map_err(|error| path_error("create", home, error))?;
+    }
     let relative = directory.strip_prefix(root).unwrap_or(Path::new(""));
     let mut current = root.to_path_buf();
     let mut steps = vec![current.clone()];

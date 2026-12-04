@@ -517,12 +517,20 @@ fn replay_handshake(
 
     let mut frames = recorded
         .iter()
-        // Without verification, a cached server/discover needs no replay:
-        // it holds no session state and leaves the era open, and a host may
-        // still choose the legacy era after it. Every other recorded request
-        // is replayed, since a stateless tools/list selects the backend's era.
+        // Without verification, a cached stateless request needs no replay
+        // (#80): each one carries its own metadata, and a host may still
+        // choose the legacy era after discovering. The initialize sequence is
+        // always replayed, whatever metadata its frames carry. A later call
+        // missing its metadata then gets the backend's own not-initialized
+        // error, not a replayed era.
         .filter(|request| {
-            probe || request_method(&request.frame).as_deref() != Some("server/discover")
+            probe
+                || matches!(
+                    request_method(&request.frame).as_deref(),
+                    Some("initialize" | "notifications/initialized")
+                )
+                || !serde_json::from_slice::<Value>(trim_newline(&request.frame))
+                    .is_ok_and(|request| valid_stateless_metadata(&request))
         })
         .map(|request| (request.frame.clone(), request.expected.clone()))
         .collect::<Vec<_>>();
@@ -1389,7 +1397,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
     }
 
     #[test]
-    fn unverifiable_shared_session_skips_cached_discover_replay() {
+    fn unverifiable_shared_session_skips_cached_stateless_replay() {
         use std::os::unix::net::UnixStream;
 
         let (client, server) = UnixStream::pair().unwrap();
@@ -1485,12 +1493,10 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             None,
         )
         .unwrap();
-        // A stateless tools/list selects the backend's era, so it is replayed.
-        assert_eq!(replay.len(), 1);
-        for method in ["notifications/initialized", "tools/list"] {
-            let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-            assert_eq!(sent["method"], method);
-        }
+        // The cached stateless tools/list is not replayed.
+        assert!(replay.is_empty(), "{replay:?}");
+        let sent: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(sent["method"], "notifications/initialized");
 
         // The legacy initialize sequence is still replayed, unarmed.
         let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";

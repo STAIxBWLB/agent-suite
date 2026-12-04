@@ -27,11 +27,11 @@ pub fn capture(
     backend_spec: &Backend,
     shared: Option<&Connector<'_>>,
 ) -> Result<(Snapshot, Option<String>)> {
-    let mut snapshot = capture_twice(backend_spec, None)?;
+    let mut snapshot = capture_twice(backend_spec, None, None)?;
     let Some(connect) = shared else {
         return Ok((snapshot, None));
     };
-    match capture_twice(backend_spec, Some(connect))
+    match capture_twice(backend_spec, Some(connect), Some(&snapshot))
         .and_then(|socket| verifiable(&snapshot, socket))
     {
         Ok(socket) => {
@@ -72,11 +72,16 @@ fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
     Ok(socket)
 }
 
-fn capture_twice(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
+/// `stdio`, when given, is the stdio capture a socket capture must match.
+fn capture_twice(
+    backend_spec: &Backend,
+    shared: Option<&Connector<'_>>,
+    stdio: Option<&Snapshot>,
+) -> Result<Snapshot> {
     let first_dir = TempDir::new()?;
     let second_dir = TempDir::new()?;
-    let first = capture_once(backend_spec, first_dir.path(), shared)?;
-    let second = capture_once(backend_spec, second_dir.path(), shared)?;
+    let first = capture_once(backend_spec, first_dir.path(), shared, stdio)?;
+    let second = capture_once(backend_spec, second_dir.path(), shared, stdio)?;
     let mut snapshot = first;
     let deterministic = snapshot.lazy && second.lazy && snapshot == second;
     snapshot.lazy = deterministic;
@@ -87,6 +92,7 @@ fn capture_once(
     spec: &Backend,
     working_directory: &Path,
     shared: Option<&Connector<'_>>,
+    stdio: Option<&Snapshot>,
 ) -> Result<Snapshot> {
     let mut initialize = BTreeMap::new();
     for (index, version) in INITIALIZE_VERSIONS.iter().enumerate() {
@@ -109,7 +115,11 @@ fn capture_once(
                 continue;
             }
         };
-        if response.get("error").is_some() {
+        if let Some(error) = response.get("error") {
+            // Name the backend's cause for a protocol stdio supports.
+            if stdio.is_some_and(|stdio| stdio.initialize.contains_key(*version)) {
+                return Err(format!("socket initialize {version} failed: {error}").into());
+            }
             session.stop();
             continue;
         }
@@ -413,16 +423,16 @@ done
         })
     }
 
-    fn capture_with(respond: fn(&Value) -> Option<Value>) -> Snapshot {
+    fn capture_with(respond: fn(&Value) -> Option<Value>) -> (Snapshot, Option<String>) {
         let directory = TempDir::new().unwrap();
         let backend = stdio_backend(directory.path());
         let connect = |_: &Path| socket_session(respond);
-        capture(&backend, Some(&connect)).unwrap().0
+        capture(&backend, Some(&connect)).unwrap()
     }
 
     #[test]
     fn socket_handshake_is_stored_beside_the_stdio_handshake() {
-        let snapshot = capture_with(|request| socket_answer(request, false));
+        let (snapshot, _) = capture_with(|request| socket_answer(request, false));
         assert!(snapshot.lazy);
         assert_eq!(
             snapshot.initialize["2025-06-18"].tools_list,
@@ -437,14 +447,14 @@ done
 
     #[test]
     fn unstable_socket_handshake_keeps_the_stdio_snapshot_cacheable() {
-        let snapshot = capture_with(|request| socket_answer(request, true));
+        let (snapshot, _) = capture_with(|request| socket_answer(request, true));
         assert!(snapshot.lazy);
         assert!(snapshot.socket.is_none());
     }
 
     #[test]
     fn socket_tools_list_error_after_initialize_fails_socket_capture() {
-        let snapshot = capture_with(|request| {
+        let (snapshot, _) = capture_with(|request| {
             if request["method"] == "tools/list" && request["id"] == 103 {
                 return Some(json!({"error":{"code":-32603,"message":"broken"}}));
             }
@@ -456,7 +466,7 @@ done
 
     #[test]
     fn socket_internal_initialize_error_fails_socket_capture() {
-        let snapshot = capture_with(|request| {
+        let (snapshot, error) = capture_with(|request| {
             if request["method"] == "initialize"
                 && request["params"]["protocolVersion"] == "2025-06-18"
             {
@@ -466,11 +476,16 @@ done
         });
         assert!(snapshot.lazy);
         assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        assert!(
+            error.contains("socket initialize 2025-06-18 failed") && error.contains("broken"),
+            "{error}"
+        );
     }
 
     #[test]
     fn socket_io_error_is_not_read_as_an_unsupported_protocol() {
-        let snapshot = capture_with(|request| {
+        let (snapshot, _) = capture_with(|request| {
             if request["params"]["protocolVersion"] == "2025-06-18" {
                 return None;
             }

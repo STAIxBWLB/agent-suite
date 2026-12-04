@@ -155,8 +155,10 @@ mcp = { server = "plain-fixture" }
         // A failed socket capture leaves `socket` out, and the next sync recaptures it.
         let path = snapshots.join(format!("{VERSION}.json"));
         let sync = |failure: Option<&str>| {
-            let mut sync = command(binary);
-            sync.args(["sync", "--tools", "shared-fixture", "--apply"]);
+            // A group-writable umask must not make the private capture home unusable.
+            let mut sync = command("/bin/sh");
+            sync.args(["-c", "umask 002; exec \"$0\" \"$@\"", binary])
+                .args(["sync", "--tools", "shared-fixture", "--apply"]);
             if let Some(failure) = failure {
                 sync.env(failure, "1");
             }

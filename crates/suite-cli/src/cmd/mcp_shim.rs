@@ -133,8 +133,10 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                     };
                     // A private suite home keeps capture off the live shared socket;
                     // /tmp keeps its socket path short whatever the suite home is.
+                    // The socket home must be 0700 whatever the umask is.
                     let private = match tempfile::Builder::new()
                         .prefix("asuite-capture-")
+                        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
                         .tempdir_in("/tmp")
                     {
                         Ok(private) => private,
@@ -167,12 +169,10 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                             .join("run/mcp")
                             .join(id)
                             .join(format!("{version}.log"));
-                        let log = std::fs::read_to_string(log).unwrap_or_default();
-                        let tail = log.lines().rev().take(5).collect::<Vec<_>>();
+                        let tail = log_tail(&log);
                         if tail.is_empty() {
                             stdio_only(&error);
                         } else {
-                            let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
                             stdio_only(&format!("{error}; backend log: {tail}"));
                         }
                     }
@@ -185,4 +185,29 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
             );
         }
     }
+}
+
+/// The last lines of a backend log, reading and printing at most 1 KiB.
+fn log_tail(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 1024;
+    let mut bytes = Vec::new();
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let start = file
+        .seek(SeekFrom::End(0))
+        .unwrap_or(0)
+        .saturating_sub(LIMIT);
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file.take(LIMIT).read_to_end(&mut bytes).is_err()
+    {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    lines[lines.len().saturating_sub(5)..].join(" | ")
 }

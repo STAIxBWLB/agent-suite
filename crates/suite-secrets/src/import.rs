@@ -163,9 +163,27 @@ fn proposed_id(source: &str) -> std::result::Result<String, String> {
         .map_err(|_| "no valid id can be derived from the path".to_owned())
 }
 
+/// Refuse a source that holds the store or lies inside it, aliases included,
+/// so an import never writes into the tree it reads.
+pub fn check_source(secrets: &Secrets, directory: &Path) -> Result<()> {
+    let source = fs::canonicalize(directory)
+        .map_err(|error| format!("read {}: {error}", directory.display()))?;
+    let root = secrets.resolved_root()?;
+    if source.starts_with(&root) || root.starts_with(&source) {
+        return Err(format!(
+            "{} overlaps the secrets store {}; import from a directory outside it",
+            directory.display(),
+            root.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Copy the taken files of `rows` into the store. Every file is read and
 /// checked before anything is written.
 pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize> {
+    check_source(secrets, directory)?;
     let mut values = Vec::new();
     for row in rows {
         let (Some(id), Some(kind)) = (&row.id, row.kind) else {
@@ -178,6 +196,7 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
     }
     let _lock = secrets.lock()?;
     let mut index = secrets.read_index("index.toml")?;
+    secrets.preflight()?;
     let now = crate::now();
     let mut receipt = Vec::new();
     for (id, kind, value) in &values {

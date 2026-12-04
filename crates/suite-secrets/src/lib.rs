@@ -199,6 +199,7 @@ impl Secrets {
             .into_iter()
             .map(|(id, entry)| {
                 let path = self.store_path(&Id::parse(&id)?);
+                self.check_tree(&path)?;
                 let size = match fs::symlink_metadata(&path) {
                     Ok(metadata) => Some(metadata.len()),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -262,6 +263,7 @@ impl Secrets {
         }
         let _lock = apply.then(|| self.lock()).transpose()?;
         let mut index = self.read_index("index.toml")?;
+        self.preflight()?;
         let previous = index.get(id.as_str()).cloned();
         let present = self.exists(id)?;
         let change = Change {
@@ -301,6 +303,7 @@ impl Secrets {
     pub fn remove(&self, id: &Id, apply: bool) -> Result<Change> {
         let _lock = apply.then(|| self.lock()).transpose()?;
         let mut index = self.read_index("index.toml")?;
+        self.preflight()?;
         let present = self.exists(id)?;
         if !present && !index.contains_key(id.as_str()) {
             return Err(
@@ -333,6 +336,9 @@ impl Secrets {
     /// Swap the current and the previous generation of `id`.
     pub fn undo(&self, id: &Id, apply: bool) -> Result<Change> {
         let _lock = apply.then(|| self.lock()).transpose()?;
+        let mut index = self.read_index("index.toml")?;
+        let mut prev_index = self.read_index("prev.toml")?;
+        self.preflight()?;
         let previous = self.prev_path(id);
         self.check_tree(&previous)?;
         let size = match fs::symlink_metadata(&previous) {
@@ -365,8 +371,6 @@ impl Secrets {
         if present {
             fs::rename(&swap, &previous)?;
         }
-        let mut index = self.read_index("index.toml")?;
-        let mut prev_index = self.read_index("prev.toml")?;
         let restored = prev_index.remove(id.as_str());
         let retired = index.remove(id.as_str());
         if let Some(entry) = restored {
@@ -403,7 +407,8 @@ impl Secrets {
             });
         }
         let index = self.read_index("index.toml")?;
-        let files = self.walk_store()?;
+        let (files, unsafe_entries) = self.walk_store()?;
+        findings.extend(unsafe_entries);
         for (id, path) in &files {
             if let Err(finding) = self.inspect_tree(path) {
                 if !findings
@@ -464,12 +469,21 @@ impl Secrets {
         })
     }
 
-    /// Every file under `store/` as (id, path); a name that is not a valid id is skipped.
-    pub(crate) fn walk_store(&self) -> Result<Vec<(Id, PathBuf)>> {
+    /// Every file under `store/` as (id, path), and a finding for each unsafe
+    /// directory (never descended into) or entry whose path is not a valid id.
+    pub(crate) fn walk_store(&self) -> Result<Walk> {
         let mut files = Vec::new();
+        let mut findings = Vec::new();
         let store = self.root.join("store");
         let mut pending = vec![store.clone()];
         while let Some(directory) = pending.pop() {
+            match self.inspect_tree_as(&directory, true) {
+                Ok(()) => {}
+                Err(finding) => {
+                    findings.push(finding);
+                    continue;
+                }
+            }
             let entries = match fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -483,13 +497,23 @@ impl Secrets {
                     continue;
                 }
                 let relative = path.strip_prefix(&store)?.to_string_lossy().into_owned();
-                if let Ok(id) = Id::parse(&relative) {
-                    files.push((id, path));
+                match Id::parse(&relative) {
+                    Ok(id) => files.push((id, path)),
+                    Err(_) => findings.push(Finding {
+                        code: "secret-unnamed",
+                        subject: path.display().to_string(),
+                        detail: format!("{} is not a valid secret id", path.display()),
+                        repair: format!(
+                            "mv {} {}",
+                            shell_quote(&path),
+                            shell_quote(&self.root.join(".aside"))
+                        ),
+                    }),
                 }
             }
         }
         files.sort();
-        Ok(files)
+        Ok((files, findings))
     }
 
     pub(crate) fn exists(&self, id: &Id) -> Result<bool> {
@@ -506,9 +530,9 @@ impl Secrets {
     pub(crate) fn retire(&self, id: &Id, entry: Option<Entry>) -> Result<()> {
         let previous = self.prev_path(id);
         self.check_tree(&previous)?;
+        let mut prev_index = self.read_index("prev.toml")?;
         ensure_parent(&self.root, &previous)?;
         fs::rename(self.store_path(id), &previous)?;
-        let mut prev_index = self.read_index("prev.toml")?;
         let now = now();
         prev_index.insert(
             id.to_string(),
@@ -521,6 +545,19 @@ impl Secrets {
             }),
         );
         self.write_index("prev.toml", &prev_index)
+    }
+
+    /// The store root with symlinks resolved, through its nearest existing ancestor.
+    pub(crate) fn resolved_root(&self) -> Result<PathBuf> {
+        resolve(&self.root)
+    }
+
+    /// Read both indexes and check the receipt path, so a write that moves
+    /// files cannot fail on them halfway.
+    pub(crate) fn preflight(&self) -> Result<()> {
+        self.read_index("index.toml")?;
+        self.read_index("prev.toml")?;
+        self.check_tree(&self.root.join("receipts.jsonl"))
     }
 
     pub(crate) fn write_secret(&self, id: &Id, value: &[u8]) -> Result<()> {
@@ -614,6 +651,11 @@ impl Secrets {
     }
 
     fn inspect_tree(&self, path: &Path) -> std::result::Result<(), Finding> {
+        self.inspect_tree_as(path, false)
+    }
+
+    /// `directory` expects the last component to be a directory too.
+    fn inspect_tree_as(&self, path: &Path, directory: bool) -> std::result::Result<(), Finding> {
         let relative = path.strip_prefix(&self.root).unwrap_or(Path::new(""));
         let mut current = self.root.clone();
         let mut components = vec![None];
@@ -623,7 +665,7 @@ impl Secrets {
             if let Some(component) = component {
                 current.push(component);
             }
-            match inspect_private(&current, position < last) {
+            match inspect_private(&current, directory || position < last) {
                 Ok(()) => {}
                 Err(finding) if finding.code == "missing" => return Ok(()),
                 Err(finding) => return Err(finding),
@@ -632,6 +674,33 @@ impl Secrets {
         Ok(())
     }
 }
+
+/// `path` with symlinks resolved; a missing tail is appended to its nearest
+/// existing ancestor.
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut current = std::path::absolute(path)?;
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(mut resolved) => {
+                resolved.extend(tail.iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = current
+                    .file_name()
+                    .ok_or_else(|| path_error("resolve", path, error))?
+                    .to_owned();
+                tail.push(name);
+                current.pop();
+            }
+            Err(error) => return Err(path_error("resolve", path, error)),
+        }
+    }
+}
+
+/// `walk_store`'s files as (id, path) and its findings.
+pub(crate) type Walk = (Vec<(Id, PathBuf)>, Vec<Finding>);
 
 /// Check one path: `directory` expects a `0700` directory, otherwise a `0600` file.
 fn inspect_private(path: &Path, directory: bool) -> std::result::Result<(), Finding> {

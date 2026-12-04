@@ -570,8 +570,10 @@ fn doctor_reports_each_problem_with_a_runnable_repair() {
 
     let output = home.command().args(["doctor", "--json"]).output().unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
-    home.scanned
-        .push(("doctor --json".into(), output.stdout.clone()));
+    home.scanned.push((
+        "doctor --json".into(),
+        [&output.stdout[..], &output.stderr].concat(),
+    ));
     let doctor: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let findings = doctor["secrets"]["findings"].as_array().unwrap().clone();
     let codes = findings
@@ -584,7 +586,8 @@ fn doctor_reports_each_problem_with_a_runnable_repair() {
         "{doctor}"
     );
     let human = home.command().arg("status").output().unwrap();
-    home.scanned.push(("status".into(), human.stdout.clone()));
+    home.scanned
+        .push(("status".into(), [&human.stdout[..], &human.stderr].concat()));
     assert!(
         text(&human.stdout).contains("Secrets  4 entries  3 findings"),
         "{}",
@@ -614,10 +617,77 @@ fn doctor_reports_each_problem_with_a_runnable_repair() {
             "{repair}: {}",
             text(&output.stderr)
         );
-        home.scanned.push((repair.to_owned(), output.stderr));
+        home.scanned
+            .push((repair.to_owned(), [output.stdout, output.stderr].concat()));
     }
     let after = home.ok(&["doctor", "--json"], b"");
     let after: serde_json::Value = serde_json::from_str(&after).unwrap();
     assert_eq!(after["findings"], serde_json::json!([]), "{after}");
+    home.assert_no_leak();
+}
+
+#[test]
+#[allow(deprecated)] // X25519 is what the spec requires; see suite-secrets bundle.rs.
+fn unsafe_trees_overlaps_and_bad_indexes_are_refused_before_writing() {
+    use age::secrecy::ExposeSecret;
+    let mut home = Home::new();
+    seed(&mut home);
+    let secrets = home.secrets();
+    let store = secrets.join("store");
+    let pem = store.join("keys/deploy.pem");
+
+    // A pasted private identity is never echoed.
+    let identity = age::x25519::Identity::generate();
+    let private = identity.to_string().expose_secret().to_owned();
+    let bundle = home.root.join("b.age").display().to_string();
+    let error = home.fails(&["export", "--to", &bundle, "--recipient", &private]);
+    assert!(
+        error.contains("--recipient 1 is not") && !error.contains(&private),
+        "{error}"
+    );
+
+    // Export never writes into the store, aliases included.
+    let recipient = identity.to_public().to_string();
+    fs::create_dir(home.root.join("tree")).unwrap();
+    symlink(&store, home.root.join("tree/alias")).unwrap();
+    for target in [pem.clone(), home.root.join("tree/alias/keys/deploy.pem")] {
+        let target = target.display().to_string();
+        let error = home.fails(&["export", "--to", &target, "--recipient", &recipient]);
+        assert!(error.contains("inside the secrets store"), "{error}");
+    }
+    assert_eq!(fs::read(&pem).unwrap(), FILE_VALUE.as_bytes());
+
+    // Import never reads from a tree that holds or lies in the store.
+    for source in [secrets.clone(), home.root.join("tree/alias"), home.suite()] {
+        let source = source.display().to_string();
+        let error = home.fails(&["import", &source, "--apply"]);
+        assert!(error.contains("overlaps the secrets store"), "{error}");
+    }
+
+    // A bad previous index refuses a replacement before the live file moves.
+    let prev_index = secrets.join("prev.toml");
+    fs::write(&prev_index, "not toml [").unwrap();
+    fs::set_permissions(&prev_index, fs::Permissions::from_mode(0o600)).unwrap();
+    home.fails(&["set", "io/bot-token", "--kind", "value", "--apply"]);
+    home.fails(&["rm", "io/bot-token", "--apply"]);
+    assert_eq!(home.get(&["get", "io/bot-token"]), VALUE_ONE);
+    fs::remove_file(&prev_index).unwrap();
+
+    // list refuses a loose secret like get does.
+    fs::set_permissions(&pem, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = home.fails(&["list"]);
+    assert!(error.contains("group or world accessible"), "{error}");
+    fs::set_permissions(&pem, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // An unsafe empty directory is reported and blocks export.
+    let loose = store.join("loose");
+    fs::create_dir(&loose).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+    let doctor = home.ok(&["doctor", "--json"], b"");
+    let doctor: serde_json::Value = serde_json::from_str(&doctor).unwrap();
+    assert_eq!(doctor["findings"][0]["code"], "secrets-mode", "{doctor}");
+    let error = home.fails(&["export", "--to", &bundle, "--recipient", &recipient]);
+    assert!(error.contains("group or world accessible"), "{error}");
+    assert!(!home.root.join("b.age").exists());
     home.assert_no_leak();
 }

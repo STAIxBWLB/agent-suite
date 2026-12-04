@@ -5,7 +5,9 @@
 // spec (#78) fixes X25519 so bundles open with the existing bootstrap identity.
 #![allow(deprecated)]
 
-use crate::{Entry, Id, Index, MAX_VALUE_BYTES, Result, Secrets, read_private};
+use crate::{
+    Entry, Id, Index, MAX_VALUE_BYTES, Result, Secrets, read_private, resolve, validate_value,
+};
 use age::x25519;
 use serde::Serialize;
 use std::{
@@ -38,11 +40,16 @@ pub fn export(
     recipients: &[String],
     identity: Option<&Path>,
 ) -> Result<Exported> {
+    // The text is never echoed: a pasted private identity would land in stderr.
     let recipients = recipients
         .iter()
-        .map(|recipient| {
+        .enumerate()
+        .map(|(position, recipient)| {
             x25519::Recipient::from_str(recipient).map_err(|_| {
-                format!("invalid recipient {recipient:?}: expected an age1 X25519 recipient")
+                format!(
+                    "--recipient {} is not an age1 X25519 public recipient",
+                    position + 1
+                )
             })
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -50,12 +57,21 @@ pub fn export(
         return Err("name at least one --recipient".into());
     }
     let identities = identity.map(read_identities).transpose()?;
+    check_destination(secrets, to)?;
     let (archive, ids) = {
         // Hold the lock so the bundle is one consistent generation.
         let _lock = secrets.lock()?;
         let index = secrets.read_index("index.toml")?;
         let mut files = BTreeMap::new();
-        for (id, path) in secrets.walk_store()? {
+        let (stored, unsafe_entries) = secrets.walk_store()?;
+        if let Some(finding) = unsafe_entries.first() {
+            return Err(format!(
+                "{}; run `asuite secrets doctor` before exporting",
+                finding.detail
+            )
+            .into());
+        }
+        for (id, path) in stored {
             secrets.check_tree(&path)?;
             files.insert(id.to_string(), read_private(&path)?);
         }
@@ -119,6 +135,9 @@ pub fn restore(
     let (index, files) = unpack(&decrypt(&encrypted, &identities)?)?;
     let _lock = apply.then(|| secrets.lock()).transpose()?;
     let mut current = secrets.read_index("index.toml")?;
+    if apply {
+        secrets.preflight()?;
+    }
     let mut rows = Vec::new();
     for (id, value) in &files {
         let parsed = Id::parse(id)?;
@@ -162,6 +181,18 @@ pub fn restore(
     Ok(rows)
 }
 
+/// Refuse a bundle path inside the secrets store, aliases included.
+fn check_destination(secrets: &Secrets, to: &Path) -> Result<()> {
+    if resolve(to)?.starts_with(secrets.resolved_root()?) {
+        return Err(format!(
+            "{} is inside the secrets store; write the bundle elsewhere",
+            to.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn archive(index: &[u8], files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
     let mut append = |path: &str, bytes: &[u8]| -> Result<()> {
@@ -185,8 +216,10 @@ fn archive(index: &[u8], files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
 fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
     let mut index = None;
     let mut files = BTreeMap::new();
+    let mut end = 0;
     for entry in tar::Archive::new(archive).entries()? {
         let mut entry = entry?;
+        end = entry.raw_file_position() + entry.size().div_ceil(512) * 512;
         if entry.header().entry_type() != tar::EntryType::Regular {
             return Err("the bundle holds an entry that is not a regular file".into());
         }
@@ -211,9 +244,21 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
             return Err(format!("the bundle holds an unexpected entry {path:?}").into());
         }
     }
+    // The iterator also stops at a bare EOF; require the two zero end blocks.
+    let rest = usize::try_from(end)
+        .ok()
+        .and_then(|end| archive.get(end..))
+        .unwrap_or_default();
+    if rest.len() < 1024 || rest.iter().any(|byte| *byte != 0) {
+        return Err("the bundle archive has no end marker".into());
+    }
     let index = index.ok_or("the bundle has no index.toml")?;
     if !index.keys().eq(files.keys()) {
         return Err("the bundle index and its files name different ids".into());
+    }
+    for (id, entry) in &index {
+        validate_value(entry.kind, &files[id])
+            .map_err(|error| format!("the bundle secret {id}: {error}"))?;
     }
     Ok((index, files))
 }
@@ -314,5 +359,20 @@ mod tests {
             .append_data(&mut header, "../escape", &b"x"[..])
             .unwrap_or(());
         assert!(unpack(&builder.into_inner().unwrap()).is_err());
+    }
+
+    #[test]
+    fn unpack_refuses_a_missing_end_marker_and_invalid_values() {
+        let files = BTreeMap::from([("a/b".to_owned(), b"v".to_vec())]);
+        let index = b"[\"a/b\"]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\n";
+        let whole = archive(index, &files).unwrap();
+        let error = unpack(&whole[..whole.len() - 1024]).unwrap_err();
+        assert_eq!(error.to_string(), "the bundle archive has no end marker");
+        let empty = BTreeMap::from([("a/b".to_owned(), Vec::new())]);
+        let error = unpack(&archive(index, &empty).unwrap()).unwrap_err();
+        assert!(
+            error.to_string().starts_with("the bundle secret a/b: "),
+            "{error}"
+        );
     }
 }

@@ -170,6 +170,7 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
             skip,
             apply,
         } => {
+            import::check_source(&secrets, &dir)?;
             let rows = import::plan(&dir, &take, &skip)?;
             for row in &rows {
                 match (&row.id, row.kind, &row.skipped) {

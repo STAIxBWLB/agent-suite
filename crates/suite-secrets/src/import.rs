@@ -164,6 +164,7 @@ pub fn plan(directory: &Path, take: &[String], skip: &[String]) -> Result<Vec<Ro
 /// Skip ID conflicts but refuse unsafe destinations. Apply checks again
 /// under the lock.
 pub fn mark_destination_conflicts(secrets: &Secrets, rows: &mut [Row]) -> Result<()> {
+    let _lock = secrets.read_lock()?;
     for row in rows.iter_mut() {
         let Some(id) = &row.id else { continue };
         if let Some(conflict) = secrets.destination_conflict(&Id::parse(id)?)? {

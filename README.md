@@ -58,6 +58,8 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 No value reaches an error, a receipt, a log or a JSON field, and no MCP tool serves secrets.
 
+An interrupted secrets write is completed under the store lock before the next locked operation reads or writes the store. `asuite secrets doctor` also attempts recovery and reports an unsafe or incomplete staged transaction for inspection.
+
 ## Release dry run
 
 A tag such as `v0.1.0-rc.1` builds, checksums and attests the four release archives in GitHub Actions. The release workflow retains prerelease archives as Actions artifacts. Both macOS targets require the release signing credentials and `APPLE_TEAM_ID` for Developer ID signing, hardened runtime and notarization.

@@ -7,6 +7,7 @@
 pub mod bundle;
 pub mod dotenv;
 pub mod import;
+mod transaction;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -197,6 +198,7 @@ impl Secrets {
     }
 
     pub fn list(&self) -> Result<Vec<Listing>> {
+        let _lock = self.read_lock()?;
         self.check_directories()?;
         let index = self.read_index("index.toml")?;
         index
@@ -230,6 +232,11 @@ impl Secrets {
 
     /// The absolute path of a present secret, after the same checks as a read.
     pub fn path(&self, id: &Id) -> Result<PathBuf> {
+        let _lock = self.read_lock()?;
+        self.path_locked(id)
+    }
+
+    fn path_locked(&self, id: &Id) -> Result<PathBuf> {
         let path = self.store_path(id);
         self.check_tree(&path)?;
         match fs::symlink_metadata(&path) {
@@ -246,7 +253,7 @@ impl Secrets {
     pub fn get(&self, id: &Id) -> Result<(Kind, Vec<u8>)> {
         // Writers hold the lock exclusively, so kind and bytes are one generation.
         let _lock = self.read_lock()?;
-        let path = self.path(id)?;
+        let path = self.path_locked(id)?;
         let kind = self
             .read_index("index.toml")?
             .get(id.as_str())
@@ -267,7 +274,7 @@ impl Secrets {
         if let Some(date) = &expires {
             validate_date(date)?;
         }
-        let _lock = apply.then(|| self.lock()).transpose()?;
+        let _lock = self.operation_lock(apply)?;
         let mut index = self.read_index("index.toml")?;
         self.preflight()?;
         self.check_writable(&[id])?;
@@ -317,7 +324,7 @@ impl Secrets {
     }
 
     pub fn remove(&self, id: &Id, apply: bool) -> Result<Change> {
-        let _lock = apply.then(|| self.lock()).transpose()?;
+        let _lock = self.operation_lock(apply)?;
         let mut index = self.read_index("index.toml")?;
         self.preflight()?;
         // An id whose path became a directory of other secrets loses only its
@@ -356,7 +363,7 @@ impl Secrets {
 
     /// Swap the current and the previous generation of `id`.
     pub fn undo(&self, id: &Id, apply: bool) -> Result<Change> {
-        let _lock = apply.then(|| self.lock()).transpose()?;
+        let _lock = self.operation_lock(apply)?;
         let mut index = self.read_index("index.toml")?;
         let mut prev_index = self.read_index("prev.toml")?;
         self.preflight()?;
@@ -387,24 +394,21 @@ impl Secrets {
         if let (true, Some(entry)) = (present, retired) {
             prev_index.insert(id.to_string(), entry);
         }
-        // Both resulting indexes are staged before either generation moves.
-        let staged_index = self.stage_index("index.toml", &index)?;
-        let staged_previous = self.stage_index("prev.toml", &prev_index)?;
         let current = self.store_path(id);
         ensure_parent(&self.root, &current)?;
+        let mut staged = vec![Linked::new(&previous, &current)?.0];
+        let mut removals = Vec::new();
         if present {
-            // Link both generations under temporary names first; the live path
-            // keeps a value at every step and a failed link changes nothing.
-            let to_current = Linked::new(&previous, &current)?;
-            let to_previous = Linked::new(&current, &previous)?;
-            to_current.publish()?;
-            to_previous.publish()?;
+            staged.push(Linked::new(&current, &previous)?.0);
         } else {
-            fs::rename(&previous, &current)?;
+            // The previous file's parent must also permit the eventual unlink.
+            let _probe = Linked::new(&previous, &previous)?;
+            removals.push(previous);
         }
-        staged_previous.publish()?;
-        staged_index.publish()?;
-        self.receipt("undo", &[(id, size)])?;
+        staged.push(self.stage_index("prev.toml", &prev_index)?);
+        staged.push(self.stage_index("index.toml", &index)?);
+        let receipt = self.stage_receipt("undo", &[(id, size)])?;
+        transaction::publish(self, staged, &removals, receipt)?;
         Ok(change)
     }
 
@@ -434,6 +438,27 @@ impl Secrets {
                 findings,
             });
         }
+        let _lock = match self.read_lock() {
+            Ok(lock) => lock,
+            Err(error) if transaction::pending(self)? => {
+                let pending = self.root.join(transaction::PENDING);
+                findings.push(Finding {
+                    code: "secrets-recovery",
+                    subject: pending.display().to_string(),
+                    detail: format!("cannot recover the pending secrets write: {error}"),
+                    repair: format!(
+                        "ls -ld -- {} {}  # restore the reported staging or permissions, then rerun asuite secrets doctor",
+                        shell_quote(&pending),
+                        shell_quote(&pending.join("intent.json"))
+                    ),
+                });
+                return Ok(Health {
+                    entries: 0,
+                    findings,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         for name in ["index.toml", "prev.toml"] {
             if let Err(finding) = self.inspect_tree(&self.root.join(name)) {
                 findings.push(finding);
@@ -609,12 +634,7 @@ impl Secrets {
         Ok(previous)
     }
 
-    /// Stage everything a write changes, then publish it: links of the
-    /// retired values into `prev/`, the new values, removals, `prev.toml`,
-    /// `index.toml`, then the receipt. Nothing visible changes until every
-    /// file is staged.
-    // ponytail: no journal; a crash between the publishing renames can pair a
-    // value with the other generation's metadata (tracked as a follow-up).
+    /// Prepare every value, index and receipt before publishing the redo intent.
     pub(crate) fn commit(
         &self,
         command: &str,
@@ -625,49 +645,30 @@ impl Secrets {
         receipt: &[(&Id, u64)],
     ) -> Result<()> {
         let previous = self.check_index_room(index, retiring)?;
-        let staged_index = self.stage_index("index.toml", index)?;
-        let staged_previous = (!retiring.is_empty())
-            .then(|| self.stage_index("prev.toml", &previous))
-            .transpose()?;
-        let staged_values = values
+        let mut staged = Vec::new();
+        for (id, _) in retiring {
+            let previous = self.prev_path(id);
+            self.check_tree(&previous)?;
+            ensure_parent(&self.root, &previous)?;
+            staged.push(Linked::new(&self.store_path(id), &previous)?.0);
+        }
+        for (id, value) in values {
+            staged.push(self.stage_secret(id, value)?);
+        }
+        let removals = removing
             .iter()
-            .map(|(id, value)| self.stage_secret(id, value))
-            .collect::<Result<Vec<_>>>()?;
-        let links = retiring
-            .iter()
-            .map(|(id, _)| {
-                let previous = self.prev_path(id);
-                self.check_tree(&previous)?;
-                ensure_parent(&self.root, &previous)?;
-                Linked::new(&self.store_path(id), &previous)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // A removal first moves the live value aside in its own directory, so
-        // a directory that refuses the removal fails before `prev/` changes.
-        let hidden = removing
-            .iter()
-            .map(|id| {
-                let current = self.store_path(id);
-                let aside = current.with_file_name(temporary_name("rm"));
-                fs::rename(&current, &aside)
-                    .map_err(|error| path_error("remove", &current, error))?;
-                Ok(aside)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for link in links {
-            link.publish()?;
+            .map(|id| self.store_path(id))
+            .collect::<Vec<_>>();
+        for path in &removals {
+            // Check the destination directory before publishing the intent.
+            let _probe = Linked::new(path, path)?;
         }
-        for staged in staged_values {
-            staged.publish()?;
+        if !retiring.is_empty() {
+            staged.push(self.stage_index("prev.toml", &previous)?);
         }
-        for aside in hidden {
-            fs::remove_file(&aside).map_err(|error| path_error("remove", &aside, error))?;
-        }
-        if let Some(staged) = staged_previous {
-            staged.publish()?;
-        }
-        staged_index.publish()?;
-        self.receipt(command, receipt)
+        staged.push(self.stage_index("index.toml", index)?);
+        let receipt = self.stage_receipt(command, receipt)?;
+        transaction::publish(self, staged, &removals, receipt)
     }
 
     fn stage_index(&self, name: &str, index: &Index) -> Result<Staged> {
@@ -823,39 +824,80 @@ impl Secrets {
             .map_err(|error| path_error("open lock", &path, error))?;
         file.lock()
             .map_err(|error| path_error("lock", &path, error))?;
+        transaction::recover(self)?;
         Ok(file)
     }
 
-    /// A shared lock on `secrets/.lock`, or none when no write ever made it.
-    fn read_lock(&self) -> Result<Option<fs::File>> {
+    pub(crate) fn operation_lock(&self, apply: bool) -> Result<Option<fs::File>> {
+        if apply {
+            self.lock().map(Some)
+        } else {
+            self.read_lock()
+        }
+    }
+
+    /// Upgrade by releasing the shared lock and taking the exclusive lock.
+    /// Recheck under a fresh shared lock afterwards, since another writer
+    /// can leave a new intent while the lock is released.
+    pub(crate) fn read_lock(&self) -> Result<Option<fs::File>> {
         let path = self.root.join(".lock");
-        self.check_tree(&path)?;
-        let file = match fs::OpenOptions::new()
+        loop {
+            self.check_tree(&path)?;
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if !transaction::pending(self)? {
+                        return Ok(None);
+                    }
+                    drop(self.lock()?);
+                    continue;
+                }
+                Err(error) => return Err(path_error("open lock", &path, error)),
+            };
+            file.lock_shared()
+                .map_err(|error| path_error("lock", &path, error))?;
+            if !transaction::pending(self)? {
+                return Ok(Some(file));
+            }
+            drop(file);
+            drop(self.lock()?);
+        }
+    }
+
+    fn stage_receipt(&self, command: &str, ids: &[(&Id, u64)]) -> Result<Staged> {
+        self.check_receipt()?;
+        let path = self.root.join("receipts.jsonl");
+        let staged = stage_private(&self.root, &path, b"")?;
+        let mut output = fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&staged.temporary)
+            .map_err(|error| path_error("open staged receipt", &staged.temporary, error))?;
+        match fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
         {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(path_error("open lock", &path, error)),
-        };
-        file.lock_shared()
-            .map_err(|error| path_error("lock", &path, error))?;
-        Ok(Some(file))
+            Ok(mut input) => {
+                io::copy(&mut input, &mut output)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(path_error("read receipt", &path, error)),
+        }
+        writeln!(output, "{}", receipt_line(command, ids))?;
+        output.sync_all()?;
+        Ok(staged)
     }
 
     /// Append one receipt naming the command, the ids and their sizes.
     pub(crate) fn receipt(&self, command: &str, ids: &[(&Id, u64)]) -> Result<()> {
         let path = self.root.join("receipts.jsonl");
         self.check_tree(&path)?;
-        let line = serde_json::json!({
-            "at": now(),
-            "command": command,
-            "ids": ids
-                .iter()
-                .map(|(id, size)| serde_json::json!({"id": id.as_str(), "size": size}))
-                .collect::<Vec<_>>(),
-        });
+        let line = receipt_line(command, ids);
         let mut file = fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -970,6 +1012,17 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
 
 /// `walk_store`'s files as (id, path) and its findings.
 pub(crate) type Walk = (Vec<(Id, PathBuf)>, Vec<Finding>);
+
+fn receipt_line(command: &str, ids: &[(&Id, u64)]) -> serde_json::Value {
+    serde_json::json!({
+        "at": now(),
+        "command": command,
+        "ids": ids
+            .iter()
+            .map(|(id, size)| serde_json::json!({"id": id.as_str(), "size": size}))
+            .collect::<Vec<_>>(),
+    })
+}
 
 fn finding_error(finding: Finding) -> Box<dyn std::error::Error + Send + Sync> {
     format!("{}; {}", finding.detail, finding.repair).into()

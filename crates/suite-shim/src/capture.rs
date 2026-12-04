@@ -20,29 +20,56 @@ const INITIALIZE_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18",
 pub type Connector<'a> = dyn Fn(&Path) -> io::Result<UnixStream> + 'a;
 
 /// Capture over stdio, which hosts are answered from. With `shared`, also
-/// record the socket handshake that verifies shared sessions; a socket
-/// failure leaves it out with a warning.
-pub fn capture(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
+/// record the socket handshake that verifies shared sessions. A socket
+/// failure leaves it out and is returned beside the snapshot for the caller
+/// to report.
+pub fn capture(
+    backend_spec: &Backend,
+    shared: Option<&Connector<'_>>,
+) -> Result<(Snapshot, Option<String>)> {
     let mut snapshot = capture_twice(backend_spec, None)?;
-    if let Some(connect) = shared {
-        // Hosts keep the stdio handshake either way; only a cacheable socket
-        // handshake can verify shared sessions.
-        let socket = capture_twice(backend_spec, Some(connect)).and_then(|socket| {
-            if socket.lazy {
-                Ok(socket)
-            } else {
-                Err("the socket handshake is not stable across sessions".into())
-            }
-        });
-        match socket {
-            Ok(socket) => snapshot.socket = Some(Box::new(socket)),
-            Err(error) => eprintln!(
-                "{} shared MCP capture failed: {error}; shared sessions skip snapshot verification until `asuite sync --tools {} --apply` recaptures it",
-                backend_spec.tool, backend_spec.tool
-            ),
+    let Some(connect) = shared else {
+        return Ok((snapshot, None));
+    };
+    match capture_twice(backend_spec, Some(connect))
+        .and_then(|socket| verifiable(&snapshot, socket))
+    {
+        Ok(socket) => {
+            snapshot.socket = Some(Box::new(socket));
+            Ok((snapshot, None))
         }
+        Err(error) => Ok((snapshot, Some(error.to_string()))),
     }
-    Ok(snapshot)
+}
+
+/// Hosts keep the stdio handshake either way; only a stable socket handshake
+/// that covers every handshake stdio answers can verify shared sessions.
+fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
+    if !socket.lazy {
+        return Err("the socket handshake is not stable across sessions".into());
+    }
+    let coverage = |snapshot: &Snapshot| {
+        (
+            snapshot.initialize.keys().cloned().collect::<Vec<_>>(),
+            [
+                snapshot.server_discover.is_some(),
+                snapshot.stateless_tools_list.is_some(),
+                snapshot.skills_list.is_some(),
+                snapshot.resources_list.is_some(),
+                snapshot.resources_templates_list.is_some(),
+            ],
+            snapshot.skills_get.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let (expected, actual) = (coverage(stdio), coverage(&socket));
+    if expected != actual {
+        return Err(format!(
+            "the socket handshake covers initialize {:?} and stateless {:?}, but stdio covers initialize {:?} and stateless {:?}",
+            actual.0, actual.1, expected.0, expected.1
+        )
+        .into());
+    }
+    Ok(socket)
 }
 
 fn capture_twice(backend_spec: &Backend, shared: Option<&Connector<'_>>) -> Result<Snapshot> {
@@ -95,7 +122,10 @@ fn capture_once(
         let tools_list = response.get("result").cloned();
         if tools_list.is_none() && shared.is_some() {
             // A partial socket handshake would silently skip verification.
-            return Err(format!("socket tools/list failed after initialize {version}").into());
+            let error = response.get("error").cloned().unwrap_or_default();
+            return Err(
+                format!("socket tools/list failed after initialize {version}: {error}").into(),
+            );
         }
         if let Some(tools_list) = tools_list {
             initialize.insert(
@@ -372,22 +402,22 @@ done
         Ok(client)
     }
 
+    /// Answers the same methods as the stdio backend, with a different tool list.
     fn socket_answer(request: &Value, list_changed: bool) -> Option<Value> {
-        let result = match request["method"].as_str() {
-            Some("initialize" | "server/discover") => {
-                json!({"capabilities":{"tools":{"listChanged":list_changed}}})
+        Some(match request["method"].as_str() {
+            Some("initialize") => {
+                json!({"result":{"capabilities":{"tools":{"listChanged":list_changed}}}})
             }
-            Some("tools/list") => json!({"tools":[{"name":"socket-only"}]}),
-            _ => json!({}),
-        };
-        Some(json!({"result": result}))
+            Some("tools/list") => json!({"result":{"tools":[{"name":"socket-only"}]}}),
+            _ => json!({"error":{"code":-32601,"message":"unknown"}}),
+        })
     }
 
     fn capture_with(respond: fn(&Value) -> Option<Value>) -> Snapshot {
         let directory = TempDir::new().unwrap();
         let backend = stdio_backend(directory.path());
         let connect = |_: &Path| socket_session(respond);
-        capture(&backend, Some(&connect)).unwrap()
+        capture(&backend, Some(&connect)).unwrap().0
     }
 
     #[test]
@@ -416,6 +446,20 @@ done
     fn socket_tools_list_error_after_initialize_fails_socket_capture() {
         let snapshot = capture_with(|request| {
             if request["method"] == "tools/list" && request["id"] == 103 {
+                return Some(json!({"error":{"code":-32603,"message":"broken"}}));
+            }
+            socket_answer(request, false)
+        });
+        assert!(snapshot.lazy);
+        assert!(snapshot.socket.is_none());
+    }
+
+    #[test]
+    fn socket_internal_initialize_error_fails_socket_capture() {
+        let snapshot = capture_with(|request| {
+            if request["method"] == "initialize"
+                && request["params"]["protocolVersion"] == "2025-06-18"
+            {
                 return Some(json!({"error":{"code":-32603,"message":"broken"}}));
             }
             socket_answer(request, false)

@@ -173,7 +173,7 @@ mcp = { server = "plain-fixture" }
             ("ASUITE_FIXTURE_NO_LISTEN", "socket listener disabled"),
             (
                 "ASUITE_FIXTURE_SOCKET_TOOLS_ERROR",
-                "socket tools/list failed",
+                r#"socket tools/list failed after initialize 2024-11-05: {"code":-32603,"message":"fixture"}"#,
             ),
         ] {
             fs::remove_file(&path).unwrap();

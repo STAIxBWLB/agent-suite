@@ -123,8 +123,13 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                 tool,
                 version,
                 |backend, shared, lease| {
+                    let stdio_only = |reason: &str| {
+                        eprintln!(
+                            "{id} {version}: shared MCP capture failed: {reason}; shared sessions skip snapshot verification until `asuite sync --tools {id} --apply` recaptures it"
+                        );
+                    };
                     let Some(env_allowlist) = shared else {
-                        return suite_shim::capture(backend, None);
+                        return Ok(suite_shim::capture(backend, None)?.0);
                     };
                     // A private suite home keeps capture off the live shared socket;
                     // /tmp keeps its socket path short whatever the suite home is.
@@ -134,10 +139,10 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                     {
                         Ok(private) => private,
                         Err(error) => {
-                            eprintln!(
-                                "{id} {version}: cannot create a private capture directory in /tmp: {error}; capturing over stdio, so shared sessions skip snapshot verification"
-                            );
-                            return suite_shim::capture(backend, None);
+                            stdio_only(&format!(
+                                "cannot create a private capture directory in /tmp: {error}"
+                            ));
+                            return Ok(suite_shim::capture(backend, None)?.0);
                         }
                     };
                     let version = version.to_string();
@@ -153,26 +158,25 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                             lease,
                             cwd,
                         )
-                        .map_err(|error| {
-                            // The private home and its backend log go away with capture.
-                            let log = private
-                                .path()
-                                .join("run/mcp")
-                                .join(id)
-                                .join(format!("{version}.log"));
-                            let tail = std::fs::read_to_string(log).unwrap_or_default();
-                            let tail = tail.lines().rev().take(5).collect::<Vec<_>>();
-                            if tail.is_empty() {
-                                return error;
-                            }
-                            let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
-                            std::io::Error::new(
-                                error.kind(),
-                                format!("{error}; backend log: {tail}"),
-                            )
-                        })
                     };
-                    suite_shim::capture(backend, Some(&connect))
+                    let (snapshot, socket_error) = suite_shim::capture(backend, Some(&connect))?;
+                    if let Some(error) = socket_error {
+                        // The private home and its backend log go away with capture.
+                        let log = private
+                            .path()
+                            .join("run/mcp")
+                            .join(id)
+                            .join(format!("{version}.log"));
+                        let log = std::fs::read_to_string(log).unwrap_or_default();
+                        let tail = log.lines().rev().take(5).collect::<Vec<_>>();
+                        if tail.is_empty() {
+                            stdio_only(&error);
+                        } else {
+                            let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+                            stdio_only(&format!("{error}; backend log: {tail}"));
+                        }
+                    }
+                    Ok(snapshot)
                 },
             )
         {

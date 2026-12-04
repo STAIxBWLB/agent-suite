@@ -63,9 +63,10 @@ fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
     };
     let (expected, actual) = (coverage(stdio), coverage(&socket));
     if expected != actual {
+        // Skill URIs come from the backend, so they stay on the private lines.
         return Err(format!(
-            "the socket handshake covers initialize {:?} and stateless {:?}, but stdio covers initialize {:?} and stateless {:?}",
-            actual.0, actual.1, expected.0, expected.1
+            "the socket handshake covers initialize {:?}, stateless {:?} and {} skills/get results, but stdio covers initialize {:?}, stateless {:?} and {} skills/get results\nsocket skills/get {:?}\nstdio skills/get {:?}",
+            actual.0, actual.1, actual.2.len(), expected.0, expected.1, expected.2.len(), actual.2, expected.2
         )
         .into());
     }
@@ -200,7 +201,11 @@ fn capture_once(
                 if let Some(error) = response.get("error")
                     && stdio.is_some_and(|stdio| stdio.skills_get.contains_key(&key))
                 {
-                    return Err(rpc_failure(&format!("socket skills/get {key}"), error));
+                    return Err(rpc_failure_for(
+                        "socket skills/get",
+                        &format!("uri {key}: "),
+                        error,
+                    ));
                 }
                 if let Some(result) = response.get("result").cloned() {
                     skills_get.insert(key, result);
@@ -246,9 +251,18 @@ fn capture_once(
 /// A failure whose first line names only the call and JSON-RPC code; the
 /// backend-supplied error follows on later lines for a private diagnostic.
 fn rpc_failure(call: &str, error: &Value) -> Box<dyn std::error::Error + Send + Sync> {
+    rpc_failure_for(call, "", error)
+}
+
+/// `subject` (such as a backend-supplied URI) stays on the private lines.
+fn rpc_failure_for(
+    call: &str,
+    subject: &str,
+    error: &Value,
+) -> Box<dyn std::error::Error + Send + Sync> {
     let code = error.get("code").and_then(Value::as_i64);
     let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
-    format!("{call} failed with JSON-RPC code {code}\n{error}").into()
+    format!("{call} failed with JSON-RPC code {code}\n{subject}{error}").into()
 }
 
 fn has_skills_extension(discover: &Value) -> bool {
@@ -534,6 +548,38 @@ done
                 && error.contains("stateless"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn backend_supplied_skill_uris_stay_off_the_summary_line() {
+        let error = rpc_failure_for(
+            "socket skills/get",
+            "uri secret://skill: ",
+            &json!({"code":-32603}),
+        )
+        .to_string();
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert_eq!(
+            summary,
+            "socket skills/get failed with JSON-RPC code -32603"
+        );
+        assert!(detail.contains("secret://skill"), "{detail}");
+
+        let directory = TempDir::new().unwrap();
+        let (mut stdio, _) = capture(&stdio_backend(directory.path()), None).unwrap();
+        stdio
+            .skills_get
+            .insert("secret://skill".into(), json!({"content":"skill"}));
+        let mut socket = stdio.clone();
+        socket.skills_get.clear();
+        let error = verifiable(&stdio, socket).unwrap_err().to_string();
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert!(
+            summary.contains("0 skills/get results") && summary.contains("1 skills/get results"),
+            "{summary}"
+        );
+        assert!(!summary.contains("secret://skill"), "{summary}");
+        assert!(detail.contains("secret://skill"), "{detail}");
     }
 
     #[test]

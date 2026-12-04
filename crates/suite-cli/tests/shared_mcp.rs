@@ -202,6 +202,20 @@ mcp = { server = "plain-fixture" }
             assert!(recaptured["socket"].is_object(), "{recaptured}");
             assert!(!kept.exists());
         }
+        // A claimed stale marker survives a capture whose launcher cannot be resolved.
+        let marker = snapshots.join(format!("{VERSION}.stale"));
+        fs::write(&marker, "handshake result differs").unwrap();
+        let launcher = suite.join(format!("pkgs/shared-fixture/{VERSION}/server.py"));
+        let moved = launcher.with_extension("moved");
+        fs::rename(&launcher, &moved).unwrap();
+        let mut sync = command(binary);
+        sync.args(["sync", "--tools", "shared-fixture", "--apply"]);
+        sync.output().unwrap();
+        fs::rename(&moved, &launcher).unwrap();
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "handshake result differs"
+        );
     }
 }
 

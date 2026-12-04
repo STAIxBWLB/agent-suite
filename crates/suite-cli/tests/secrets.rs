@@ -972,3 +972,88 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     home.assert_no_leak();
     empty.assert_no_leak();
 }
+
+#[test]
+fn import_refuses_unsafe_destinations_before_any_write() {
+    let mut home = Home::new();
+    seed(&mut home);
+    let source = home.root.join("tree");
+    fs::create_dir_all(source.join("zz")).unwrap();
+    fs::write(source.join("a.env"), "TOKEN=new\n").unwrap();
+    fs::write(source.join("zz/token.env"), "TOKEN=other\n").unwrap();
+    let outside = home.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let destination = home.secrets().join("store/zz");
+    let source_arg = source.to_str().unwrap();
+    for loose in [false, true] {
+        let reason = if loose {
+            fs::remove_file(&destination).unwrap();
+            fs::create_dir(&destination).unwrap();
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
+            "group or world accessible"
+        } else {
+            symlink(&outside, &destination).unwrap();
+            "is a symlink"
+        };
+        let before = tree(&home.secrets());
+        let source_before = tree(&source);
+        let preview = home.fails(&["import", source_arg]);
+        assert!(preview.contains(reason));
+        let applied = home.fails(&["import", source_arg, "--apply"]);
+        assert!(applied.contains(reason));
+        assert_eq!(tree(&home.secrets()), before);
+        assert_eq!(tree(&source), source_before);
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+    home.assert_no_leak();
+}
+
+#[test]
+fn wrong_type_doctor_repair_quarantines_without_overwriting_a_secret() {
+    use std::os::unix::net::UnixListener;
+
+    let mut home = Home::new();
+    home.ok(
+        &["set", "wrong.aside", "--kind", "value", "--apply"],
+        VALUE_ONE.as_bytes(),
+    );
+    let store = home.secrets().join("store");
+    let wrong = store.join("wrong.env");
+    let _socket = UnixListener::bind(&wrong).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&home.ok(&["doctor", "--json"], b"")).unwrap();
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "secrets-type")
+        .unwrap();
+    let repair = finding["repair"].as_str().unwrap();
+    assert!(repair.contains("mv -n "));
+    let output = Command::new("/bin/sh")
+        .env_clear()
+        .env("HOME", home.root.join("h"))
+        .env("AGENTHUB_HOME", home.root.join("a"))
+        .env("AGENT_SUITE_HOME", home.suite())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-c", repair])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(!wrong.exists());
+    assert_eq!(home.get(&["get", "wrong.aside"]), VALUE_ONE);
+    let quarantine = fs::read_dir(home.suite())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".secrets-quarantine.")
+        })
+        .unwrap();
+    assert_eq!(mode(&quarantine), 0o700);
+    assert!(quarantine.join("item").exists());
+    home.assert_no_leak();
+}

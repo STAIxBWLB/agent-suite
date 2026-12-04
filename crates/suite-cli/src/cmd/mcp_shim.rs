@@ -202,6 +202,8 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                                 .create_new(true)
                                 .mode(0o600)
                                 .open(&kept)?;
+                            // The create mode passes through the umask; keep it 0600.
+                            file.set_permissions(PermissionsExt::from_mode(0o600))?;
                             if !detail.is_empty() {
                                 writeln!(file, "{detail}")?;
                             }

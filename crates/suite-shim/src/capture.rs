@@ -70,6 +70,18 @@ fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
         )
         .into());
     }
+    // The host sees stdio's negotiated version, so the socket must run the same one.
+    for (requested, stdio) in &stdio.initialize {
+        let negotiated =
+            |result: &InitializeSnapshot| result.initialize.get("protocolVersion").cloned();
+        let (expected, actual) = (negotiated(stdio), negotiated(&socket.initialize[requested]));
+        if expected != actual {
+            return Err(format!(
+                "the socket negotiates a different protocol version than stdio for initialize {requested}\nsocket {actual:?}\nstdio {expected:?}"
+            )
+            .into());
+        }
+    }
     Ok(socket)
 }
 
@@ -325,7 +337,7 @@ impl Session {
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             return Ok(Self {
                 input: Box::new(stream.try_clone()?),
-                output: spawn_reader(stream.try_clone()?),
+                output: spawn_reader(stream.try_clone()?, true),
                 child: None,
                 stream: Some(stream),
             });
@@ -340,7 +352,7 @@ impl Session {
         let output = child.stdout.take().ok_or("backend stdout was not piped")?;
         Ok(Self {
             input: Box::new(child.stdin.take().ok_or("backend stdin was not piped")?),
-            output: spawn_reader(output),
+            output: spawn_reader(output, false),
             child: Some(child),
             stream: None,
         })
@@ -393,12 +405,25 @@ impl Drop for Session {
     }
 }
 
-fn spawn_reader(output: impl Read + Send + 'static) -> Receiver<std::io::Result<Option<Vec<u8>>>> {
+/// `require_newline` applies the shared relay's rule: a socket response that
+/// ends before its newline is an error, not a frame.
+fn spawn_reader(
+    output: impl Read + Send + 'static,
+    require_newline: bool,
+) -> Receiver<std::io::Result<Option<Vec<u8>>>> {
     let (sender, receiver) = mpsc::sync_channel(8);
     thread::spawn(move || {
         let mut reader = BufReader::new(output);
         loop {
-            let frame = backend::read_frame(&mut reader);
+            let frame = backend::read_frame(&mut reader).and_then(|frame| {
+                if require_newline && frame.as_ref().is_some_and(|frame| !frame.ends_with(b"\n")) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "shared backend response ended before its newline",
+                    ));
+                }
+                Ok(frame)
+            });
             let ended = matches!(frame, Ok(None) | Err(_));
             if sender.send(frame).is_err() || ended {
                 break;
@@ -453,8 +478,17 @@ done
                 let Some(mut response) = respond(&request) else {
                     return;
                 };
+                // `_unterminated` sends the response without its newline, then closes.
+                let unterminated = response
+                    .as_object_mut()
+                    .and_then(|response| response.remove("_unterminated"))
+                    .is_some();
                 response["jsonrpc"] = json!("2.0");
                 response["id"] = id;
+                if unterminated {
+                    let _ = write!(writer, "{response}");
+                    return;
+                }
                 if writeln!(writer, "{response}").is_err() {
                     return;
                 }
@@ -513,6 +547,43 @@ done
         });
         assert!(snapshot.lazy);
         assert!(snapshot.socket.is_none());
+    }
+
+    #[test]
+    fn socket_negotiating_another_protocol_fails_socket_capture() {
+        let (snapshot, error) = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "initialize" {
+                response["result"]["protocolVersion"] = json!("socket-only");
+            }
+            Some(response)
+        });
+        assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert!(
+            summary.starts_with("the socket negotiates a different protocol version"),
+            "{error}"
+        );
+        assert!(
+            !summary.contains("socket-only") && detail.contains("socket-only"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unterminated_socket_frame_fails_socket_capture() {
+        // The shared relay rejects a response that ends before its newline.
+        let (snapshot, error) = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "tools/list" && request["id"].as_u64() < Some(200) {
+                response["_unterminated"] = json!(true);
+            }
+            Some(response)
+        });
+        assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        assert!(error.contains("ended before its newline"), "{error}");
     }
 
     #[test]

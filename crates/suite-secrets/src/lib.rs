@@ -373,6 +373,17 @@ impl Secrets {
         if !apply {
             return Ok(change);
         }
+        let restored = prev_index.remove(id.as_str());
+        let retired = index.remove(id.as_str());
+        if let Some(entry) = restored {
+            index.insert(id.to_string(), entry);
+        }
+        if let (true, Some(entry)) = (present, retired) {
+            prev_index.insert(id.to_string(), entry);
+        }
+        // Both resulting indexes must fit before either generation moves.
+        fits("index.toml", &index)?;
+        fits("prev.toml", &prev_index)?;
         let current = self.store_path(id);
         let swap = self
             .root
@@ -385,14 +396,6 @@ impl Secrets {
         fs::rename(&previous, &current)?;
         if present {
             fs::rename(&swap, &previous)?;
-        }
-        let restored = prev_index.remove(id.as_str());
-        let retired = index.remove(id.as_str());
-        if let Some(entry) = restored {
-            index.insert(id.to_string(), entry);
-        }
-        if let (true, Some(entry)) = (present, retired) {
-            prev_index.insert(id.to_string(), entry);
         }
         self.write_index("index.toml", &index)?;
         self.write_index("prev.toml", &prev_index)?;
@@ -594,15 +597,8 @@ impl Secrets {
         for (id, entry) in retiring {
             previous.insert(id.to_string(), retired_entry(entry.clone()));
         }
-        for (name, index) in [("index.toml", current), ("prev.toml", &previous)] {
-            if Self::index_bytes(index)?.len() as u64 > MAX_INDEX_BYTES {
-                return Err(format!(
-                    "{name} would exceed {MAX_INDEX_BYTES} bytes; remove unused secrets or shorten descriptions"
-                )
-                .into());
-            }
-        }
-        Ok(())
+        fits("index.toml", current)?;
+        fits("prev.toml", &previous).map(drop)
     }
 
     /// Refuse an unsafe `secrets/`, `store/` or `prev/` whether or not an
@@ -652,7 +648,19 @@ impl Secrets {
         self.check_directories()?;
         self.read_index("index.toml")?;
         self.read_index("prev.toml")?;
-        self.check_tree(&self.root.join("receipts.jsonl"))
+        let receipts = self.root.join("receipts.jsonl");
+        self.check_tree(&receipts)?;
+        // The receipt is appended last, so it must be appendable before anything moves.
+        match fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&receipts)
+        {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(path_error("open", &receipts, error))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn write_secret(&self, id: &Id, value: &[u8]) -> Result<()> {
@@ -693,13 +701,7 @@ impl Secrets {
     pub(crate) fn write_index(&self, name: &str, index: &Index) -> Result<()> {
         let path = self.root.join(name);
         self.check_tree(&path)?;
-        let bytes = Self::index_bytes(index)?;
-        if bytes.len() as u64 > MAX_INDEX_BYTES {
-            return Err(format!(
-                "{name} would exceed {MAX_INDEX_BYTES} bytes; remove unused secrets or shorten descriptions"
-            )
-            .into());
-        }
+        let bytes = fits(name, index)?;
         write_private(&self.root, &path, &bytes)
     }
 
@@ -775,6 +777,18 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+/// The bytes of `index` when they fit the index bound.
+fn fits(name: &str, index: &Index) -> Result<Vec<u8>> {
+    let bytes = Secrets::index_bytes(index)?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err(format!(
+            "{name} would exceed {MAX_INDEX_BYTES} bytes; remove unused secrets or shorten descriptions"
+        )
+        .into());
+    }
+    Ok(bytes)
 }
 
 /// The previous-generation entry of a value that had none in the index.

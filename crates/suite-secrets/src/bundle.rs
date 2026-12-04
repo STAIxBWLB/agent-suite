@@ -61,8 +61,17 @@ pub fn export(
     }
     let identities = identity.map(read_identities).transpose()?;
     let actual = check_destination(secrets, to)?;
+    // A case-insensitive volume can spell one file two ways; compare inodes too.
+    let same_file = |identity: &Path| -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(resolve(identity)? == actual
+            || match (fs::metadata(identity), fs::metadata(&actual)) {
+                (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+                _ => false,
+            })
+    };
     if let Some(identity) = identity
-        && resolve(identity)? == actual
+        && same_file(identity)?
     {
         return Err("--to names the --identity file; write the bundle elsewhere".into());
     }

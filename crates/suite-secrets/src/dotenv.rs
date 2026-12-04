@@ -49,7 +49,8 @@ pub fn get(bytes: &[u8], key: &str) -> Result<Vec<u8>> {
     parse(bytes)?
         .into_iter()
         .find_map(|(name, value)| (name == key).then_some(value))
-        .ok_or_else(|| format!("variable {key} is not set").into())
+        // The name is never echoed: it may be a value pasted into the wrong place.
+        .ok_or_else(|| "the requested variable is not set".into())
 }
 
 pub fn valid_key(key: &str) -> bool {

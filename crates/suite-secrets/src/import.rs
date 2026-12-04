@@ -89,10 +89,14 @@ pub fn plan(directory: &Path, take: &[String], skip: &[String]) -> Result<Vec<Ro
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     for (path, metadata, archived) in files {
-        let source = path.strip_prefix(directory)?.to_string_lossy().into_owned();
+        let relative = path.strip_prefix(directory)?;
+        let source = relative.to_string_lossy().into_owned();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let forced = take.iter().any(|pattern| glob(pattern, &source));
-        let outcome = if metadata.file_type().is_symlink() {
+        // apply reopens `source`, so a name it cannot spell exactly is skipped.
+        let outcome = if relative.to_str().is_none() {
+            Err("name is not UTF-8".to_owned())
+        } else if metadata.file_type().is_symlink() {
             Err("symlink".to_owned())
         } else if !metadata.is_file() {
             Err("not a regular file".to_owned())

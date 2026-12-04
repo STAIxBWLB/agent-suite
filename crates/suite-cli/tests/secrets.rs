@@ -746,6 +746,32 @@ fn writes_check_every_destination_and_fresh_homes_work() {
     ]);
     assert!(error.contains("names the --identity file"), "{error}");
     assert_eq!(fs::read_to_string(&identity_file).unwrap(), private);
+    // Another name for the same file (as on a case-insensitive volume) too.
+    let other_name = home.root.join("identity-link.txt");
+    fs::hard_link(&identity_file, &other_name).unwrap();
+    let other_name = other_name.display().to_string();
+    let error = home.fails(&[
+        "export",
+        "--to",
+        &other_name,
+        "--recipient",
+        &recipient,
+        "--identity",
+        &identity_arg,
+        "--apply",
+    ]);
+    assert!(error.contains("names the --identity file"), "{error}");
+    assert_eq!(fs::read_to_string(&identity_file).unwrap(), private);
+
+    // A receipt that cannot be appended refuses a write before anything moves.
+    let receipts = home.secrets().join("receipts.jsonl");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o400)).unwrap();
+    home.fails(&["set", "io/bot-token", "--kind", "value", "--apply"]);
+    assert_eq!(home.get(&["get", "io/bot-token"]), VALUE_ONE);
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A value pasted as a variable name is not echoed (the output scan covers stderr).
+    home.fails(&["get", "services/api.env", "--key", VALUE_TWO]);
 
     // A FIFO at a secret path is not a regular file.
     let status = Command::new("mkfifo")

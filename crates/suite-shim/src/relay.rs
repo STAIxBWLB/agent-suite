@@ -1618,7 +1618,6 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         ] {
             input_tx.send(frame.as_bytes().to_vec()).unwrap();
         }
-        let started = Instant::now();
         thread::scope(|scope| {
             let relay = scope.spawn(|| {
                 run_inner(
@@ -1638,10 +1637,17 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                     },
                 )
             });
-            wait_for_output(&output, r#""ok":true"#);
-            assert!(started.elapsed() < Duration::from_secs(5));
+            // Poll without panicking inside the scope, so a regression
+            // fails the test instead of hanging the join.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = false;
+            while !seen && Instant::now() < deadline {
+                seen = String::from_utf8_lossy(&output.lock().unwrap()).contains(r#""ok":true"#);
+                thread::sleep(Duration::from_millis(10));
+            }
             drop(input_tx);
             relay.join().unwrap().unwrap();
+            assert!(seen, "the first call was held back");
         });
         server_thread.join().unwrap();
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();

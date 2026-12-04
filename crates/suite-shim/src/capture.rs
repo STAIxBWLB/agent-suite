@@ -438,9 +438,12 @@ impl Session {
                 .map_err(|error| format!("the {method} response is not JSON\n{error}"))?;
             if response.get("id") == Some(&json!(id)) {
                 // A malformed socket envelope must not be recorded.
-                if self.stream.is_some() && response.get("jsonrpc") != Some(&json!("2.0")) {
+                if self.stream.is_some()
+                    && (response.get("jsonrpc") != Some(&json!("2.0"))
+                        || response.get("method").is_some())
+                {
                     return Err(format!(
-                        "the socket {method} response is not a JSON-RPC 2.0 envelope\n{response}"
+                        "the socket {method} response is not a JSON-RPC 2.0 response envelope\n{response}"
                     )
                     .into());
                 }
@@ -719,11 +722,18 @@ done
             }
             Some(response)
         });
-        for (snapshot, error) in [missing, wrong] {
+        let request_shaped = capture_with(|request| {
+            let mut response = socket_answer(request, false)?;
+            if request["method"] == "tools/list" {
+                response["method"] = json!("tools/list");
+            }
+            Some(response)
+        });
+        for (snapshot, error) in [missing, wrong, request_shaped] {
             assert!(snapshot.socket.is_none());
             let error = error.unwrap();
             assert!(
-                error.contains("tools/list response is not a JSON-RPC 2.0 envelope\n"),
+                error.contains("tools/list response is not a JSON-RPC 2.0 response envelope\n"),
                 "{error}"
             );
         }

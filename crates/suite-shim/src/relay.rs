@@ -94,11 +94,10 @@ fn run_inner(
                 } else {
                     None
                 };
-                if recorded.len() < 16
-                    && request
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_handshake_method)
+                if request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|method| records(method, recorded.len()))
                 {
                     recorded.push(RecordedRequest { frame, expected });
                 }
@@ -221,7 +220,7 @@ fn run_inner(
                     } else {
                         None
                     };
-                    if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
+                    if method.is_some_and(|method| records(method, recorded.len())) {
                         recorded.push(RecordedRequest { frame, expected });
                     }
                     continue;
@@ -261,7 +260,7 @@ fn run_inner(
                         verification_deadline = Some(Instant::now() + verification_timeout);
                     }
                 }
-                if method.is_some_and(is_handshake_method) && recorded.len() < 16 {
+                if method.is_some_and(|method| records(method, recorded.len())) {
                     recorded.push(RecordedRequest {
                         frame: frame.clone(),
                         expected: None,
@@ -637,6 +636,15 @@ fn replay_handshake(
         child.send(&frame)?;
     }
     Ok(probe)
+}
+
+/// Whether a handshake request is kept for replay. Other handshake calls
+/// stop at 16, so repeated cached discovery cannot crowd out the legacy
+/// initialize sequence, which is kept up to a hard bound of 32.
+fn records(method: &str, recorded: usize) -> bool {
+    is_handshake_method(method)
+        && (recorded < 16
+            || (recorded < 32 && matches!(method, "initialize" | "notifications/initialized")))
 }
 
 fn is_handshake_method(method: &str) -> bool {
@@ -1624,6 +1632,16 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 .any(|response| response["id"] == 10 && response["result"] == json!({"ok":true})),
             "{output}"
         );
+    }
+
+    #[test]
+    fn cached_discovery_cannot_crowd_out_the_initialize_sequence() {
+        assert!(records("server/discover", 15));
+        assert!(!records("server/discover", 16));
+        assert!(records("initialize", 16));
+        assert!(records("notifications/initialized", 31));
+        assert!(!records("initialize", 32));
+        assert!(!records("tools/call", 0));
     }
 
     #[test]

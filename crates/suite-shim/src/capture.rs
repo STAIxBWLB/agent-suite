@@ -443,8 +443,11 @@ impl Session {
                     && response.get("error").is_some()
                 {
                     // Backend text goes below the summary line.
+                    let code = response
+                        .pointer("/error/code")
+                        .map_or_else(|| "none".to_owned(), Value::to_string);
                     return Err(format!(
-                        "the socket {method} response carries both result and error\n{response}"
+                        "the socket {method} response carries both result and error (code {code})\n{response}"
                     )
                     .into());
                 }
@@ -659,7 +662,7 @@ done
         assert!(snapshot.socket.is_none());
         let error = error.unwrap();
         assert!(
-            error.contains("response carries both result and error"),
+            error.contains("tools/list response carries both result and error (code -32603)\n"),
             "{error}"
         );
     }

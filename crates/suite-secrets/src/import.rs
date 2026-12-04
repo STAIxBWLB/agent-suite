@@ -161,14 +161,13 @@ pub fn plan(directory: &Path, take: &[String], skip: &[String]) -> Result<Vec<Ro
     Ok(rows)
 }
 
-/// Skip, in the preview, each taken row whose destination the store refuses
-/// (an existing secret above it or secrets below it); apply checks again
+/// Skip ID conflicts but refuse unsafe destinations. Apply checks again
 /// under the lock.
 pub fn mark_destination_conflicts(secrets: &Secrets, rows: &mut [Row]) -> Result<()> {
     for row in rows.iter_mut() {
         let Some(id) = &row.id else { continue };
-        if let Err(error) = secrets.check_writable(&[&Id::parse(id)?]) {
-            row.skipped = Some(error.to_string());
+        if let Some(conflict) = secrets.destination_conflict(&Id::parse(id)?)? {
+            row.skipped = Some(conflict);
             row.id = None;
             row.kind = None;
         }

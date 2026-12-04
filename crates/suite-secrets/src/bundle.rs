@@ -7,7 +7,7 @@
 
 use crate::{
     Id, Index, MAX_INDEX_BYTES, MAX_VALUE_BYTES, Result, Secrets, parse_index, read_private,
-    resolve, validate_value,
+    resolve, validate_date, validate_value,
 };
 use age::x25519;
 use serde::Serialize;
@@ -270,29 +270,50 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
     // Raw members: the default iterator would consume PAX and GNU link
     // records silently. Only a GNU long name for the next file is accepted,
     // which the exporter writes for a path over 100 bytes.
-    let mut long_name: Option<String> = None;
-    for entry in tar::Archive::new(archive).entries()?.raw(true) {
-        let mut entry = entry?;
-        end = entry.raw_file_position() + entry.size().div_ceil(512) * 512;
+    let mut long_name = None;
+    let mut ordinals = BTreeMap::new();
+    for (position, entry) in tar::Archive::new(archive)
+        .entries()
+        .map_err(|_| "cannot read the bundle archive")?
+        .raw(true)
+        .enumerate()
+    {
+        let ordinal = position + 1;
+        let reject = |reason: &str| format!("bundle member {ordinal}: {reason}");
+        let mut entry = entry.map_err(|_| reject("invalid tar header"))?;
+        end = entry
+            .size()
+            .div_ceil(512)
+            .checked_mul(512)
+            .and_then(|size| entry.raw_file_position().checked_add(size))
+            .ok_or_else(|| reject("invalid tar member size"))?;
         let kind = entry.header().entry_type();
         if kind == tar::EntryType::GNULongName && long_name.is_none() && entry.size() <= 4096 {
             let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
+            entry
+                .read_to_end(&mut bytes)
+                .map_err(|_| reject("cannot read member contents"))?;
             while bytes.last() == Some(&0) {
                 bytes.pop();
             }
-            long_name = Some(
-                String::from_utf8(bytes)
-                    .map_err(|_| "the bundle holds a name that is not UTF-8")?,
-            );
+            long_name = Some((
+                String::from_utf8(bytes).map_err(|_| reject("name is not UTF-8"))?,
+                ordinal,
+            ));
             continue;
         }
         if kind != tar::EntryType::Regular {
-            return Err("the bundle holds an entry that is not a regular file".into());
+            return Err(reject("entry is not a regular file").into());
         }
         let path = match long_name.take() {
-            Some(path) => path,
-            None => entry.path()?.to_string_lossy().into_owned(),
+            Some((path, _)) => path,
+            None => entry
+                .path()
+                .map_err(|_| reject("invalid path encoding"))?
+                .into_owned()
+                .into_os_string()
+                .into_string()
+                .map_err(|_| reject("name is not UTF-8"))?,
         };
         let limit = if path == "index.toml" {
             MAX_INDEX_BYTES
@@ -300,24 +321,27 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
             MAX_VALUE_BYTES
         };
         if entry.size() > limit {
-            return Err(format!("the bundle holds an entry larger than {limit} bytes").into());
+            return Err(reject(&format!("entry is larger than {limit} bytes")).into());
         }
         let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|_| reject("cannot read member contents"))?;
         if path == "index.toml" && index.is_none() {
-            let text = String::from_utf8(bytes).map_err(|_| "the bundle index is not UTF-8")?;
-            index = Some(parse_index(&text).map_err(|error| format!("the bundle index: {error}"))?);
+            let text = String::from_utf8(bytes).map_err(|_| reject("index is not UTF-8"))?;
+            index = Some(parse_index(&text).map_err(|error| reject(&error.to_string()))?);
         } else if let Some(id) = path.strip_prefix("store/")
             && Id::parse(id).is_ok()
             && !files.contains_key(id)
         {
             files.insert(id.to_owned(), bytes);
+            ordinals.insert(id.to_owned(), ordinal);
         } else {
-            return Err(format!("the bundle holds an unexpected entry {path:?}").into());
+            return Err(reject("unexpected or duplicate archive path").into());
         }
     }
-    if long_name.is_some() {
-        return Err("the bundle ends with a name record and no file".into());
+    if let Some((_, ordinal)) = long_name {
+        return Err(format!("bundle member {ordinal}: name record has no file").into());
     }
     // The iterator also stops at a bare EOF; require the two zero end blocks.
     let rest = usize::try_from(end)
@@ -336,11 +360,18 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
         let segments = id.split('/').collect::<Vec<_>>();
         (1..segments.len()).any(|depth| files.contains_key(&segments[..depth].join("/")))
     }) {
-        return Err(format!("the bundle secret {id} sits under another bundled secret").into());
+        return Err(format!(
+            "bundle member {}: file sits under another bundled secret",
+            ordinals[id]
+        )
+        .into());
     }
     for (id, entry) in &index {
-        validate_value(entry.kind, &files[id])
-            .map_err(|error| format!("the bundle secret {id}: {error}"))?;
+        let invalid = |error| format!("bundle member {}: {error}", ordinals[id]);
+        if let Some(expires) = &entry.expires {
+            validate_date(expires).map_err(invalid)?;
+        }
+        validate_value(entry.kind, &files[id]).map_err(invalid)?;
     }
     Ok((index, files))
 }
@@ -429,6 +460,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unpack_diagnostics_never_include_a_member_name() {
+        const MARKER: &str = "fixture-credential-name";
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, MARKER, &b"x"[..]).unwrap();
+        let error = unpack(&builder.into_inner().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "bundle member 1: unexpected or duplicate archive path"
+        );
+        assert!(!error.contains(MARKER));
+
+        // Even a syntactically valid secret ID is untrusted until validation ends.
+        let files = BTreeMap::from([(MARKER.to_owned(), Vec::new())]);
+        let index = format!("[{MARKER}]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\n");
+        let error = unpack(&archive(index.as_bytes(), &files).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("bundle member 2: "));
+        assert!(!error.contains(MARKER));
+    }
+
+    #[test]
+    fn restore_refuses_invalid_expiry_before_creating_the_store() {
+        use age::secrecy::ExposeSecret;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let secrets = Secrets::new(&fixture.path().join("suite")).unwrap();
+        let identity = x25519::Identity::generate();
+        let identity_path = fixture.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret()).unwrap();
+        fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let bundle = fixture.path().join("bundle.age");
+        let files = BTreeMap::from([("credential".to_owned(), b"fixture value".to_vec())]);
+        let index = b"[credential]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\nexpires = \"2026-02-30\"\n";
+        let plain = archive(index, &files).unwrap();
+        let recipient = identity.to_public();
+        let encryptor =
+            age::Encryptor::with_recipients([&recipient as &dyn age::Recipient].into_iter())
+                .unwrap();
+        let mut writer = encryptor
+            .wrap_output(fs::File::create(&bundle).unwrap())
+            .unwrap();
+        writer.write_all(&plain).unwrap();
+        writer.finish().unwrap();
+
+        for apply in [false, true] {
+            let error = restore(&secrets, &bundle, &identity_path, apply)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "bundle member 2: invalid --expires date: use YYYY-MM-DD"
+            );
+            assert!(!secrets.root().exists());
+        }
+    }
+
+    #[test]
     fn unpack_refuses_unexpected_entries() {
         let files = BTreeMap::from([("a/b".to_owned(), b"v".to_vec())]);
         let index = b"[\"a/b\"]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\n";
@@ -477,7 +571,7 @@ mod tests {
         let empty = BTreeMap::from([("a/b".to_owned(), Vec::new())]);
         let error = unpack(&archive(index, &empty).unwrap()).unwrap_err();
         assert!(
-            error.to_string().starts_with("the bundle secret a/b: "),
+            error.to_string().starts_with("bundle member 2: "),
             "{error}"
         );
     }

@@ -417,7 +417,7 @@ impl Secrets {
             self.root.join("store"),
             self.root.join("prev"),
         ] {
-            match inspect_private(&directory, true) {
+            match inspect_private(&directory, true, self.quarantine_parent()) {
                 Err(finding) if finding.code != "missing" => {
                     findings.push(finding);
                     if directory == self.root {
@@ -686,30 +686,58 @@ impl Secrets {
         Ok(())
     }
 
-    /// Check every path a write of `ids` touches before anything moves: the
-    /// trees above them, and no id below another secret or above one.
+    /// Check every path a write of `ids` touches before anything moves.
     pub(crate) fn check_writable(&self, ids: &[&Id]) -> Result<()> {
+        self.check_directories()?;
         let batch = ids.iter().map(|id| id.as_str()).collect::<BTreeSet<_>>();
         for id in ids {
-            for base in [self.root.join("store"), self.root.join("prev")] {
-                let segments = id.as_str().split('/').collect::<Vec<_>>();
-                for depth in 1..segments.len() {
-                    let prefix = segments[..depth].join("/");
-                    let taken = batch.contains(prefix.as_str())
-                        || fs::symlink_metadata(base.join(&prefix))
-                            .is_ok_and(|metadata| !metadata.is_dir());
-                    if taken {
-                        return Err(format!("{id} would sit under the secret {prefix}").into());
-                    }
+            if let Some(conflict) = self.destination_conflict(id)? {
+                return Err(conflict.into());
+            }
+            for (index, _) in id.as_str().match_indices('/') {
+                let prefix = &id.as_str()[..index];
+                if batch.contains(prefix) {
+                    return Err(format!("{id} would sit under the secret {prefix}").into());
                 }
-                let path = base.join(id.as_str());
-                if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                    return Err(format!("{id} is a directory of other secrets").into());
-                }
-                self.check_tree(&path)?;
             }
         }
         Ok(())
+    }
+
+    /// A valid file/namespace collision can be skipped. Unsafe paths cannot.
+    pub(crate) fn destination_conflict(&self, id: &Id) -> Result<Option<String>> {
+        let mut conflict = None;
+        for base in [self.root.join("store"), self.root.join("prev")] {
+            self.inspect_tree_as(&base, true).map_err(finding_error)?;
+            let mut path = base.clone();
+            let mut segments = id.as_str().split('/').peekable();
+            while let Some(segment) = segments.next() {
+                path.push(segment);
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(path_error("inspect", &path, error)),
+                };
+                inspect_private(&path, metadata.is_dir(), self.quarantine_parent())
+                    .map_err(finding_error)?;
+                let is_leaf = segments.peek().is_none();
+                if metadata.is_file() && !is_leaf {
+                    let prefix = path.strip_prefix(&base)?;
+                    conflict.get_or_insert_with(|| {
+                        format!("{id} would sit under the secret {}", prefix.display())
+                    });
+                    break;
+                }
+                if metadata.is_dir() && is_leaf {
+                    conflict.get_or_insert_with(|| format!("{id} is a directory of other secrets"));
+                }
+            }
+        }
+        Ok(conflict)
+    }
+
+    fn quarantine_parent(&self) -> &Path {
+        self.root.parent().expect("secrets root has a suite home")
     }
 
     /// The store root with symlinks resolved, through its nearest existing ancestor.
@@ -862,7 +890,11 @@ impl Secrets {
             if let Some(component) = component {
                 current.push(component);
             }
-            match inspect_private(&current, directory || position < last) {
+            match inspect_private(
+                &current,
+                directory || position < last,
+                self.quarantine_parent(),
+            ) {
                 Ok(()) => {}
                 Err(finding) if finding.code == "missing" => return Ok(()),
                 Err(finding) => return Err(finding),
@@ -939,8 +971,16 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
 /// `walk_store`'s files as (id, path) and its findings.
 pub(crate) type Walk = (Vec<(Id, PathBuf)>, Vec<Finding>);
 
+fn finding_error(finding: Finding) -> Box<dyn std::error::Error + Send + Sync> {
+    format!("{}; {}", finding.detail, finding.repair).into()
+}
+
 /// Check one path: `directory` expects a `0700` directory, otherwise a `0600` file.
-fn inspect_private(path: &Path, directory: bool) -> std::result::Result<(), Finding> {
+fn inspect_private(
+    path: &Path,
+    directory: bool,
+    quarantine_parent: &Path,
+) -> std::result::Result<(), Finding> {
     let finding = |code, detail: String, repair: String| Finding {
         code,
         subject: path.display().to_string(),
@@ -984,7 +1024,10 @@ fn inspect_private(path: &Path, directory: bool) -> std::result::Result<(), Find
                     "regular file"
                 }
             ),
-            format!("mv {quoted} {}", shell_quote(&path.with_extension("aside"))),
+            format!(
+                "quarantine=\"$(mktemp -d {})\" && mv -n {quoted} \"$quarantine/item\"",
+                shell_quote(&quarantine_parent.join(".secrets-quarantine.XXXXXXXX"))
+            ),
         ));
     }
     // SAFETY: geteuid has no preconditions.
@@ -1271,7 +1314,7 @@ pub(crate) fn ensure_private_dir(root: &Path, directory: &Path) -> Result<()> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(path_error("create", &step, error)),
         }
-        if let Err(finding) = inspect_private(&step, true) {
+        if let Err(finding) = inspect_private(&step, true, root.parent().unwrap_or(root)) {
             return Err(format!("{}; {}", finding.detail, finding.repair).into());
         }
     }
@@ -1360,7 +1403,7 @@ mod tests {
         let file = directory.path().join("secret");
         fs::write(&file, "v").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        inspect_private(&file, false).unwrap();
+        inspect_private(&file, false, directory.path()).unwrap();
         let acl = |entry: &str| {
             let status = Command::new("chmod")
                 .args(["+a", entry])
@@ -1370,9 +1413,9 @@ mod tests {
             assert!(status.success());
         };
         acl("everyone deny delete");
-        inspect_private(&file, false).unwrap();
+        inspect_private(&file, false, directory.path()).unwrap();
         acl("everyone allow read");
-        let finding = inspect_private(&file, false).unwrap_err();
+        let finding = inspect_private(&file, false, directory.path()).unwrap_err();
         assert_eq!(finding.code, "secrets-acl");
         assert!(
             finding.repair.starts_with("chmod -N "),

@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "suite-secrets"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "age",
  "libc",

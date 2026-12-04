@@ -7,7 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 python3 scripts/bench-mcp-shim.py --self-check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-scripts/check-crate-edges.sh
+scripts/check-crate-edges.sh --self-check
 scripts/check-vendor.sh
 scripts/check-vendor-tamper.sh
 scripts/check-transcripts.sh

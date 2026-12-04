@@ -2,7 +2,7 @@
 
 ## Workflow
 
-- Plan of record: issue #1. Implement only a phase spec (`U1` to `U5`) the owner has started, on a branch `<type>/<N>-<slug>` inside `.worktrees/`, with a draft PR.
+- Plan of record: issue #1. Implement only a phase spec (`U1` to `U6`) the owner has started, on a branch `<type>/<N>-<slug>` inside `.worktrees/`, with a draft PR.
 - When code must differ from the spec, change the spec issue first.
 - Conventional English commits that reference the issue. Add no `Co-authored-by` trailer unless asked.
 - Keep internal hostnames, private addresses, account and tunnel ids, person names and credentials out of code, fixtures, commits, issues and PRs.
@@ -16,6 +16,7 @@
 
 ## Invariants
 
+- A secret value appears only on the standard output of `asuite secrets get` and in the environment of the command `exec` becomes: never in another output, error, receipt, log or JSON field. Values are read from standard input, never from arguments.
 - A write to a host config, console plugin manifest or service unit previews by default and changes files only with `--apply`. It preserves foreign keys and formatting, refuses a symlinked config file and records a receipt that restores the before image.
 - Install, update and rollback also refresh owned console plugin manifests after activation, as specified in issue #3.
 - A running process keeps the version it started with. Activation moves `current` for new processes only and stops nothing.

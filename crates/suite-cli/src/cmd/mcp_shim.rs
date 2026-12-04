@@ -153,6 +153,24 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
                             lease,
                             cwd,
                         )
+                        .map_err(|error| {
+                            // The private home and its backend log go away with capture.
+                            let log = private
+                                .path()
+                                .join("run/mcp")
+                                .join(id)
+                                .join(format!("{version}.log"));
+                            let tail = std::fs::read_to_string(log).unwrap_or_default();
+                            let tail = tail.lines().rev().take(5).collect::<Vec<_>>();
+                            if tail.is_empty() {
+                                return error;
+                            }
+                            let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+                            std::io::Error::new(
+                                error.kind(),
+                                format!("{error}; backend log: {tail}"),
+                            )
+                        })
                     };
                     suite_shim::capture(backend, Some(&connect))
                 },

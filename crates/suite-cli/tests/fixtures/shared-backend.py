@@ -34,6 +34,8 @@ def reply(request, context):
             "cacheScope": "private",
             "_meta": {STAT + "serverInfo": INFO},
         }
+    elif method == "tools/list" and context["shared"] and os.environ.get("ASUITE_FIXTURE_SOCKET_TOOLS_ERROR"):
+        return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": "fixture"}}
     elif method == "tools/list":
         # Like vmem, the socket serves a schema that differs from stdio.
         transport = "socket" if context["shared"] else "stdio"

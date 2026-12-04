@@ -92,7 +92,12 @@ fn capture_once(
         };
         session.notify("notifications/initialized", json!({}))?;
         let response = session.request(index as u64 + 100, "tools/list", json!({}))?;
-        if let Some(tools_list) = response.get("result").cloned() {
+        let tools_list = response.get("result").cloned();
+        if tools_list.is_none() && shared.is_some() {
+            // A partial socket handshake would silently skip verification.
+            return Err(format!("socket tools/list failed after initialize {version}").into());
+        }
+        if let Some(tools_list) = tools_list {
             initialize.insert(
                 (*version).to_owned(),
                 InitializeSnapshot {
@@ -225,6 +230,8 @@ impl Session {
     ) -> Result<Self> {
         if let Some(connect) = shared {
             let stream = connect(working_directory)?;
+            // Bound writes as well as reads so a stalled backend cannot hold sync.
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             return Ok(Self {
                 input: Box::new(stream.try_clone()?),
                 output: spawn_reader(stream.try_clone()?),
@@ -340,7 +347,8 @@ done
         }
     }
 
-    /// Serve one socket session; `respond` returns None to drop the connection.
+    /// Serve one socket session; `respond` returns the response's `result` or
+    /// `error` member, or None to drop the connection.
     fn socket_session(respond: fn(&Value) -> Option<Value>) -> io::Result<UnixStream> {
         let (client, server) = UnixStream::pair()?;
         thread::spawn(move || {
@@ -351,10 +359,11 @@ done
                 let Some(id) = request.get("id").cloned() else {
                     continue;
                 };
-                let Some(result) = respond(&request) else {
+                let Some(mut response) = respond(&request) else {
                     return;
                 };
-                let response = json!({"jsonrpc":"2.0", "id":id, "result":result});
+                response["jsonrpc"] = json!("2.0");
+                response["id"] = id;
                 if writeln!(writer, "{response}").is_err() {
                     return;
                 }
@@ -364,13 +373,14 @@ done
     }
 
     fn socket_answer(request: &Value, list_changed: bool) -> Option<Value> {
-        Some(match request["method"].as_str() {
+        let result = match request["method"].as_str() {
             Some("initialize" | "server/discover") => {
                 json!({"capabilities":{"tools":{"listChanged":list_changed}}})
             }
             Some("tools/list") => json!({"tools":[{"name":"socket-only"}]}),
-            _ => return Some(json!({})),
-        })
+            _ => json!({}),
+        };
+        Some(json!({"result": result}))
     }
 
     fn capture_with(respond: fn(&Value) -> Option<Value>) -> Snapshot {
@@ -398,6 +408,18 @@ done
     #[test]
     fn unstable_socket_handshake_keeps_the_stdio_snapshot_cacheable() {
         let snapshot = capture_with(|request| socket_answer(request, true));
+        assert!(snapshot.lazy);
+        assert!(snapshot.socket.is_none());
+    }
+
+    #[test]
+    fn socket_tools_list_error_after_initialize_fails_socket_capture() {
+        let snapshot = capture_with(|request| {
+            if request["method"] == "tools/list" && request["id"] == 103 {
+                return Some(json!({"error":{"code":-32603,"message":"broken"}}));
+            }
+            socket_answer(request, false)
+        });
         assert!(snapshot.lazy);
         assert!(snapshot.socket.is_none());
     }

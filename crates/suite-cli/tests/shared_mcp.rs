@@ -154,11 +154,11 @@ mcp = { server = "plain-fixture" }
     if !lifetime {
         // A failed socket capture leaves `socket` out, and the next sync recaptures it.
         let path = snapshots.join(format!("{VERSION}.json"));
-        let sync = |no_listen: bool| {
+        let sync = |failure: Option<&str>| {
             let mut sync = command(binary);
             sync.args(["sync", "--tools", "shared-fixture", "--apply"]);
-            if no_listen {
-                sync.env("ASUITE_FIXTURE_NO_LISTEN", "1");
+            if let Some(failure) = failure {
+                sync.env(failure, "1");
             }
             // A failed socket capture still writes the stdio snapshot, so sync succeeds.
             let output = checked(sync.output().unwrap());
@@ -169,12 +169,21 @@ mcp = { server = "plain-fixture" }
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             )
         };
-        fs::remove_file(&path).unwrap();
-        let (failed, stderr) = sync(true);
-        assert!(failed.get("socket").is_none(), "{failed}");
-        assert!(stderr.contains("shared MCP capture failed"), "{stderr}");
-        let (recaptured, _) = sync(false);
-        assert!(recaptured["socket"].is_object(), "{recaptured}");
+        for (failure, reason) in [
+            ("ASUITE_FIXTURE_NO_LISTEN", "socket listener disabled"),
+            (
+                "ASUITE_FIXTURE_SOCKET_TOOLS_ERROR",
+                "socket tools/list failed",
+            ),
+        ] {
+            fs::remove_file(&path).unwrap();
+            let (failed, stderr) = sync(Some(failure));
+            assert!(failed.get("socket").is_none(), "{failed}");
+            assert!(stderr.contains("shared MCP capture failed"), "{stderr}");
+            assert!(stderr.contains(reason), "{stderr}");
+            let (recaptured, _) = sync(None);
+            assert!(recaptured["socket"].is_object(), "{recaptured}");
+        }
     }
 }
 

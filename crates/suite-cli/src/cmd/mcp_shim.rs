@@ -124,25 +124,29 @@ const CAPTURE_SOCKET: &str = "s.sock";
 /// Bytes of a capture backend's log kept beside a failed snapshot.
 const LOG_TAIL: u64 = 64 * 1024;
 
-/// Copy at most the last [`LOG_TAIL`] bytes of `log`, naming what was left out.
-/// The backend may still be appending, so the read is bounded too.
-fn copy_tail(log: &std::path::Path, out: &mut impl Write) -> std::io::Result<u64> {
+/// Read at most the last [`LOG_TAIL`] bytes of `log`, naming what was left
+/// out. The backend may still be appending, so the read is bounded too.
+fn read_tail(log: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let mut log = std::fs::File::open(log)?;
     let skip = log.metadata()?.len().saturating_sub(LOG_TAIL);
+    let mut out = Vec::new();
     if skip > 0 {
         writeln!(out, "[backend log: first {skip} bytes omitted]")?;
         log.seek(SeekFrom::Start(skip))?;
     }
-    std::io::copy(&mut log.take(LOG_TAIL), out)
+    log.take(LOG_TAIL).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Write the backend's capture diagnostics to the private `kept` file.
-/// `Ok(false)` means there was nothing to keep.
+/// Returns whether anything was kept, and a failure to write the log tail
+/// after the diagnostic (which then stays). A missing or unreadable backend
+/// log is not a failure: there is just nothing to copy.
 fn keep_details(
     kept: &std::path::Path,
     detail: &str,
     log: Option<&std::path::Path>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<(bool, Option<std::io::Error>)> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -153,29 +157,37 @@ fn keep_details(
     if !detail.is_empty() {
         writeln!(file, "{detail}")?;
     }
-    // The diagnostic above stays even if the log copy fails.
-    let copied = log
-        .map_or(Ok(0), |log| copy_tail(log, &mut file))
-        .unwrap_or(0);
-    Ok(!detail.is_empty() || copied > 0)
+    let tail = log.and_then(|log| read_tail(log).ok()).unwrap_or_default();
+    let failure = file.write_all(&tail).and_then(|()| file.flush()).err();
+    Ok((
+        !detail.is_empty() || (!tail.is_empty() && failure.is_none()),
+        failure,
+    ))
 }
 
 /// The warning's pointer to the kept details, or why they could not be kept.
-fn details_note(kept: &std::path::Path, written: std::io::Result<bool>) -> String {
-    match written {
-        Ok(true) => format!("; details: {}", kept.display()),
-        Ok(false) => {
-            let _ = std::fs::remove_file(kept);
-            String::new()
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(kept);
-            format!(
-                "; could not keep the details in {}: {error}",
+fn details_note(
+    kept: &std::path::Path,
+    written: std::io::Result<(bool, Option<std::io::Error>)>,
+) -> String {
+    let failure = match written {
+        Ok((true, None)) => return format!("; details: {}", kept.display()),
+        Ok((true, Some(error))) => {
+            return format!(
+                "; details: {} (copying the backend log into it failed: {error})",
                 kept.display()
-            )
+            );
         }
-    }
+        Ok((false, None)) => None,
+        Ok((false, Some(error))) | Err(error) => Some(error),
+    };
+    let _ = std::fs::remove_file(kept);
+    failure.map_or_else(String::new, |error| {
+        format!(
+            "; could not keep the details in {}: {error}",
+            kept.display()
+        )
+    })
 }
 
 pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
@@ -266,7 +278,7 @@ pub(super) fn capture(context: &Context, versions: &BTreeMap<String, Version>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_TAIL, copy_tail, details_note, keep_details};
+    use super::{LOG_TAIL, details_note, keep_details, read_tail};
 
     #[test]
     fn capture_details_write_failure_is_reported() {
@@ -298,17 +310,40 @@ mod tests {
         let mut text = vec![b'a'; 10];
         text.extend(std::iter::repeat_n(b'b', LOG_TAIL as usize));
         std::fs::write(&log, &text).unwrap();
-        let mut out = Vec::new();
-        copy_tail(&log, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let out = String::from_utf8(read_tail(&log).unwrap()).unwrap();
         let (note, tail) = out.split_once('\n').unwrap();
         assert_eq!(note, "[backend log: first 10 bytes omitted]");
         assert_eq!(tail.len() as u64, LOG_TAIL);
         assert!(tail.bytes().all(|byte| byte == b'b'));
 
         std::fs::write(&log, "short").unwrap();
-        let mut out = Vec::new();
-        copy_tail(&log, &mut out).unwrap();
-        assert_eq!(out, b"short");
+        assert_eq!(read_tail(&log).unwrap(), b"short");
+    }
+
+    #[test]
+    fn log_tail_write_failure_keeps_the_diagnostic_and_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("capture.log");
+        std::fs::write(&kept, "detail\n").unwrap();
+        let failure = std::io::Error::other("disk full");
+        let note = details_note(&kept, Ok((true, Some(failure))));
+        assert_eq!(
+            note,
+            format!(
+                "; details: {} (copying the backend log into it failed: disk full)",
+                kept.display()
+            )
+        );
+        assert!(kept.exists());
+
+        let note = details_note(&kept, Ok((false, Some(std::io::Error::other("disk full")))));
+        assert_eq!(
+            note,
+            format!(
+                "; could not keep the details in {}: disk full",
+                kept.display()
+            )
+        );
+        assert!(!kept.exists());
     }
 }

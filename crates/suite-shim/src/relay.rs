@@ -1431,7 +1431,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         );
 
         // The legacy initialize sequence is still replayed, unarmed.
-        let initialize = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#;
+        let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";
         let recorded = [RecordedRequest {
             frame: initialize.to_vec(),
             expected: Some(json!({})),
@@ -1448,6 +1448,13 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         assert!(!verifiable);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].1, None);
+        let mut lines = io::BufReader::new(&server).lines();
+        let sent: Vec<Value> = (0..2)
+            .map(|_| serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap())
+            .collect();
+        assert_eq!(sent[0]["method"], "initialize");
+        assert_eq!(sent[0]["id"], 1);
+        assert_eq!(sent[1]["method"], "notifications/initialized");
     }
 
     #[test]

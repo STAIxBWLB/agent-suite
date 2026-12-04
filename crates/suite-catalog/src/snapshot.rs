@@ -34,6 +34,15 @@ pub fn stale_path(store: &Store, tool: &str, version: &Version) -> PathBuf {
         .join(format!("{version}.stale"))
 }
 
+/// Where a failed shared capture keeps its private backend log.
+pub fn capture_log_path(store: &Store, tool: &str, version: &Version) -> PathBuf {
+    store
+        .home()
+        .join("snapshots")
+        .join(tool)
+        .join(format!("{version}.capture.log"))
+}
+
 pub fn mark_stale(store: &Store, tool: &str, version: &Version, detail: &str) -> Result<()> {
     let path = stale_path(store, tool, version);
     let directory = path.parent().ok_or("snapshot marker has no parent")?;

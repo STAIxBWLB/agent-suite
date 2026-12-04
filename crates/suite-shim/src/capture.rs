@@ -151,17 +151,36 @@ fn capture_once(
 
     let mut stateless = Session::start(spec, working_directory, shared)?;
     let metadata = json!({"_meta":{"io.modelcontextprotocol/protocolVersion": STATELESS_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}});
-    let discover = stateless.request(201, "server/discover", metadata.clone())?;
-    let server_discover = discover.get("result").cloned();
-    let stateless_list = stateless.request(202, "tools/list", metadata.clone())?;
-    let stateless_tools_list = stateless_list.get("result").cloned();
+    // A socket error on a call stdio answered names the backend's cause.
+    let result =
+        |method: &str, captured: fn(&Snapshot) -> bool, response: Value| -> Result<Option<Value>> {
+            match response.get("error") {
+                Some(error) if stdio.is_some_and(captured) => {
+                    Err(format!("socket {method} failed: {error}").into())
+                }
+                _ => Ok(response.get("result").cloned()),
+            }
+        };
+    let server_discover = result(
+        "server/discover",
+        |stdio| stdio.server_discover.is_some(),
+        stateless.request(201, "server/discover", metadata.clone())?,
+    )?;
+    let stateless_tools_list = result(
+        "tools/list",
+        |stdio| stdio.stateless_tools_list.is_some(),
+        stateless.request(202, "tools/list", metadata.clone())?,
+    )?;
     let mut skills_list = None;
     let mut skills_get = BTreeMap::new();
     let mut resources_list = None;
     let mut resources_templates_list = None;
     if server_discover.as_ref().is_some_and(has_skills_extension) {
-        let listed = stateless.request(203, "skills/list", metadata.clone())?;
-        skills_list = listed.get("result").cloned();
+        skills_list = result(
+            "skills/list",
+            |stdio| stdio.skills_list.is_some(),
+            stateless.request(203, "skills/list", metadata.clone())?,
+        )?;
         if let Some(skills) = skills_list
             .as_ref()
             .and_then(|result| result.get("skills"))
@@ -177,19 +196,26 @@ fn capture_once(
                     "skills/get",
                     json!({"_meta":{"io.modelcontextprotocol/protocolVersion":STATELESS_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}, "uri":key}),
                 )?;
+                if let Some(error) = response.get("error")
+                    && stdio.is_some_and(|stdio| stdio.skills_get.contains_key(&key))
+                {
+                    return Err(format!("socket skills/get {key} failed: {error}").into());
+                }
                 if let Some(result) = response.get("result").cloned() {
                     skills_get.insert(key, result);
                 }
             }
         }
-        resources_list = stateless
-            .request(204, "resources/list", metadata.clone())?
-            .get("result")
-            .cloned();
-        resources_templates_list = stateless
-            .request(205, "resources/templates/list", metadata)?
-            .get("result")
-            .cloned();
+        resources_list = result(
+            "resources/list",
+            |stdio| stdio.resources_list.is_some(),
+            stateless.request(204, "resources/list", metadata.clone())?,
+        )?;
+        resources_templates_list = result(
+            "resources/templates/list",
+            |stdio| stdio.resources_templates_list.is_some(),
+            stateless.request(205, "resources/templates/list", metadata)?,
+        )?;
     }
     stateless.stop();
 
@@ -479,6 +505,22 @@ done
         let error = error.unwrap();
         assert!(
             error.contains("socket initialize 2025-06-18 failed") && error.contains("broken"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn socket_stateless_error_names_the_backend_cause() {
+        let (snapshot, error) = capture_with(|request| {
+            if request["id"] == 202 {
+                return Some(json!({"error":{"code":-32603,"message":"stateless"}}));
+            }
+            socket_answer(request, false)
+        });
+        assert!(snapshot.socket.is_none());
+        let error = error.unwrap();
+        assert!(
+            error.contains("socket tools/list failed") && error.contains("stateless"),
             "{error}"
         );
     }

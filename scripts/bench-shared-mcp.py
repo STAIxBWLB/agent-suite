@@ -178,8 +178,10 @@ def verify_hello_fallback(binary, cwd, case, socket_path):
             client = Client(binary, "shared-fixture", cwd, client_env(case), case["mode"])
             try:
                 client.initialize()
-                # The snapshot answers with the stdio schema the fallback backend serves.
+                # The snapshot answers with the stdio schema the fallback backend
+                # serves, before any backend starts.
                 assert client.tool_description() == "stdio"
+                assert subprocess.run(["pgrep", "-P", str(client.process.pid)]).returncode == 1
                 result = client.context_response(client.context_request())
                 assert result["shared"] is False, result
                 assert result["cwd"] == str(cwd) and result["env"] == case["env"], result
@@ -205,6 +207,7 @@ def verify_fallback(binary, cwd, case, suite):
         try:
             client.initialize()
             assert client.tool_description() == "stdio"
+            assert subprocess.run(["pgrep", "-P", str(client.process.pid)]).returncode == 1
             result = client.context_response(client.context_request())
             assert result["shared"] is False, result
             assert result["cwd"] == str(cwd) and result["env"] == case["env"], result

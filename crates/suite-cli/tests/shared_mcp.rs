@@ -171,20 +171,31 @@ mcp = { server = "plain-fixture" }
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             )
         };
+        let kept = snapshots.join(format!("{VERSION}.capture.log"));
         for (failure, reason) in [
             ("ASUITE_FIXTURE_NO_LISTEN", "socket listener disabled"),
             (
                 "ASUITE_FIXTURE_SOCKET_TOOLS_ERROR",
                 r#"socket tools/list failed after initialize 2024-11-05: {"code":-32603,"message":"fixture"}"#,
             ),
+            // Each capture pass starts its own backend process.
+            ("ASUITE_FIXTURE_PER_PROCESS", "not stable across sessions"),
         ] {
             fs::remove_file(&path).unwrap();
             let (failed, stderr) = sync(Some(failure));
             assert!(failed.get("socket").is_none(), "{failed}");
             assert!(stderr.contains("shared MCP capture failed"), "{stderr}");
-            assert!(stderr.contains(reason), "{stderr}");
+            // A backend's own output is kept privately, never printed.
+            let log = fs::read_to_string(&kept).unwrap_or_default();
+            assert!(
+                stderr.contains(reason)
+                    || log.contains(reason) && stderr.contains(&*kept.to_string_lossy()),
+                "{stderr}\n{log}"
+            );
+            assert!(!stderr.contains("socket listener disabled"), "{stderr}");
             let (recaptured, _) = sync(None);
             assert!(recaptured["socket"].is_object(), "{recaptured}");
+            assert!(!kept.exists());
         }
     }
 }

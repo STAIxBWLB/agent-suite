@@ -39,6 +39,8 @@ def reply(request, context):
     elif method == "tools/list":
         # Like vmem, the socket serves a schema that differs from stdio.
         transport = "socket" if context["shared"] else "stdio"
+        if context["shared"] and os.environ.get("ASUITE_FIXTURE_PER_PROCESS"):
+            transport += f"-{os.getpid()}"
         result = {"tools": [{"name": "context", "description": transport, "inputSchema": {"type": "object"}}]}
     elif method == "skills/list":
         result = {"skills": []}

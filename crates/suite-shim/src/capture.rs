@@ -442,8 +442,9 @@ impl Session {
                     && response.get("result").is_some()
                     && response.get("error").is_some()
                 {
+                    // Backend text goes below the summary line.
                     return Err(format!(
-                        "the socket {method} response carries both result and error"
+                        "the socket {method} response carries both result and error\n{response}"
                     )
                     .into());
                 }

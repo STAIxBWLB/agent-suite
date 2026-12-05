@@ -1590,7 +1590,20 @@ mod tests {
             .write(true)
             .open(secrets.root.join(".lock"))
             .unwrap();
-        writer.try_lock().unwrap();
+        // A child forked by a concurrent test shares doctor's lock descriptor
+        // until it execs, so allow a short wait before calling the lock held (#106).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match writer.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "doctor still holds the store lock"
+                ),
+                Err(error) => panic!("{error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

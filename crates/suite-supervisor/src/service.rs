@@ -977,7 +977,10 @@ fn activate(
                             &format!("could not be published: {}", io::Error::last_os_error()),
                         ));
                     }
-                    fs::remove_file(&staged)?;
+                    // The link is published; a leftover staging name is
+                    // recovered by the next enable or disable, so its removal
+                    // failure must not skip the rollback below.
+                    let _ = fs::remove_file(&staged);
                     Ok(())
                 })();
                 if let Err(error) = published {
@@ -1224,7 +1227,8 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         (Manager::Launchd, true) if !stale => Vec::new(),
         (Manager::Launchd, true) => [manager.unload(), manager.load(&unit)].concat(),
         (Manager::Systemd, true) if !stale => manager.load(&unit),
-        (Manager::Systemd, true) => [manager.load(&unit), vec![manager.restart()]].concat(),
+        // One restart after the reload covers an active and an inactive job.
+        (Manager::Systemd, true) => vec![systemd::reload(), manager.restart()],
     };
     let mut plan = Plan {
         action: "enable",
@@ -1379,6 +1383,9 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // install configuration, so an applied disable reloads first and then
     // refuses drop-ins (an `[Install] Also=` there would disable other units).
     if apply && manager == Manager::Systemd {
+        // A running job from a foreign fragment must be refused before a
+        // reload could switch the label to the asuite file under it.
+        check_manager(&manager.probe(), &unit)?;
         run_commands(&[systemd::reload()])?;
         recheck(
             &unit,
@@ -1610,6 +1617,9 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // systemd answers from its cached definition until daemon-reload, so an
     // applied restart reloads before checking the source and drop-ins.
     if apply && manager == Manager::Systemd {
+        // A running job from a foreign fragment must be refused before a
+        // reload could switch the label to the asuite file under it.
+        check_manager(&manager.probe(), &unit)?;
         run_commands(&[systemd::reload()])?;
         recheck(
             &unit,

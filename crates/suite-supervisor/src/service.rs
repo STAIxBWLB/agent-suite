@@ -537,20 +537,19 @@ fn directory_identity(directory: &Path) -> Result<(u64, u64)> {
 /// before the temporary file is written and again, with the directory's
 /// identity and the unit's image, immediately before the final rename or
 /// removal, so a concurrent replacement is refused rather than overwritten.
-fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<()> {
+/// `identity` is the directory identity taken under the lock.
+fn publish(
+    unit: &Path,
+    root: &Path,
+    identity: (u64, u64),
+    expected: &Image,
+    image: &Image,
+) -> Result<()> {
+    recheck(unit, root, Some(identity), expected)?;
     if expected == image {
-        check_path(unit, root)?;
-        return if read_unit(unit)? == *expected {
-            Ok(())
-        } else {
-            Err(refuse(unit, CHANGED))
-        };
+        return Ok(());
     }
     let directory = unit.parent().ok_or("unit path has no parent")?;
-    check_path(unit, root)?;
-    fs::create_dir_all(directory)?;
-    check_path(unit, root)?;
-    let identity = directory_identity(directory)?;
     if read_unit(unit)? != *expected {
         return Err(refuse(unit, CHANGED));
     }
@@ -735,6 +734,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
+    let identity = identity_of(&unit, apply)?;
     // A line break would end a unit directive early.
     for (what, value) in [
         (
@@ -886,11 +886,18 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         }),
     };
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
-    publish(&unit, &manager.unit_root(paths.user_home), &current, &after)?;
+    let identity = identity.ok_or("an applied enable holds the lock")?;
+    publish(
+        &unit,
+        &manager.unit_root(paths.user_home),
+        identity,
+        &current,
+        &after,
+    )?;
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
-    let identity = identity_of(&unit, true)?;
+    let identity = Some(identity);
     activate(
         manager,
         &unit,
@@ -1032,10 +1039,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         run_commands(&systemd_reload()).map_err(|error| {
             format!("{error}; the unit was removed and its receipt kept, retry disable")
         })?;
-        check_path(&unit, &root)?;
-        if read_unit(&unit)? != existing.before {
-            return Err(refuse(&unit, CHANGED));
-        }
+        recheck(&unit, &root, identity, &existing.before)?;
         receipt::write_receipt(&receipt_file, written, None)?;
         Ok(())
     };
@@ -1062,7 +1066,13 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         result: receipt::image_digest(&existing.before)?,
     });
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
-    publish(&unit, &root, &current, &existing.before)?;
+    publish(
+        &unit,
+        &root,
+        identity.ok_or("an applied disable holds the lock")?,
+        &current,
+        &existing.before,
+    )?;
     // Reload before the receipt goes, so an interrupted disable is retried
     // through the pending transition.
     settle(&written)?;

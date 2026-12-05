@@ -260,7 +260,7 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     } else {
         assert!(calls.contains("systemctl --user daemon-reload"), "{calls}");
         assert!(
-            calls.contains("systemctl --user enable --now agent-suite.service"),
+            calls.contains("systemctl --user enable --now --no-reload agent-suite.service"),
             "{calls}"
         );
     }
@@ -324,7 +324,7 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
         assert!(calls.contains("launchctl kickstart -k gui/"), "{calls}");
     } else {
         assert!(
-            calls.contains("systemctl --user disable --now agent-suite.service"),
+            calls.contains("systemctl --user disable --now --no-reload agent-suite.service"),
             "{calls}"
         );
         assert!(

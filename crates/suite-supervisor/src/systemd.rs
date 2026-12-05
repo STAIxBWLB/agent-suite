@@ -192,12 +192,13 @@ fn systemctl(args: &[&str]) -> Vec<String> {
 pub fn load() -> Vec<Vec<String>> {
     vec![
         systemctl(&["daemon-reload"]),
-        systemctl(&["enable", "--now", UNIT]),
+        // `--no-reload`: only the explicit, rechecked reload may load the unit.
+        systemctl(&["enable", "--now", "--no-reload", UNIT]),
     ]
 }
 
 pub fn unload() -> Vec<Vec<String>> {
-    vec![systemctl(&["disable", "--now", UNIT])]
+    vec![systemctl(&["disable", "--now", "--no-reload", UNIT])]
 }
 
 pub fn reload() -> Vec<String> {

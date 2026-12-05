@@ -253,21 +253,7 @@ fn write_pointer(directory: &Path, name: &str, version: Option<&Version>) -> Res
 pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
     fs::create_dir_all(bin)?;
     let destination = bin.join(LAUNCHER);
-    let mut installed = false;
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata)
-            if metadata.is_file() && file_digest(&destination)? == file_digest(executable)? =>
-        {
-            installed = true;
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!("unsafe launcher file {}", destination.display()).into());
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    if !installed {
+    if !launcher_installed(&destination, executable)? {
         let temporary = Builder::new().prefix(".launcher-").tempfile_in(bin)?;
         fs::copy(executable, temporary.path())?;
         temporary
@@ -282,15 +268,57 @@ pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Check the existing launcher paths without creating or replacing either file.
+pub fn preflight_launcher(bin: &Path, executable: &Path) -> Result<()> {
+    match fs::symlink_metadata(bin) {
+        Ok(_) if !bin.is_dir() => {
+            return Err(format!(
+                "launcher parent {} does not resolve to a directory",
+                bin.display()
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("inspect {}: {error}", bin.display()).into()),
+    }
+    launcher_installed(&bin.join(LAUNCHER), executable)?;
+    let entry = bin.join("asuite");
+    match fs::symlink_metadata(&entry) {
+        Ok(_) if !link_matches(&entry, Path::new(LAUNCHER)) => {
+            Err(format!("foreign suite launcher {}", entry.display()).into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("inspect {}: {error}", entry.display()).into()),
+    }
+}
+
+fn launcher_installed(destination: &Path, executable: &Path) -> Result<bool> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() => {
+            let digest = file_digest(destination)
+                .map_err(|error| format!("read {}: {error}", destination.display()))?;
+            Ok(digest == file_digest(executable)?)
+        }
+        Ok(_) => Err(format!("unsafe launcher file {}", destination.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("inspect {}: {error}", destination.display()).into()),
+    }
+}
+
+fn link_matches(path: &Path, target: &Path) -> bool {
+    fs::read_link(path)
+        .is_ok_and(|current| current == target || same_target(path, &current, target))
+}
+
 fn link(path: &Path, target: &Path, adopt: bool) -> Result<bool> {
     match symlink(target, path) {
         Ok(()) => return Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    if fs::read_link(path)
-        .is_ok_and(|current| current == target || same_target(path, &current, target))
-    {
+    if link_matches(path, target) {
         return Ok(true);
     }
     if adopt {

@@ -344,7 +344,8 @@ pub fn read_entry_receipt(
     Ok(find_receipt(directory, &target, legacy_paths)?.2)
 }
 
-fn find_receipt(
+/// Look up the current target first, then its legacy paths in sync order.
+pub fn find_receipt(
     directory: &Path,
     target: &Target,
     legacy_paths: &[PathBuf],

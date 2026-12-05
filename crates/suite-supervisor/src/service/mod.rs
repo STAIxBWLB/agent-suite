@@ -15,9 +15,11 @@ use suite_hosts::receipt::{self, Image, Receipt};
 /// The launchd label; the systemd unit is `agent-suite.service`.
 pub const LABEL: &str = "ai.staix.agent-suite";
 
+mod applied;
 mod config;
 mod runner;
 mod unit;
+use applied::{read_applied, remove_applied, write_applied};
 
 pub use config::{Service, load_config};
 pub use runner::run;
@@ -61,36 +63,6 @@ fn unit_state(current: &Image, record: Option<&Receipt>, applied: Option<&str>) 
             UnitState::Interrupted
         }
         Some(_) => UnitState::Foreign,
-    }
-}
-
-/// `applied` sits beside the receipt: the digest of the unit image the
-/// manager last loaded through a successful enable sequence.
-fn applied_file(receipt_file: &Path) -> PathBuf {
-    receipt_file.with_extension("applied")
-}
-
-fn read_applied(receipt_file: &Path) -> Result<Option<String>> {
-    let file = applied_file(receipt_file);
-    match fs::read_to_string(&file) {
-        Ok(text) => Ok(Some(text.trim().to_owned())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(refuse(&file, &format!("cannot be read: {error}"))),
-    }
-}
-
-fn write_applied(receipt_file: &Path, image: &Image) -> Result<()> {
-    let file = applied_file(receipt_file);
-    let temporary = file.with_extension(format!("applied.{}.tmp", std::process::id()));
-    fs::write(&temporary, format!("{}\n", receipt::image_digest(image)?))?;
-    fs::rename(&temporary, &file)?;
-    Ok(())
-}
-
-fn remove_applied(receipt_file: &Path) -> Result<()> {
-    match fs::remove_file(applied_file(receipt_file)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
     }
 }
 

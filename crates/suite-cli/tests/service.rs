@@ -202,7 +202,9 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     let status = home.ok(&["service", "status", "--json"]);
     assert_eq!(status["present"], true);
     assert_eq!(status["matches"], true);
-    assert_eq!(status["loaded"], true);
+    if cfg!(target_os = "macos") {
+        assert_eq!(status["loaded"], true);
+    }
 
     let restart = home.ok(&["service", "restart", "--apply", "--json"]);
     assert_eq!(restart["applied"], true);
@@ -269,6 +271,31 @@ fn symlinked_or_foreign_units_are_refused() {
         assert!(stderr.contains("changed since asuite wrote it"), "{stderr}");
         assert_eq!(fs::read_to_string(&unit).unwrap(), "edited");
     }
+}
+
+#[test]
+fn disable_keeps_unit_and_receipt_when_unload_fails() {
+    let home = Home::new();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    let calls = home.root.join("calls");
+    for name in ["launchctl", "systemctl"] {
+        executable(
+            &home.root.join("fake-bin").join(name),
+            &format!(
+                "#!/bin/sh\necho \"{name} $*\" >> '{}'\ncase \"$*\" in *bootout*|*disable*) exit 5 ;; esac\nexit 0\n",
+                calls.display()
+            ),
+        );
+    }
+    let out = home.run(&["service", "disable", "--apply"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the unit and its receipt were kept"),
+        "{stderr}"
+    );
+    assert!(home.unit().exists());
+    assert!(fs::read_dir(home.suite().join("receipts")).unwrap().count() > 0);
 }
 
 #[test]

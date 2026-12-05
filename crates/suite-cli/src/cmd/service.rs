@@ -141,8 +141,10 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
             let services = service::load_config(paths.suite_home, &context.catalog)?;
             let backoff = std::env::var("AGENT_SUITE_SERVICE_BACKOFF_MS")
                 .ok()
-                .and_then(|value| value.parse().ok())
-                .map_or(Duration::from_secs(1), Duration::from_millis);
+                .and_then(|value| value.parse::<u64>().ok())
+                .map_or(Duration::from_secs(1), |ms| {
+                    Duration::from_millis(ms.clamp(10, 60_000))
+                });
             service::run(services, paths.suite_home, backoff)
         }
     }

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use suite_catalog::{Result, catalog::Catalog};
-use suite_hosts::receipt::{self, Image, Receipt, Target};
+use suite_hosts::receipt::{self, Image, Operation, Pending, Receipt, Target};
 
 /// The launchd label; the systemd unit is `agent-suite.service`.
 pub const LABEL: &str = "ai.staix.agent-suite";
@@ -217,10 +217,30 @@ impl Manager {
         }
     }
 
-    fn loaded(self) -> Vec<String> {
-        match self {
+    /// Whether the manager has the service loaded; `None` when it could
+    /// not be asked or its answer is not recognised.
+    pub fn probe(self) -> Option<bool> {
+        let command = match self {
             Self::Launchd => launchd::loaded(uid()),
             Self::Systemd => systemd::loaded(),
+        };
+        let output = Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match self {
+            Self::Launchd if output.status.success() => Some(true),
+            Self::Launchd if stderr.contains("Could not find service") => Some(false),
+            Self::Launchd => None,
+            Self::Systemd if !output.status.success() => None,
+            Self::Systemd => match stdout.trim() {
+                "loaded" => Some(true),
+                "not-found" => Some(false),
+                _ => None,
+            },
         }
     }
 }
@@ -335,6 +355,32 @@ pub struct Paths<'a> {
     pub suite_home: &'a Path,
 }
 
+const CHANGED: &str = "changed since asuite wrote it; move it aside or restore it, then retry";
+
+/// Whether `current` is a state asuite left: the recorded unit, or either
+/// end of an interrupted transition.
+fn owned(current: &Image, record: &Receipt) -> Result<bool> {
+    if *current == record.after {
+        return Ok(true);
+    }
+    let Some(pending) = &record.pending else {
+        return Ok(false);
+    };
+    let digest = receipt::image_digest(current)?;
+    Ok(digest == pending.start || digest == pending.result)
+}
+
+/// Republish `image` only if the unit still holds `expected`.
+fn publish(unit: &Path, expected: &Image, image: &Image) -> Result<()> {
+    if read_unit(unit)? != *expected {
+        return Err(refuse(unit, CHANGED));
+    }
+    if expected != image {
+        write_unit(unit, image)?;
+    }
+    Ok(())
+}
+
 /// Preview or apply `enable`.
 pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
     let unit = manager.unit_path(paths.user_home);
@@ -346,12 +392,9 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     let receipt_file = receipt::receipt_path(&receipts, &target(&unit))?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
     if let Some(existing) = &existing
-        && current != existing.after
+        && !owned(&current, existing)?
     {
-        return Err(refuse(
-            &unit,
-            "changed since asuite wrote it; move it aside or restore it, then retry",
-        ));
+        return Err(refuse(&unit, CHANGED));
     }
     let change = if current == after {
         "unchanged"
@@ -373,22 +416,28 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     if !apply {
         return Ok(plan);
     }
-    // The receipt keeps the first before image across re-enables.
+    // The receipt keeps the first before image across re-enables. It is
+    // published with a pending transition first, so an interrupted write
+    // is recognised and completed by the next enable or disable.
     let before = existing.map_or(current.clone(), |receipt| receipt.before);
-    let record = Receipt {
+    let mut record = Receipt {
         version: 1,
         target: target(&unit),
         intent: receipt::digest(&("asuite-service-enable", &after))?,
         before,
         after: after.clone(),
         owner: Some("asuite".into()),
-        pending: None,
+        pending: Some(Pending {
+            kind: Operation::Apply,
+            start: receipt::image_digest(&current)?,
+            result: receipt::image_digest(&after)?,
+        }),
     };
     fs::create_dir_all(&receipts)?;
-    receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
-    if current != after {
-        write_unit(&unit, &after)?;
-    }
+    let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
+    publish(&unit, &current, &after)?;
+    record.pending = None;
+    receipt::write_receipt(&receipt_file, &written, Some(&record))?;
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     run_commands(&plan.commands)?;
     plan.applied = true;
@@ -416,7 +465,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         applied: false,
         warnings: Vec::new(),
     };
-    let Some(existing) = existing else {
+    let Some(mut existing) = existing else {
         if current.bytes.is_some() {
             return Err(refuse(
                 &unit,
@@ -426,11 +475,8 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         plan.commands.clear();
         return Ok(plan);
     };
-    if current != existing.after {
-        return Err(refuse(
-            &unit,
-            "changed since asuite wrote it; move it aside or restore it, then retry",
-        ));
+    if !owned(&current, &existing)? {
+        return Err(refuse(&unit, CHANGED));
     }
     plan.change = if existing.before.bytes.is_none() {
         "remove"
@@ -440,13 +486,22 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if !apply {
         return Ok(plan);
     }
-    // A unit that is not loaded fails to unload; removing it is still right.
+    // Unload must succeed unless the manager says the service is not loaded;
+    // otherwise the unit and receipt stay so a retry can unload it.
     let (unload, reload) = plan.commands.split_at(manager.unload().len());
-    if let Err(error) = run_commands(unload) {
-        plan.warnings.push(error.to_string());
+    if manager.probe() != Some(false) {
+        run_commands(unload).map_err(|error| {
+            format!("{error}; the unit and its receipt were kept, retry disable once the service manager answers")
+        })?;
     }
-    write_unit(&unit, &existing.before)?;
-    receipt::write_receipt(&receipt_file, &receipt_image, None)?;
+    existing.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&current)?,
+        result: receipt::image_digest(&existing.before)?,
+    });
+    let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
+    publish(&unit, &current, &existing.before)?;
+    receipt::write_receipt(&receipt_file, &written, None)?;
     if let Err(error) = run_commands(reload) {
         plan.warnings.push(error.to_string());
     }
@@ -489,15 +544,7 @@ pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<
     let unit = manager.unit_path(paths.user_home);
     let current = read_unit(&unit)?;
     let expected = Image::new(manager.unit_text(paths.suite_home), 0o644);
-    let probe = manager.loaded();
-    let loaded = Command::new(&probe[0])
-        .args(&probe[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .map(|status| status.success());
+    let loaded = manager.probe();
     Ok(Status {
         manager,
         present: current.bytes.is_some(),
@@ -704,6 +751,30 @@ address = "127.0.0.1:4317"
     }
 
     #[test]
+    fn interrupted_enable_is_recognised_at_either_end() {
+        let before = Image::new("old", 0o644);
+        let after = Image::new("new", 0o644);
+        let mut record = Receipt {
+            version: 1,
+            target: target(Path::new("/h/unit")),
+            intent: "x".into(),
+            before: before.clone(),
+            after: after.clone(),
+            owner: None,
+            pending: None,
+        };
+        assert!(!owned(&before, &record).unwrap());
+        record.pending = Some(Pending {
+            kind: Operation::Apply,
+            start: receipt::image_digest(&before).unwrap(),
+            result: receipt::image_digest(&after).unwrap(),
+        });
+        assert!(owned(&before, &record).unwrap());
+        assert!(owned(&after, &record).unwrap());
+        assert!(!owned(&Image::new("edited", 0o644), &record).unwrap());
+    }
+
+    #[test]
     fn units_name_the_stable_launcher() {
         let suite = Path::new("/h/.agenthub/suite");
         for manager in [Manager::Launchd, Manager::Systemd] {
@@ -712,6 +783,11 @@ address = "127.0.0.1:4317"
             assert!(!text.contains("pkgs/"), "{text}");
         }
         assert!(Manager::Systemd.unit_text(suite).contains("Restart=always"));
+        assert!(
+            !Manager::Systemd
+                .unit_text(suite)
+                .contains("WorkingDirectory")
+        );
         assert!(
             Manager::Launchd
                 .unit_text(suite)

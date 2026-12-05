@@ -19,11 +19,11 @@ fn quote(text: &str) -> String {
     )
 }
 
-/// The unit that keeps `<launcher> service run` alive.
+/// The unit that keeps `<launcher> service run` alive. The runner sets each
+/// child's working directory, so the unit names none.
 pub fn unit_text(launcher: &Path, suite_home: &Path) -> String {
     let launcher = quote(&launcher.display().to_string());
     let environment = quote(&format!("AGENT_SUITE_HOME={}", suite_home.display()));
-    let directory = quote(&suite_home.display().to_string());
     format!(
         "[Unit]
 Description=agent-suite declared services
@@ -31,7 +31,6 @@ Description=agent-suite declared services
 [Service]
 ExecStart={launcher} service run
 Environment={environment}
-WorkingDirectory={directory}
 Restart=always
 RestartSec=1
 
@@ -69,5 +68,5 @@ pub fn restart() -> Vec<String> {
 }
 
 pub fn loaded() -> Vec<String> {
-    systemctl(&["is-active", "--quiet", UNIT])
+    systemctl(&["show", "--property=LoadState", "--value", UNIT])
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Validate both skill entry formats in the tool manifest schema.
+
 - Accept `{name, path}` skill entries in tool manifests, as amem 0.49.0 and 0.50.0 print them.
 
 - Hide known home paths in empty-host URLs and redact quoted or escaped host options, including shell line continuations, in `asuite ps`.

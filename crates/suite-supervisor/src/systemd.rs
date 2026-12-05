@@ -7,18 +7,20 @@ pub const UNIT: &str = "agent-suite.service";
 /// The root of the symlink guard: an absolute `XDG_CONFIG_HOME`, or the
 /// user home when it is unset (so `~/.config` itself is checked).
 pub fn guard_root(user_home: &Path) -> PathBuf {
+    xdg_config_home().unwrap_or_else(|| user_home.to_path_buf())
+}
+
+/// An absolute `XDG_CONFIG_HOME`, spelled without trailing separators or
+/// `.` components (so a symlink is inspected as itself, not its target).
+pub fn xdg_config_home() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+        .map(|value| Path::new(&value).components().collect::<PathBuf>())
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| user_home.to_path_buf())
 }
 
 /// `$XDG_CONFIG_HOME`, defaulting to `~/.config` as the user manager does.
 pub fn config_home(user_home: &Path) -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| user_home.join(".config"))
+    xdg_config_home().unwrap_or_else(|| user_home.join(".config"))
 }
 
 /// `$XDG_CONFIG_HOME/systemd/user/agent-suite.service`.

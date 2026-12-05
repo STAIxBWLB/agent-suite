@@ -419,7 +419,7 @@ fn refuse(unit: &Path, detail: &str) -> Box<dyn std::error::Error + Send + Sync>
 /// configuration root other than the user home (an absolute
 /// `XDG_CONFIG_HOME`) must itself be a real directory.
 fn check_path(unit: &Path, root: &Path) -> Result<()> {
-    if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|value| Path::new(&value) == root)
+    if systemd::xdg_config_home().is_some_and(|value| value == root)
         && fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink())
     {
         return Err(refuse(
@@ -737,30 +737,45 @@ fn activate(
                     "does not point at the asuite unit; remove it by hand, then retry",
                 ));
             }
-            if fs::symlink_metadata(&link).is_err() {
+            let created = fs::symlink_metadata(&link).is_err();
+            if created {
                 fs::create_dir_all(link.parent().ok_or("install link has no parent")?)?;
                 check_install_directory(&link)?;
                 std::os::unix::fs::symlink(unit, &link)?;
             }
-            run_commands(std::slice::from_ref(first))?;
-            let probe = manager.probe();
-            if !probe.loaded_from(unit) {
-                check_manager(&probe, unit)?;
-                return Err(refuse(
-                    unit,
-                    "is not what the user manager loaded after daemon-reload; check that its unit search path includes this directory",
-                ));
-            }
-            check_drop_ins(unit)?;
-            // The reload read the file; it must still be the published one,
-            // and the install link still ours.
-            recheck(unit, root, identity, expected)?;
-            check_install_directory(&link)?;
-            if !systemd::points_at(&link, unit, true) {
-                return Err(refuse(
-                    &link,
-                    "changed during daemon-reload; restore it, then retry",
-                ));
+            // A refusal before start removes the link this attempt created,
+            // so a rejected enable leaves no startup dependency behind.
+            let checked = (|| -> Result<()> {
+                run_commands(std::slice::from_ref(first))?;
+                let probe = manager.probe();
+                if !probe.loaded_from(unit) {
+                    check_manager(&probe, unit)?;
+                    return Err(refuse(
+                        unit,
+                        "is not what the user manager loaded after daemon-reload; check that its unit search path includes this directory",
+                    ));
+                }
+                check_drop_ins(unit)?;
+                recheck(unit, root, identity, expected)?;
+                check_install_directory(&link)?;
+                if !systemd::points_at(&link, unit, true) {
+                    return Err(refuse(
+                        &link,
+                        "changed during daemon-reload; restore it, then retry",
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(error) = checked {
+                if created
+                    && fs::symlink_metadata(&link)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    && systemd::points_at(&link, unit, true)
+                {
+                    let _ = fs::remove_file(&link);
+                    let _ = run_commands(std::slice::from_ref(first));
+                }
+                return Err(error);
             }
             run_commands(rest)?;
             // `start` can exit zero after a failed start job.
@@ -1244,6 +1259,13 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     }
     let command = manager.restart();
     if apply {
+        // The probes ran in between: recheck right before dispatch.
+        recheck(
+            &unit,
+            &manager.unit_root(paths.user_home),
+            identity,
+            &current,
+        )?;
         run_commands(std::slice::from_ref(&command))?;
     }
     Ok(Plan {

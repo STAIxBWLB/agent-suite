@@ -1,6 +1,6 @@
 use super::{Context, print_report, report, write_json};
 use clap::{Args, Subcommand};
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 use suite_catalog::Result;
 use suite_supervisor::service::{self, Manager, Paths, Plan};
 
@@ -149,13 +149,7 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
         }
         Command::Run => {
             let services = service::load_config(paths.suite_home, &context.catalog)?;
-            let backoff = std::env::var("AGENT_SUITE_SERVICE_BACKOFF_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map_or(Duration::from_secs(1), |ms| {
-                    Duration::from_millis(ms.clamp(10, 60_000))
-                });
-            service::run(services, paths.suite_home, backoff)
+            service::run(services, paths.suite_home)
         }
     }
 }

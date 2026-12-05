@@ -152,12 +152,15 @@ fn wait_for(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
 fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
     let home = Home::new();
     let starts = home.root.join("starts");
-    // The fixture records its argument and working directory, then exits.
+    let pid = home.root.join("pid");
+    // The fixture records its argument and working directory, exits on its
+    // first start, and stays alive on the next one.
     executable(
         &home.suite().join("bin/ahub"),
         &format!(
-            "#!/bin/sh\necho \"$1 $(pwd)\" >> '{}'\necho fixture-log\nexit 3\n",
-            starts.display()
+            "#!/bin/sh\nfirst=1; [ -e '{starts}' ] && first=0\necho \"$1 $(pwd)\" >> '{starts}'\necho fixture-log\n[ $first = 1 ] && exit 3\necho $$ > '{pid}'\nexec sleep 120\n",
+            starts = starts.display(),
+            pid = pid.display()
         ),
     );
     fs::write(
@@ -168,14 +171,29 @@ fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
     let mut child = home
         .command()
         .args(["service", "run"])
-        .env("AGENT_SUITE_SERVICE_BACKOFF_MS", "50")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // The production backoff is 1 s, so the restart lands after about a second.
     let restarted = wait_for(Duration::from_secs(20), || {
-        fs::read_to_string(&starts).is_ok_and(|text| text.lines().count() >= 3)
+        fs::read_to_string(&pid).is_ok_and(|text| !text.trim().is_empty())
     });
+    let live = fs::read_to_string(&pid)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    assert!(
+        restarted && alive(&live),
+        "the restarted service is not running"
+    );
     let signalled = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()
@@ -189,10 +207,14 @@ fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
     }
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(restarted, "{stderr}");
     assert!(stopped, "runner ignored SIGTERM: {stderr}");
     assert!(out.status.success(), "{stderr}");
+    assert!(
+        !alive(&live),
+        "the live service outlived the runner: {stderr}"
+    );
     let text = fs::read_to_string(&starts).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
     for line in text.lines() {
         assert_eq!(
             line,
@@ -423,6 +445,24 @@ fn a_label_loaded_from_another_file_is_not_claimed() {
     }
     assert!(!home.unit().exists());
     assert_eq!(home.mutations(), "");
+}
+
+#[test]
+fn a_unit_that_is_not_a_regular_file_is_refused_without_reading() {
+    let home = Home::new();
+    let unit = home.unit();
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&unit).status().unwrap();
+    assert!(made.success());
+    for args in [
+        &["service", "enable", "--apply"][..],
+        &["service", "status"][..],
+    ] {
+        let out = home.run(args);
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("not a regular file"), "{stderr}");
+    }
 }
 
 #[test]

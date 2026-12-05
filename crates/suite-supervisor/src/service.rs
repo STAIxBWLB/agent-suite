@@ -202,6 +202,15 @@ impl Manager {
         }
     }
 
+    /// The directory below which every component of the unit path must be
+    /// a real directory: the user home, or an absolute `XDG_CONFIG_HOME`.
+    pub fn unit_root(self, user_home: &Path) -> PathBuf {
+        match self {
+            Self::Launchd => user_home.to_path_buf(),
+            Self::Systemd => systemd::config_home(user_home),
+        }
+    }
+
     pub fn unit_path(self, user_home: &Path) -> PathBuf {
         match self {
             Self::Launchd => launchd::unit_path(user_home),
@@ -375,10 +384,13 @@ fn refuse(unit: &Path, detail: &str) -> Box<dyn std::error::Error + Send + Sync>
     format!("{}: {detail}", unit.display()).into()
 }
 
-/// Refuse a unit path that is, or sits under, a symlink below the user home.
-fn check_path(unit: &Path, user_home: &Path) -> Result<()> {
+/// Refuse a unit path that is, or sits under, a symlink below `root`.
+fn check_path(unit: &Path, root: &Path) -> Result<()> {
+    if !unit.starts_with(root) {
+        return Err(refuse(unit, "is outside its configuration root"));
+    }
     let mut path = unit;
-    while path != user_home && path.starts_with(user_home) {
+    while path != root {
         if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(refuse(
                 path,
@@ -391,6 +403,25 @@ fn check_path(unit: &Path, user_home: &Path) -> Result<()> {
 }
 
 fn read_unit(unit: &Path) -> Result<Image> {
+    // Check the type and size first, so a FIFO or a huge file is refused
+    // without being opened.
+    match fs::symlink_metadata(unit) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Image::absent()),
+        Err(error) => return Err(refuse(unit, &format!("cannot be read: {error}"))),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(refuse(
+                unit,
+                "is not a regular file; move it aside, then retry",
+            ));
+        }
+        Ok(metadata) if metadata.len() > receipt::CONFIG_LIMIT as u64 => {
+            return Err(refuse(
+                unit,
+                "is larger than a receipt can restore; move it aside, then retry",
+            ));
+        }
+        Ok(_) => {}
+    }
     match fs::read(unit) {
         Ok(bytes) if bytes.len() > receipt::CONFIG_LIMIT => Err(refuse(
             unit,
@@ -485,8 +516,8 @@ fn owned(current: &Image, record: &Receipt) -> Result<bool> {
 /// Republish `image` only if the unit still holds `expected`.
 /// The path is checked again here: the unit and its parents must still be
 /// a regular file (or absent) and real directories.
-fn publish(unit: &Path, user_home: &Path, expected: &Image, image: &Image) -> Result<()> {
-    check_path(unit, user_home)?;
+fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<()> {
+    check_path(unit, root)?;
     if let Ok(metadata) = fs::symlink_metadata(unit)
         && !metadata.file_type().is_file()
     {
@@ -512,7 +543,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         None
     };
     let unit = manager.unit_path(paths.user_home);
-    check_path(&unit, paths.user_home)?;
+    check_path(&unit, &manager.unit_root(paths.user_home))?;
     let text = manager.unit_text(paths.suite_home, paths.search_path);
     let after = Image::new(&text, 0o644);
     let current = read_unit(&unit)?;
@@ -601,7 +632,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         }),
     };
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
-    publish(&unit, paths.user_home, &current, &after)?;
+    publish(&unit, &manager.unit_root(paths.user_home), &current, &after)?;
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
@@ -621,7 +652,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         None
     };
     let unit = manager.unit_path(paths.user_home);
-    check_path(&unit, paths.user_home)?;
+    check_path(&unit, &manager.unit_root(paths.user_home))?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
@@ -687,7 +718,12 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         result: receipt::image_digest(&existing.before)?,
     });
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
-    publish(&unit, paths.user_home, &current, &existing.before)?;
+    publish(
+        &unit,
+        &manager.unit_root(paths.user_home),
+        &current,
+        &existing.before,
+    )?;
     // Reload before the receipt goes, so an interrupted disable is retried
     // through the pending transition.
     run_commands(reload).map_err(|error| {
@@ -707,7 +743,7 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         None
     };
     let unit = manager.unit_path(paths.user_home);
-    check_path(&unit, paths.user_home)?;
+    check_path(&unit, &manager.unit_root(paths.user_home))?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     match receipt::read_receipt(&receipt_file, &target(&unit))?.1 {
@@ -807,9 +843,10 @@ fn spawn(service: &Service, suite_home: &Path) -> io::Result<Child> {
 }
 
 /// Start every declared service and restart one that exits, until SIGTERM
-/// or SIGINT. Backoff starts at `first_backoff`, doubles up to 60 s, and
+/// or SIGINT. Backoff starts at 1 s, doubles up to 60 s, and
 /// resets after 60 s of uptime.
-pub fn run(services: Vec<Service>, suite_home: &Path, first_backoff: Duration) -> Result<()> {
+pub fn run(services: Vec<Service>, suite_home: &Path) -> Result<()> {
+    let first_backoff = Duration::from_secs(1);
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);

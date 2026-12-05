@@ -4,44 +4,64 @@ use std::path::{Path, PathBuf};
 
 pub const UNIT: &str = "agent-suite.service";
 
-/// `$XDG_CONFIG_HOME/systemd/user/agent-suite.service`, with
-/// `XDG_CONFIG_HOME` defaulting to `~/.config` as the user manager does.
-pub fn unit_path(user_home: &Path) -> PathBuf {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
+/// `$XDG_CONFIG_HOME`, defaulting to `~/.config` as the user manager does.
+pub fn config_home(user_home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| user_home.join(".config"));
-    config.join("systemd/user").join(UNIT)
+        .unwrap_or_else(|| user_home.join(".config"))
 }
 
-/// Symlinks to the unit under `*.wants`, `*.requires` or `*.upholds` in the
-/// unit directory other than the one `enable` creates from `[Install]`.
+/// `$XDG_CONFIG_HOME/systemd/user/agent-suite.service`.
+pub fn unit_path(user_home: &Path) -> PathBuf {
+    config_home(user_home).join("systemd/user").join(UNIT)
+}
+
+fn points_at(link: &Path, unit: &Path) -> bool {
+    std::fs::read_link(link).is_ok_and(|target| {
+        let target = if target.is_absolute() {
+            target
+        } else {
+            link.parent()
+                .map_or(target.clone(), |parent| parent.join(&target))
+        };
+        target == unit || target.file_name() == unit.file_name()
+    })
+}
+
+/// Links `systemctl disable` would remove besides the one `enable` creates
+/// from `[Install]`: any symlink in the unit directory, or one level below
+/// it, that is named after the unit or points at it.
 pub fn foreign_links(unit: &Path) -> std::io::Result<Vec<PathBuf>> {
     let Some(directory) = unit.parent() else {
         return Ok(Vec::new());
     };
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
     let own = directory.join("default.target.wants").join(UNIT);
     let mut foreign = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !entry.file_type()?.is_dir()
-            || ![".wants", ".requires", ".upholds"]
-                .iter()
-                .any(|suffix| name.ends_with(suffix))
-        {
-            continue;
-        }
-        let link = entry.path().join(UNIT);
-        if link != own && std::fs::symlink_metadata(&link).is_ok() {
-            foreign.push(link);
-        }
+    let scan =
+        |dir: &Path, depth: u8, foreign: &mut Vec<PathBuf>| -> std::io::Result<Vec<PathBuf>> {
+            let mut subdirs = Vec::new();
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(subdirs),
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    if path != own && (entry.file_name() == UNIT || points_at(&path, unit)) {
+                        foreign.push(path);
+                    }
+                } else if kind.is_dir() && depth == 0 {
+                    subdirs.push(path);
+                }
+            }
+            Ok(subdirs)
+        };
+    for subdir in scan(directory, 0, &mut foreign)? {
+        scan(&subdir, 1, &mut foreign)?;
     }
     foreign.sort();
     Ok(foreign)
@@ -128,5 +148,8 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::os::unix::fs::symlink(&unit, other.join(UNIT)).unwrap();
         assert_eq!(foreign_links(&unit).unwrap(), [other.join(UNIT)]);
+        let alias = temp.path().join("suite-alias.service");
+        std::os::unix::fs::symlink(&unit, &alias).unwrap();
+        assert_eq!(foreign_links(&unit).unwrap(), [alias, other.join(UNIT)]);
     }
 }

@@ -315,11 +315,11 @@ impl Redactor {
 
     /// Free text: a socket endpoint, a command line or a warning.
     fn text(&self, text: &str) -> String {
-        let mut text = redact_addresses(&strip_url_userinfo(text));
+        let mut text = text.to_owned();
         for home in &self.homes {
             text = replace_home(&text, home);
         }
-        redact_account_segments(&text)
+        redact_account_segments(&redact_addresses(&strip_url_userinfo(&text)))
     }
     fn argv(&self, argv: &[String]) -> Vec<String> {
         let argv = self.join_split_homes(argv);
@@ -351,9 +351,7 @@ impl Redactor {
                 });
                 continue;
             }
-            if argument.contains(char::is_whitespace)
-                && HOST_OPTIONS.iter().any(|option| argument.contains(option))
-            {
+            if argument.contains(char::is_whitespace) {
                 result.push(self.text(&redact_embedded_hosts(argument)));
             } else {
                 result.push(self.text(argument));
@@ -484,71 +482,112 @@ fn keep_host_value(option: &str, value: &str) -> bool {
         && host_value_is_public(value)
 }
 
-/// Rewrite only recognized option values inside an argument such as a shell
-/// command passed to -c. Whitespace and the surrounding text are preserved.
+/// Rewrite host option values inside a shell command argument.
 fn redact_embedded_hosts(argument: &str) -> String {
-    let mut out = String::with_capacity(argument.len());
-    let mut rest = argument;
+    let mut output = String::with_capacity(argument.len());
+    write_embedded_hosts(&mut output, argument, 8);
+    output
+}
+
+fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
+    if depth == 0 {
+        output.push_str(REDACTED);
+        return;
+    }
     let mut pending = None;
     while !rest.is_empty() {
         let token = rest.trim_start_matches(char::is_whitespace);
-        out.push_str(&rest[..rest.len() - token.len()]);
+        output.push_str(&rest[..rest.len() - token.len()]);
         if token.is_empty() {
             break;
         }
-        let end = token.find(char::is_whitespace).unwrap_or(token.len());
-        let word = &token[..end];
-        let value = if let Some(option) = pending.take()
-            && !word.starts_with("--")
+        let word = shell_word(token);
+        let option = HOST_OPTIONS
+            .iter()
+            .copied()
+            .find(|option| *option == word.name);
+        if let Some(previous) = pending.take()
+            && option.is_none()
+            && !word.raw.starts_with("--")
         {
-            Some((option, 0))
-        } else if let Some((option, _)) = word.split_once('=')
-            && HOST_OPTIONS.contains(&option)
-        {
-            Some((option, option.len() + 1))
-        } else {
-            None
-        };
-        if let Some((option, offset)) = value {
-            let raw = &token[offset..];
-            let length = host_value_end(raw);
-            out.push_str(&token[..offset]);
-            out.push_str(if keep_host_value(option, &raw[..length]) {
-                &raw[..length]
+            output.push_str(redacted_host(previous, word.raw));
+        } else if let Some(option) = option {
+            if let Some(value) = word.value {
+                output.push_str(option);
+                output.push('=');
+                output.push_str(redacted_host(option, value));
             } else {
-                REDACTED
-            });
-            rest = &raw[length..];
+                pending = Some(option);
+                output.push_str(word.raw);
+            }
+        } else if let Some(quote @ ('\'' | '"')) = word.raw.chars().next()
+            && let Some(inner) = word.raw[1..].strip_suffix(quote)
+            && inner.contains(char::is_whitespace)
+        {
+            // The process display can include the quotes around an entire -c argument.
+            output.push(quote);
+            write_embedded_hosts(output, inner, depth - 1);
+            output.push(quote);
         } else {
-            pending = HOST_OPTIONS.contains(&word).then_some(word);
-            out.push_str(word);
-            rest = &token[end..];
+            output.push_str(word.raw);
         }
+        rest = &token[word.raw.len()..];
     }
-    out
 }
 
-fn host_value_end(value: &str) -> usize {
-    // A quoted value may contain whitespace. Consume the whole value before
-    // deciding whether to preserve it, including an unterminated quoted value.
-    if let Some(quote @ ('\'' | '"')) = value.chars().next() {
-        let mut escaped = false;
-        for (index, ch) in value[1..].char_indices() {
-            if escaped {
-                escaped = false;
-            } else if quote == '"' && ch == '\\' {
-                escaped = true;
-            } else if ch == quote {
-                let end = index + 2;
-                return end
-                    + value[end..]
-                        .find(char::is_whitespace)
-                        .unwrap_or(value.len() - end);
+fn redacted_host<'a>(option: &str, value: &'a str) -> &'a str {
+    if keep_host_value(option, value) {
+        value
+    } else {
+        REDACTED
+    }
+}
+
+struct ShellWord<'a> {
+    raw: &'a str,
+    name: String,
+    value: Option<&'a str>,
+}
+
+/// Decode an option name while retaining the exact span of its value.
+fn shell_word(text: &str) -> ShellWord<'_> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut name = String::new();
+    let mut assignment = None;
+    let mut end = text.len();
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        } else if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+                continue;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            continue;
+        } else if ch.is_whitespace() {
+            end = index;
+            break;
+        }
+        if assignment.is_none() {
+            if ch == '=' {
+                assignment = Some(index + 1);
+            } else {
+                name.push(ch);
             }
         }
-        return value.len();
     }
-    value.find(char::is_whitespace).unwrap_or(value.len())
+    let raw = &text[..end];
+    ShellWord {
+        raw,
+        name,
+        value: assignment.map(|start| &raw[start..]),
+    }
 }
 
 /// Whether a `--host`, `--hostname` or `--public-url` value may stay: a
@@ -1663,6 +1702,61 @@ binaries = ['ahub']",
                 .argv(&["acon --origin 'two words' --public-url=https://example.test".to_owned()]),
             ["acon --origin <redacted> --public-url=<redacted>"]
         );
+    }
+
+    #[test]
+    fn embedded_host_options_hide_quoted_names_and_escaped_values() {
+        let redactor = super::Redactor::new(&[]);
+        for (command, expected) in [
+            (
+                r"acon --hostname=8.8.8.8\ box.internal --verbose",
+                "acon --hostname=<redacted> --verbose",
+            ),
+            (
+                "acon '--origin' internal.example",
+                "acon '--origin' <redacted>",
+            ),
+            (
+                r"acon \--origin internal.example",
+                r"acon \--origin <redacted>",
+            ),
+            (r#"acon "--origin" x"#, r#"acon "--origin" <redacted>"#),
+            (r#"acon --origin="a b""#, "acon --origin=<redacted>"),
+        ] {
+            assert_eq!(
+                redactor.argv(&[command.to_owned()]),
+                [expected],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_host_redaction_preserves_enclosing_shell_quotes() {
+        let redactor = super::Redactor::new(&[]);
+        for (command, expected) in [
+            (
+                "sh -c 'acon --origin x'",
+                "sh -c 'acon --origin <redacted>'",
+            ),
+            (
+                r#"sh -c "acon --origin x""#,
+                r#"sh -c "acon --origin <redacted>""#,
+            ),
+        ] {
+            assert_eq!(
+                redactor.argv(&[command.to_owned()]),
+                [expected],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_userinfo_redaction_preserves_known_home_masking_for_empty_hosts() {
+        let homes = ["/opt/account".into()];
+        let redactor = super::Redactor::new(&homes);
+        assert_eq!(redactor.text("ssh://u@/opt/account/x"), "ssh://~/x");
     }
 
     #[test]

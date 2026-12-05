@@ -71,11 +71,26 @@ fn valid_name(name: &str) -> bool {
 /// Read `<suite home>/config.toml`. A missing file declares no services.
 pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>> {
     let file = suite_home.join("config.toml");
-    let text = match fs::read_to_string(&file) {
-        Ok(text) => text,
+    // A non-blocking open, then a file-type check on the descriptor, so a
+    // FIFO at the path cannot stall the read.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&file);
+    let mut handle = match opened {
+        Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(config_error(&file, error)),
     };
+    let text = (|| -> io::Result<String> {
+        if !handle.metadata()?.file_type().is_file() {
+            return Err(io::Error::other("is not a regular file"));
+        }
+        let mut text = String::new();
+        io::Read::read_to_string(&mut handle, &mut text)?;
+        Ok(text)
+    })()
+    .map_err(|error| config_error(&file, error))?;
     parse_config(&file, &text, suite_home, catalog)
 }
 
@@ -742,10 +757,22 @@ fn activate(
             if created {
                 fs::create_dir_all(wants)?;
                 check_install_directory(&link)?;
-                std::os::unix::fs::symlink(unit, &link)?;
             }
-            // Identities of the directories this attempt wrote into.
+            // The identity of the directory this attempt writes into, taken
+            // before the link is created and confirmed after it.
             let wants_identity = directory_identity(wants)?;
+            let mut link_identity = None;
+            if created {
+                std::os::unix::fs::symlink(unit, &link)?;
+                let metadata = fs::symlink_metadata(&link)?;
+                link_identity = Some((metadata.dev(), metadata.ino()));
+                if directory_identity(wants)? != wants_identity {
+                    return Err(refuse(
+                        wants,
+                        "was replaced while the install link was created; check it, then retry",
+                    ));
+                }
+            }
             // A refusal before start removes the link this attempt created,
             // so a rejected enable leaves no startup dependency behind.
             let checked = (|| -> Result<()> {
@@ -779,8 +806,10 @@ fn activate(
                 let ours = directory_identity(unit.parent().ok_or("unit path has no parent")?)
                     .is_ok_and(|current| current == unit_identity)
                     && directory_identity(wants).is_ok_and(|current| current == wants_identity)
-                    && fs::symlink_metadata(&link)
-                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    && fs::symlink_metadata(&link).is_ok_and(|metadata| {
+                        metadata.file_type().is_symlink()
+                            && Some((metadata.dev(), metadata.ino())) == link_identity
+                    })
                     && systemd::points_at(&link, unit, true);
                 let cleanup = if ours {
                     fs::remove_file(&link)
@@ -1209,7 +1238,15 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
                     "changed during the stop and is not the asuite install link; the unit and its receipt were kept, remove it by hand, then retry",
                 ));
             }
-            Err(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(refuse(
+                    &link,
+                    &format!(
+                        "could not be inspected ({error}); the unit and its receipt were kept, check it, then retry"
+                    ),
+                ));
+            }
         }
     }
     existing.pending = Some(Pending {
@@ -1356,20 +1393,27 @@ struct Slot {
     backoff: Duration,
 }
 
-fn spawn(service: &Service, suite_home: &Path) -> io::Result<Child> {
+/// Open `<suite home>/logs/<name>` for append without following a link or
+/// blocking on a FIFO, and accept only a regular file.
+fn open_log(suite_home: &Path, name: &str) -> io::Result<fs::File> {
     let logs = suite_home.join("logs");
     fs::create_dir_all(&logs)?;
-    // No link following and no blocking on a FIFO; only a regular file is
-    // handed to the child.
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(logs.join(format!("service-{}.log", service.name)))?;
+        .open(logs.join(name))?;
     if !log.metadata()?.file_type().is_file() {
-        return Err(io::Error::other("the service log is not a regular file"));
+        return Err(io::Error::other(format!(
+            "the log {name} is not a regular file"
+        )));
     }
+    Ok(log)
+}
+
+fn spawn(service: &Service, suite_home: &Path) -> io::Result<Child> {
+    let log = open_log(suite_home, &format!("service-{}.log", service.name))?;
     Command::new(&service.program)
         .args(&service.args)
         .current_dir(suite_home)
@@ -1383,6 +1427,18 @@ fn spawn(service: &Service, suite_home: &Path) -> io::Result<Child> {
 /// or SIGINT. Backoff starts at 1 s, doubles up to 60 s, and
 /// resets after 60 s of uptime.
 pub fn run(services: Vec<Service>, suite_home: &Path) -> Result<()> {
+    // launchd is given no log path; the runner opens its own log with the
+    // same guards as a child log. systemd keeps the journal.
+    if cfg!(target_os = "macos")
+        && let Ok(log) = open_log(suite_home, "service.log")
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: dup2 onto the standard descriptors of this process.
+        unsafe {
+            libc::dup2(log.as_raw_fd(), 1);
+            libc::dup2(log.as_raw_fd(), 2);
+        }
+    }
     let first_backoff = Duration::from_secs(1);
     // SAFETY: the handler only stores to an atomic.
     unsafe {

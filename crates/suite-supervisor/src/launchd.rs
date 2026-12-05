@@ -59,10 +59,6 @@ pub fn unit_text(
   <true/>
   <key>KeepAlive</key>
   <true/>
-  <key>StandardOutPath</key>
-  <string>{suite}/logs/service.log</string>
-  <key>StandardErrorPath</key>
-  <string>{suite}/logs/service.log</string>
 </dict>
 </plist>
 "#

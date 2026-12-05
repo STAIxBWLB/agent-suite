@@ -208,7 +208,12 @@ fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
         child.kill().unwrap();
     }
     let out = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // On macOS the runner writes its own diagnostics to logs/service.log.
+    let stderr = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        fs::read_to_string(home.suite().join("logs/service.log")).unwrap_or_default()
+    );
     assert!(stopped, "runner ignored SIGTERM: {stderr}");
     assert!(out.status.success(), "{stderr}");
     assert!(

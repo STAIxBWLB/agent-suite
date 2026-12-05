@@ -1,0 +1,4 @@
+Repository: https://github.com/STAIxBWLB/agent-hub.git
+Tag: v0.52.0
+Commit: bae3e6748debade34c23da435e06c8b6ecca049b
+Files under upstream/ preserve their paths and bytes from the tag.

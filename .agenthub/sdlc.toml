@@ -1,0 +1,7 @@
+[structure]
+roots = ["crates"]
+max_lines = 600
+max_bytes = 65536
+shared = []
+baseline = "scripts/structure-budget.baseline.json"
+grow = "warn"

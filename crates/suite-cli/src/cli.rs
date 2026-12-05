@@ -10,6 +10,8 @@ mod ps;
 mod secrets;
 #[path = "cmd/status.rs"]
 mod status;
+#[path = "cmd/structure.rs"]
+mod structure;
 #[path = "cmd/sync.rs"]
 mod sync;
 
@@ -116,6 +118,11 @@ enum Command {
         #[command(subcommand)]
         command: secrets::Command,
     },
+    /// Check the project structure budget.
+    Structure {
+        #[command(subcommand)]
+        command: structure::Command,
+    },
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -193,6 +200,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
             println!("asuite {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some(Command::Structure { command }) => return structure::run(command),
         Some(command) => command,
     };
 
@@ -251,7 +259,9 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Ps { json } => ps::run(&context, json),
         Command::Doctor { json } => doctor::run(&context, json),
         Command::Secrets { command } => secrets::run(context.store.home(), command),
-        Command::Help | Command::Version => unreachable!("handled before loading the store"),
+        Command::Help | Command::Version | Command::Structure { .. } => {
+            unreachable!("handled before loading the store")
+        }
     }
 }
 

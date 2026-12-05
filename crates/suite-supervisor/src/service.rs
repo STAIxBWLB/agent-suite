@@ -571,6 +571,33 @@ fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<
     written
 }
 
+/// Refuse when the user manager applies drop-ins to the unit: they could
+/// change the runner the unit declares.
+fn check_drop_ins(unit: &Path) -> Result<()> {
+    let command = systemd::drop_ins();
+    let output = Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{} could not start: {error}; check PATH", command[0]))?;
+    if !output.status.success() {
+        return Err(refuse(
+            unit,
+            "the user manager did not report the unit's drop-ins; check that it runs, then retry",
+        ));
+    }
+    let paths = String::from_utf8_lossy(&output.stdout);
+    let paths = paths.trim();
+    let paths = paths.strip_prefix("DropInPaths=").unwrap_or(paths).trim();
+    if !paths.is_empty() {
+        return Err(refuse(
+            unit,
+            &format!("has drop-ins ({paths}) that can change its runner; remove them, then retry"),
+        ));
+    }
+    Ok(())
+}
+
 /// `default.target.wants` must be a real directory or absent, or systemctl
 /// would create the install link elsewhere.
 fn check_install_directory(link: &Path) -> Result<()> {
@@ -602,6 +629,7 @@ fn activate(manager: Manager, unit: &Path, commands: &[Vec<String>]) -> Result<(
                     "is not what the user manager loaded after daemon-reload; check that its unit search path includes this directory",
                 ));
             }
+            check_drop_ins(unit)?;
             run_commands(rest)
         }
         _ => run_commands(commands),
@@ -648,11 +676,6 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
                 "exists and was not written by asuite service enable; disable and move it aside, then retry",
             ));
         }
-        None if manager == Manager::Systemd
-            && check_install_directory(&systemd::install_link(&unit)).is_err() =>
-        {
-            check_install_directory(&systemd::install_link(&unit))?;
-        }
         // An install link that predates the first enable is not asuite's,
         // and disable would remove it.
         None if manager == Manager::Systemd
@@ -664,6 +687,20 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
             ));
         }
         _ => {}
+    }
+    if manager == Manager::Systemd {
+        // Checked on every enable: `enable --now` writes this link.
+        let own = systemd::install_link(&unit);
+        check_install_directory(&own)?;
+        if existing.is_some()
+            && fs::symlink_metadata(&own).is_ok()
+            && !systemd::points_at(&own, &unit, true)
+        {
+            return Err(refuse(
+                &own,
+                "does not point at the asuite unit; enable would replace it, so remove it by hand, then retry",
+            ));
+        }
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
@@ -883,6 +920,9 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             &unit,
             "is not loaded by the service manager; run asuite service enable --apply",
         ));
+    }
+    if manager == Manager::Systemd {
+        check_drop_ins(&unit)?;
     }
     let command = manager.restart();
     if apply {

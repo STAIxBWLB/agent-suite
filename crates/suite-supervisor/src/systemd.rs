@@ -166,6 +166,10 @@ pub fn restart() -> Vec<String> {
     systemctl(&["restart", UNIT])
 }
 
+pub fn drop_ins() -> Vec<String> {
+    systemctl(&["show", "--property=DropInPaths", UNIT])
+}
+
 pub fn loaded() -> Vec<String> {
     systemctl(&["show", "--property=LoadState,FragmentPath", UNIT])
 }

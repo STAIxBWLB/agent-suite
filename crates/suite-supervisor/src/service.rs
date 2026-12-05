@@ -337,17 +337,25 @@ fn check_manager(probe: &Probe, unit: &Path) -> Result<()> {
 /// the descriptor closes.
 struct Lock(#[allow(dead_code)] fs::File);
 
-fn lock(suite_home: &Path) -> Result<Lock> {
-    let receipts = suite_home.join("receipts");
-    fs::create_dir_all(&receipts)?;
-    let path = receipts.join(".service.lock");
+/// Lock the unit itself, so every suite home serializes on the same file:
+/// `.agent-suite.lock` beside the unit.
+fn lock(paths: &Paths<'_>, manager: Manager) -> Result<Lock> {
+    let root = manager.unit_root(paths.user_home);
+    let unit = manager.unit_path(paths.user_home);
+    let directory = unit.parent().ok_or("unit path has no parent")?;
+    check_path(&unit, &root)?;
+    fs::create_dir_all(directory)?;
+    check_path(&unit, &root)?;
+    let path = directory.join(".agent-suite.lock");
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(&path)?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|error| refuse(&path, &format!("cannot be opened as a lock: {error}")))?;
     use std::os::fd::AsRawFd;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -532,19 +540,24 @@ fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<
         };
     };
     let temporary = directory.join(format!(
-        ".{}.asuite-{}",
+        ".{}.asuite-{}-{}",
         unit.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("unit"),
-        std::process::id()
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos())
     ));
+    // Only a staging file this invocation created is ever removed.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(image.mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|error| refuse(&temporary, &format!("cannot be created: {error}; remove it if no asuite command is running, then retry")))?;
     let written = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(image.mode)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
         file.set_permissions(fs::Permissions::from_mode(image.mode))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -583,7 +596,7 @@ fn activate(manager: Manager, unit: &Path, commands: &[Vec<String>]) -> Result<(
 /// Preview or apply `enable`.
 pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
     let _lock = if apply {
-        Some(lock(paths.suite_home)?)
+        Some(lock(paths, manager)?)
     } else {
         None
     };
@@ -618,6 +631,16 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
             return Err(refuse(
                 &unit,
                 "exists and was not written by asuite service enable; disable and move it aside, then retry",
+            ));
+        }
+        // An install link that predates the first enable is not asuite's,
+        // and disable would remove it.
+        None if manager == Manager::Systemd
+            && fs::symlink_metadata(systemd::install_link(&unit)).is_ok() =>
+        {
+            return Err(refuse(
+                &systemd::install_link(&unit),
+                "exists before asuite service enable; remove it by hand, then retry",
             ));
         }
         _ => {}
@@ -707,7 +730,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
 /// Preview or apply `disable`.
 pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
     let _lock = if apply {
-        Some(lock(paths.suite_home)?)
+        Some(lock(paths, manager)?)
     } else {
         None
     };
@@ -814,7 +837,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
 /// unchanged since and that the manager loaded from it, is restarted.
 pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
     let _lock = if apply {
-        Some(lock(paths.suite_home)?)
+        Some(lock(paths, manager)?)
     } else {
         None
     };

@@ -27,8 +27,25 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
             link.parent()
                 .map_or(target.clone(), |parent| parent.join(&target))
         };
-        target == unit || (!exact && target.file_name() == unit.file_name())
+        let target = normalize(&target);
+        target == normalize(unit) || (!exact && target.file_name() == unit.file_name())
     })
+}
+
+/// Resolve `.` and `..` lexically, without following links.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The link `enable` creates from `[Install] WantedBy=default.target`.
@@ -159,6 +176,10 @@ mod tests {
             foreign_links(&unit).unwrap(),
             [alias.clone(), other.join(UNIT)]
         );
+        let wants = temp.path().join("default.target.wants");
+        std::fs::remove_file(wants.join(UNIT)).unwrap();
+        std::os::unix::fs::symlink(format!("../{UNIT}"), wants.join(UNIT)).unwrap();
+        assert!(points_at(&wants.join(UNIT), &unit, true));
         let deep = temp.path().join("a/b");
         std::fs::create_dir_all(&deep).unwrap();
         std::os::unix::fs::symlink(&unit, deep.join("backup.service")).unwrap();

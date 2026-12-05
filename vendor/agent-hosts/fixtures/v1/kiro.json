@@ -1,0 +1,152 @@
+{
+  "cases": [
+    {
+      "id": "add",
+      "host": "kiro",
+      "name": "managed",
+      "key": "mcpServers",
+      "file": "$FIXTURE/.kiro/settings/mcp.json",
+      "env": {},
+      "entry": {
+        "command": "asuite",
+        "args": [
+          "mcp-shim",
+          "example"
+        ]
+      },
+      "plan": {
+        "change": "add",
+        "files": [
+          "$FIXTURE/.kiro/settings/mcp.json"
+        ]
+      },
+      "before": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterApply": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"asuite\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterUndo": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false}},\"keep\":true}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "id": "replace",
+      "host": "kiro",
+      "name": "managed",
+      "key": "mcpServers",
+      "file": "$FIXTURE/.kiro/settings/mcp.json",
+      "env": {},
+      "entry": {
+        "command": "asuite",
+        "args": [
+          "mcp-shim",
+          "example"
+        ]
+      },
+      "plan": {
+        "change": "replace",
+        "files": [
+          "$FIXTURE/.kiro/settings/mcp.json"
+        ]
+      },
+      "before": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"previous\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterApply": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"asuite\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterUndo": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"previous\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "id": "unchanged",
+      "host": "kiro",
+      "name": "managed",
+      "key": "mcpServers",
+      "file": "$FIXTURE/.kiro/settings/mcp.json",
+      "env": {},
+      "entry": {
+        "command": "asuite",
+        "args": [
+          "mcp-shim",
+          "example"
+        ]
+      },
+      "plan": {
+        "change": "unchanged",
+        "files": [
+          "$FIXTURE/.kiro/settings/mcp.json"
+        ]
+      },
+      "before": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"asuite\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterApply": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"asuite\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "afterUndo": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"asuite\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "id": "symlinked-config",
+      "host": "kiro",
+      "name": "managed",
+      "key": "mcpServers",
+      "file": "$FIXTURE/.kiro/settings/mcp.json",
+      "env": {},
+      "entry": {
+        "command": "asuite",
+        "args": [
+          "mcp-shim",
+          "example"
+        ]
+      },
+      "plan": {
+        "change": "refused",
+        "files": [
+          "$FIXTURE/.kiro/settings/mcp.json"
+        ],
+        "code": "unsafe-path"
+      },
+      "before": {
+        "$FIXTURE/.kiro/settings/mcp.json": {
+          "text": "{\"mcpServers\":{\"other\":{\"command\":\"keep\",\"disabled\":false},\"managed\":{\"command\":\"previous\",\"args\":[\"mcp-shim\",\"example\"]}},\"keep\":true}\n",
+          "mode": 384
+        }
+      },
+      "links": {
+        "$FIXTURE/.kiro/settings/mcp.json": "$FIXTURE/linked.json"
+      }
+    }
+  ]
+}

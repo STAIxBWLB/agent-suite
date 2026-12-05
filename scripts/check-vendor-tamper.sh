@@ -22,7 +22,7 @@ expect_failure() {
 }
 fresh
 scripts/check-vendor.sh "$scratch/copy" > /dev/null
-file="$(cd "$scratch/copy" && find fixtures -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | head -n 1)"
+file="$(cd "$scratch/copy" && find fixtures -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | sed -n '1p')"
 printf 'x' >> "$scratch/copy/$file"
 expect_failure "changed $file" "digest mismatch"
 fresh

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sync Kiro CLI MCP entries using the agent-hosts v0.7.0 contract.
+
 - Use catalog pins as minimum versions. Implicit install and update follow registry releases, and list shows holds against the resolved target.
 
 - Link manifest-declared vmem skills on the nine supported skill hosts and show aligned suite-owned links in status.

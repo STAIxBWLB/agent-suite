@@ -97,6 +97,61 @@ fn tagged_host_paths_and_receipt_overrides() {
 }
 
 #[test]
+fn kiro_home_uses_trim_presence_without_tilde_expansion() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let default = home.join(".kiro/settings/mcp.json");
+    let override_root = home.join("kiro-override");
+    let overridden = override_root.join("settings/mcp.json");
+
+    for (setting, expected) in [
+        (None, Some(&default)),
+        (Some(String::new()), Some(&default)),
+        (Some("  \t ".into()), Some(&default)),
+        (Some(override_root.display().to_string()), Some(&overridden)),
+        (
+            Some(format!("  {}  ", override_root.display())),
+            Some(&overridden),
+        ),
+        (Some("relative".into()), None),
+        (Some("~".into()), None),
+        (Some("~/relative".into()), None),
+    ] {
+        let variables: Environment = setting
+            .iter()
+            .map(|value| ("KIRO_HOME".into(), value.clone()))
+            .collect();
+        let paths = resolve_host_paths(
+            &HostEnvironment {
+                home: &home,
+                variables: &variables,
+            },
+            &ResolveOptions {
+                hosts: &["kiro"],
+                ..ResolveOptions::default()
+            },
+        )
+        .unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(
+                paths.paths["kiro"],
+                std::slice::from_ref(expected),
+                "{setting:?}"
+            );
+            assert!(paths.refusals.is_empty(), "{setting:?}");
+        } else {
+            assert!(!paths.paths.contains_key("kiro"), "{setting:?}");
+            let [refusal] = paths.refusals.as_slice() else {
+                panic!("{setting:?}: {:?}", paths.refusals);
+            };
+            assert_eq!(refusal.host, "kiro");
+            assert_eq!(refusal.variable, "KIRO_HOME");
+            assert_eq!(refusal.code, "relative-override");
+        }
+    }
+}
+
+#[test]
 fn host_overrides_refuse_relative_roots_and_follow_managed_profile_redirects() {
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path().canonicalize().unwrap();

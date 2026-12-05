@@ -4063,7 +4063,7 @@ for line in sys.stdin:
     let workspace = workspace.to_str().unwrap();
     let all = [
         "--hosts",
-        "agy,claude,codex,copilot,gemini,jcode,kimi,opencode,pi,qwen",
+        "agy,claude,codex,copilot,gemini,jcode,kimi,kiro,opencode,pi,qwen",
         "--workspace",
         workspace,
         "--tools",
@@ -4083,7 +4083,8 @@ for line in sys.stdin:
     hosts.sort();
     hosts.dedup();
     for host in [
-        "agy", "claude", "codex", "copilot", "gemini", "jcode", "kimi", "opencode", "pi", "qwen",
+        "agy", "claude", "codex", "copilot", "gemini", "jcode", "kimi", "kiro", "opencode", "pi",
+        "qwen",
     ] {
         assert!(
             hosts.iter().any(|seen| seen == host),

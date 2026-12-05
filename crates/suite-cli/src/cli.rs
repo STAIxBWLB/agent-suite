@@ -361,6 +361,17 @@ impl TargetNotes {
     }
 }
 
+fn check_adopt_paths(context: &Context, tool: &Tool) -> Result<()> {
+    let suite_bin = context.store.home().join("bin");
+    for binary in &tool.binaries {
+        let path = context.user_bin.join(binary);
+        if path != suite_bin.join(binary) {
+            activate::check_adopt_link(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn install(
     context: &Context,
     ids: Vec<String>,
@@ -369,7 +380,7 @@ fn install(
     update: bool,
     options: Options,
 ) -> Result<()> {
-    let tools = ids
+    let mut tools = ids
         .into_iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -380,6 +391,19 @@ fn install(
                 .ok_or_else(|| format!("unknown tool {id}").into())
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut refused = Vec::new();
+    if adopt && !options.dry_run {
+        tools.retain(|tool| match check_adopt_paths(context, tool) {
+            Ok(()) => true,
+            Err(error) => {
+                refused.push(format!("{}: {error}", tool.id));
+                false
+            }
+        });
+        if tools.is_empty() && !refused.is_empty() {
+            return Err(refused.join("\n").into());
+        }
+    }
     let mut targets = if version.is_none() {
         resolve_targets(context, tools.iter().copied())
     } else {
@@ -466,6 +490,25 @@ fn install(
             selection.insert(hold.id.clone(), current);
         }
     }
+    if adopt {
+        selection.retain(|id, _| {
+            let tool = context
+                .catalog
+                .get(id)
+                .expect("selection only contains catalog tools");
+            match check_adopt_paths(context, tool) {
+                Ok(()) => true,
+                Err(error) => {
+                    refused.push(format!("{id}: {error}"));
+                    false
+                }
+            }
+        });
+        notes.held.retain(|hold| selection.contains_key(&hold.id));
+        if selection.is_empty() && !refused.is_empty() {
+            return Err(refused.join("\n").into());
+        }
+    }
     if selection.is_empty() {
         return show_no_activation(&notes, options.json);
     }
@@ -493,7 +536,11 @@ fn install(
     let console_warnings = sync::refresh_console(context, &selection);
     drop(locked);
     mcp_shim::capture(context, &selection);
-    show_activation(&result, &console_warnings, &notes, adopt, options.json)
+    show_activation(&result, &console_warnings, &notes, adopt, options.json)?;
+    if !refused.is_empty() {
+        return Err(refused.join("\n").into());
+    }
+    Ok(())
 }
 
 fn check_candidates(

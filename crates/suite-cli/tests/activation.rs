@@ -538,7 +538,45 @@ console_plugin = {path = "plugin.js", api = 1}
 }
 
 #[test]
-fn only_adopt_replaces_foreign_local_bin_paths() {
+fn adopt_refuses_a_regular_file_and_installs_other_tools() {
+    for all in [false, true] {
+        let catalog = format!(
+            "{}\n[[tools]]\nid = \"second\"\nkind = \"release\"\nsource = \"example/second\"\npin = \"1.0.0\"\nbinaries = [\"second\"]\n",
+            tool_catalog("1.0.0")
+        );
+        let fixture = Fixture::new(&catalog);
+        for tool in ["fixture", "second"] {
+            fixture.stage(tool, "1.0.0", "exit 0", None);
+        }
+        let blocked = fixture.bin("fixture");
+        fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        let original = "owner file 한글\0\n".as_bytes();
+        fs::write(&blocked, original).unwrap();
+
+        let selection = if all { "--all" } else { "fixture" };
+        let output = fixture.run(&["install", selection, "--adopt", "--json"]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(error.contains(blocked.to_str().unwrap()), "{error}");
+        assert!(error.contains("Move or remove it, then rerun"), "{error}");
+        assert!(fs::symlink_metadata(&blocked).unwrap().is_file());
+        assert_eq!(fs::read(&blocked).unwrap(), original);
+        assert_eq!(pointer(&fixture.store, "fixture", "current").unwrap(), None);
+        assert_eq!(
+            pointer(&fixture.store, "second", "current").unwrap(),
+            all.then(|| Version::new(1, 0, 0))
+        );
+        if all {
+            assert_eq!(
+                fs::read_link(fixture.bin("second")).unwrap(),
+                fixture.store.home().join("bin/second")
+            );
+        }
+    }
+}
+
+#[test]
+fn only_adopt_repoints_a_foreign_local_bin_symlink() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.stage("fixture", "1.0.0", "exit 0", None);
     let link = fixture.bin("fixture");

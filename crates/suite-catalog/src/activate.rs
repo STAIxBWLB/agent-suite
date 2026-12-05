@@ -312,6 +312,24 @@ fn link_matches(path: &Path, target: &Path) -> bool {
         .is_ok_and(|current| current == target || same_target(path, &current, target))
 }
 
+/// A PATH entry is adoptable if it is absent or is a symlink, including a dangling one.
+pub fn check_adopt_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => Ok(()),
+        Ok(_) => Err(format!(
+            "{} is not a symlink. Move or remove it, then rerun the install command.",
+            path.display()
+        )
+        .into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Cannot inspect PATH entry {}: {error}. Check the path and its permissions, then rerun the install command.",
+            path.display()
+        )
+        .into()),
+    }
+}
+
 fn link(path: &Path, target: &Path, adopt: bool) -> Result<bool> {
     match symlink(target, path) {
         Ok(()) => return Ok(true),
@@ -322,6 +340,7 @@ fn link(path: &Path, target: &Path, adopt: bool) -> Result<bool> {
         return Ok(true);
     }
     if adopt {
+        check_adopt_link(path)?;
         replace_link(path, target)?;
     }
     Ok(adopt)

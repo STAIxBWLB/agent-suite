@@ -192,13 +192,13 @@ fn systemctl(args: &[&str]) -> Vec<String> {
 pub fn load() -> Vec<Vec<String>> {
     vec![
         systemctl(&["daemon-reload"]),
-        // `--no-reload`: only the explicit, rechecked reload may load the unit.
-        systemctl(&["enable", "--now", "--no-reload", UNIT]),
+        // asuite writes the install link itself; systemctl only starts.
+        systemctl(&["start", UNIT]),
     ]
 }
 
 pub fn unload() -> Vec<Vec<String>> {
-    vec![systemctl(&["disable", "--now", "--no-reload", UNIT])]
+    vec![systemctl(&["stop", UNIT])]
 }
 
 pub fn reload() -> Vec<String> {
@@ -207,14 +207,6 @@ pub fn reload() -> Vec<String> {
 
 pub fn restart() -> Vec<String> {
     systemctl(&["restart", UNIT])
-}
-
-pub fn is_enabled() -> Vec<String> {
-    systemctl(&["is-enabled", UNIT])
-}
-
-pub fn show_environment() -> Vec<String> {
-    systemctl(&["show-environment"])
 }
 
 pub fn active_state() -> Vec<String> {

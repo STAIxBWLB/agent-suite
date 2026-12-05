@@ -131,11 +131,14 @@ fn parse_config(
                     format!("{key}.address {address} is not an IP:port literal"),
                 )
             })?;
-            if !parsed.ip().is_loopback() || parsed.port() == 0 {
+            if !parsed.ip().is_loopback()
+                || parsed.port() == 0
+                || matches!(parsed, SocketAddr::V6(v6) if v6.scope_id() != 0)
+            {
                 return Err(config_error(
                     file,
                     format!(
-                        "{key}.address {address} must be a loopback address with a non-zero port"
+                        "{key}.address {address} must be an unscoped loopback address with a non-zero port"
                     ),
                 ));
             }
@@ -727,15 +730,15 @@ fn activate(
                     "does not point at the asuite unit; remove it by hand, then retry",
                 ));
             }
-            run_commands(rest)?;
-            // Proof that the manager installed into the guarded tree.
-            if !systemd::points_at(&link, unit, true) {
-                return Err(refuse(
-                    &link,
-                    "was not created by systemctl enable; the user manager installs into another configuration tree",
-                ));
+            // asuite writes the one install link itself instead of running a
+            // systemctl unit-file operation, so no other tree is touched.
+            if fs::symlink_metadata(&link).is_err() {
+                fs::create_dir_all(link.parent().ok_or("install link has no parent")?)?;
+                check_install_directory(&link)?;
+                std::os::unix::fs::symlink(unit, &link)?;
             }
-            // `enable --now` can exit zero after a failed start job.
+            run_commands(rest)?;
+            // `start` can exit zero after a failed start job.
             check_active(unit)
         }
         // launchd reads the plist at bootstrap: recheck immediately before
@@ -750,19 +753,6 @@ fn activate(
             Ok(())
         }
     }
-}
-
-/// The manager reports the unit enabled but the guarded install link is
-/// absent.
-fn enabled_elsewhere(unit: &Path) -> bool {
-    let command = systemd::is_enabled();
-    let enabled = Command::new(&command[0])
-        .args(&command[1..])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "enabled");
-    enabled && fs::symlink_metadata(systemd::install_link(unit)).is_err()
 }
 
 /// Confirm the job is stopped before the unit and receipt go.
@@ -794,72 +784,6 @@ fn check_stopped(manager: Manager, unit: &Path) -> Result<()> {
             "the service manager still runs this job after the unload; the unit and its receipt were kept, stop it and retry disable",
         ))
     }
-}
-
-/// Undo `systemctl show-environment` quoting: a value in `$'...'` form
-/// carries C-style escapes.
-fn unquote_environment(value: &str) -> String {
-    let Some(inner) = value
-        .strip_prefix("$'")
-        .and_then(|rest| rest.strip_suffix('\''))
-    else {
-        return value.to_owned();
-    };
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
-}
-
-/// The user manager must resolve its persistent configuration to the tree
-/// asuite guards: same `XDG_CONFIG_HOME` (or the `~/.config` default with
-/// the same `HOME`) and no `SYSTEMD_UNIT_PATH` override.
-fn check_manager_tree(paths: &Paths<'_>, unit: &Path) -> Result<()> {
-    let command = systemd::show_environment();
-    let output = Command::new(&command[0])
-        .args(&command[1..])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("{} could not start: {error}; check PATH", command[0]))?;
-    if !output.status.success() {
-        return Err(refuse(
-            unit,
-            "the user manager did not report its environment; check that it runs, then retry",
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let variable = |name: &str| {
-        text.lines().find_map(|line| {
-            line.strip_prefix(&format!("{name}="))
-                .map(unquote_environment)
-        })
-    };
-    let config = variable("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| variable("HOME").map(|home| PathBuf::from(home).join(".config")));
-    let ours = systemd::config_home(paths.user_home);
-    if variable("SYSTEMD_UNIT_PATH").is_some() || config.as_deref() != Some(ours.as_path()) {
-        return Err(refuse(
-            unit,
-            &format!(
-                "the user manager's configuration tree is not {}; align its XDG_CONFIG_HOME, HOME and SYSTEMD_UNIT_PATH with this shell, then retry",
-                ours.display()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// Preview or apply `enable`.
@@ -1007,9 +931,6 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     }
     // Checked before the receipt changes, so a refusal leaves it settled.
     let identity = identity.ok_or("an applied enable holds the lock")?;
-    if manager == Manager::Systemd {
-        check_manager_tree(paths, &unit)?;
-    }
     // The receipt keeps the first before image across re-enables. It is
     // published with a pending transition first, so an interrupted write
     // is recognised and completed by the next enable or disable.
@@ -1121,7 +1042,6 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // install configuration, so an applied disable reloads first and then
     // refuses drop-ins (an `[Install] Also=` there would disable other units).
     if apply && manager == Manager::Systemd {
-        check_manager_tree(paths, &unit)?;
         run_commands(&[systemd::reload()])?;
         recheck(
             &unit,
@@ -1190,14 +1110,6 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         plan.applied = true;
         return Ok(plan);
     }
-    // An enabled unit whose install link is not in the guarded tree means the
-    // manager installs elsewhere; disable would change links there.
-    if manager == Manager::Systemd && enabled_elsewhere(&unit) {
-        return Err(refuse(
-            &systemd::install_link(&unit),
-            "is missing although the user manager reports the unit enabled; it installs into another configuration tree, so disable it by hand",
-        ));
-    }
     // The unit must still be the owned image when the unload reads it.
     recheck(&unit, &root, identity, &current)?;
     // Unload first. A failed unload is accepted only when the manager then
@@ -1212,6 +1124,17 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     }
     // The unload can exit zero with the job still running.
     check_stopped(manager, &unit)?;
+    // Remove only the install link asuite wrote; systemctl disable is never
+    // used, so no other link or directory is touched.
+    if manager == Manager::Systemd {
+        let link = systemd::install_link(&unit);
+        if fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && systemd::points_at(&link, &unit, true)
+        {
+            check_install_directory(&link)?;
+            fs::remove_file(&link)?;
+        }
+    }
     existing.pending = Some(Pending {
         kind: Operation::Undo,
         start: receipt::image_digest(&current)?,
@@ -1568,13 +1491,6 @@ address = "127.0.0.1:4317"
         assert!(owned(&before, &record).unwrap());
         assert!(owned(&after, &record).unwrap());
         assert!(!owned(&Image::new("edited", 0o644), &record).unwrap());
-    }
-
-    #[test]
-    fn manager_environment_quoting_is_undone() {
-        assert_eq!(unquote_environment("/plain/path"), "/plain/path");
-        assert_eq!(unquote_environment("$'/with space/x'"), "/with space/x");
-        assert_eq!(unquote_environment("$'/q\\'uote'"), "/q'uote");
     }
 
     #[test]

@@ -433,37 +433,6 @@ fn read_unit(unit: &Path) -> Result<Image> {
     }
 }
 
-/// Write `image` to `unit` through a temporary file and a rename.
-fn write_unit(unit: &Path, image: &Image) -> Result<()> {
-    let Some(bytes) = image.decode()? else {
-        return match fs::remove_file(unit) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        };
-    };
-    let directory = unit.parent().ok_or("unit path has no parent")?;
-    fs::create_dir_all(directory)?;
-    let temporary = directory.join(format!(
-        ".{}.asuite-{}",
-        unit.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("unit"),
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(image.mode)
-        .open(&temporary)?;
-    file.set_permissions(fs::Permissions::from_mode(image.mode))?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, unit).inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })?;
-    Ok(())
-}
-
 fn target(unit: &Path) -> Target {
     Target {
         host: "service".into(),
@@ -513,26 +482,102 @@ fn owned(current: &Image, record: &Receipt) -> Result<bool> {
     Ok(digest == pending.start || digest == pending.result)
 }
 
-/// Republish `image` only if the unit still holds `expected`.
-/// The path is checked again here: the unit and its parents must still be
-/// a regular file (or absent) and real directories.
-fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<()> {
-    check_path(unit, root)?;
-    if let Ok(metadata) = fs::symlink_metadata(unit)
-        && !metadata.file_type().is_file()
-    {
+fn directory_identity(directory: &Path) -> Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.file_type().is_dir() {
         return Err(refuse(
-            unit,
-            "is no longer a regular file; restore it, then retry",
+            directory,
+            "is no longer a directory; restore it, then retry",
         ));
     }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Replace the unit's `expected` image with `image`. The path is checked
+/// before the temporary file is written and again, with the directory's
+/// identity and the unit's image, immediately before the final rename or
+/// removal, so a concurrent replacement is refused rather than overwritten.
+fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<()> {
+    if expected == image {
+        check_path(unit, root)?;
+        return if read_unit(unit)? == *expected {
+            Ok(())
+        } else {
+            Err(refuse(unit, CHANGED))
+        };
+    }
+    let directory = unit.parent().ok_or("unit path has no parent")?;
+    check_path(unit, root)?;
+    fs::create_dir_all(directory)?;
+    check_path(unit, root)?;
+    let identity = directory_identity(directory)?;
     if read_unit(unit)? != *expected {
         return Err(refuse(unit, CHANGED));
     }
-    if expected != image {
-        write_unit(unit, image)?;
+    let final_check = || -> Result<()> {
+        check_path(unit, root)?;
+        if directory_identity(directory)? != identity {
+            return Err(refuse(directory, "was replaced during the update; retry"));
+        }
+        if read_unit(unit)? != *expected {
+            return Err(refuse(unit, CHANGED));
+        }
+        Ok(())
+    };
+    let Some(bytes) = image.decode()? else {
+        final_check()?;
+        return match fs::remove_file(unit) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    };
+    let temporary = directory.join(format!(
+        ".{}.asuite-{}",
+        unit.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unit"),
+        std::process::id()
+    ));
+    let written = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(image.mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.set_permissions(fs::Permissions::from_mode(image.mode))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        final_check()?;
+        fs::rename(&temporary, unit)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    Ok(())
+    written
+}
+
+/// Run the manager commands of an enable. On systemd, the label's source is
+/// confirmed after `daemon-reload` and before any command that starts or
+/// restarts the job.
+fn activate(manager: Manager, unit: &Path, commands: &[Vec<String>]) -> Result<()> {
+    let reload = systemd::reload();
+    match commands.split_first() {
+        Some((first, rest)) if manager == Manager::Systemd && *first == reload => {
+            run_commands(std::slice::from_ref(first))?;
+            let probe = manager.probe();
+            if !probe.loaded_from(unit) {
+                check_manager(&probe, unit)?;
+                return Err(refuse(
+                    unit,
+                    "is not what the user manager loaded after daemon-reload; check that its unit search path includes this directory",
+                ));
+            }
+            run_commands(rest)
+        }
+        _ => run_commands(commands),
+    }
 }
 
 /// Preview or apply `enable`.
@@ -651,7 +696,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
-    run_commands(&plan.commands)
+    activate(manager, &unit, &plan.commands)
         .map_err(|error| format!("{error}; the unit was written, retry enable to reload it"))?;
     record.pending = None;
     receipt::write_receipt(&receipt_file, &written, Some(&record))?;
@@ -709,6 +754,13 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         ));
     }
     if manager == Manager::Systemd {
+        let own = systemd::install_link(&unit);
+        if fs::symlink_metadata(&own).is_ok() && !systemd::points_at(&own, &unit, true) {
+            return Err(refuse(
+                &own,
+                "does not point at the asuite unit; disable would remove it, so remove it by hand, then retry",
+            ));
+        }
         let foreign = systemd::foreign_links(&unit)?;
         if let Some(link) = foreign.first() {
             return Err(refuse(
@@ -828,7 +880,7 @@ pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<
     Ok(Status {
         manager,
         present: current.bytes.is_some(),
-        matches: current.bytes == expected.bytes,
+        matches: current == expected,
         unit,
         loaded,
         services: load_config(paths.suite_home, catalog)?,

@@ -36,6 +36,19 @@ fn user_home() -> Result<PathBuf> {
     super::sync::canonical_home(&super::sync::environment())
 }
 
+/// Quote a word so the printed command can be pasted into a shell.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:=@%+,".contains(&byte))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 fn show(plan: &Plan, json: bool) -> Result<()> {
     if json {
         return write_json(plan);
@@ -57,7 +70,11 @@ fn show(plan: &Plan, json: bool) -> Result<()> {
         }
     }
     for command in &plan.commands {
-        let line = command.join(" ");
+        let line = command
+            .iter()
+            .map(|word| shell_word(word))
+            .collect::<Vec<_>>()
+            .join(" ");
         if plan.applied {
             human.note(&format!("ran {line}"), "hint");
         } else {

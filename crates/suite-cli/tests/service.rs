@@ -69,7 +69,7 @@ case "$2" in
   enable) printf '%s' '{unit}' > '{state}' ;;
   disable) {fail}; rm -f '{state}' ;;
   restart) {fail} ;;
-  show) if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; else echo LoadState=not-found; echo FragmentPath=; fi ;;
+  show) if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi ;;
 esac
 exit 0
 "#

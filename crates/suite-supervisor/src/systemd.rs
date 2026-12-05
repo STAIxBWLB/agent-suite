@@ -17,7 +17,9 @@ pub fn unit_path(user_home: &Path) -> PathBuf {
     config_home(user_home).join("systemd/user").join(UNIT)
 }
 
-fn points_at(link: &Path, unit: &Path) -> bool {
+/// Whether `link` resolves to `unit`. With `exact`, only the full target
+/// counts; otherwise a target with the unit's file name also counts.
+pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
     std::fs::read_link(link).is_ok_and(|target| {
         let target = if target.is_absolute() {
             target
@@ -25,8 +27,16 @@ fn points_at(link: &Path, unit: &Path) -> bool {
             link.parent()
                 .map_or(target.clone(), |parent| parent.join(&target))
         };
-        target == unit || target.file_name() == unit.file_name()
+        target == unit || (!exact && target.file_name() == unit.file_name())
     })
+}
+
+/// The link `enable` creates from `[Install] WantedBy=default.target`.
+pub fn install_link(unit: &Path) -> PathBuf {
+    unit.parent()
+        .unwrap_or(Path::new("/"))
+        .join("default.target.wants")
+        .join(UNIT)
 }
 
 /// Links `systemctl disable` would remove besides the one `enable` creates
@@ -36,7 +46,7 @@ pub fn foreign_links(unit: &Path) -> std::io::Result<Vec<PathBuf>> {
     let Some(directory) = unit.parent() else {
         return Ok(Vec::new());
     };
-    let own = directory.join("default.target.wants").join(UNIT);
+    let own = install_link(unit);
     let mut foreign = Vec::new();
     let mut pending = vec![directory.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -50,7 +60,7 @@ pub fn foreign_links(unit: &Path) -> std::io::Result<Vec<PathBuf>> {
             let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_symlink() {
-                if path != own && (entry.file_name() == UNIT || points_at(&path, unit)) {
+                if path != own && (entry.file_name() == UNIT || points_at(&path, unit, false)) {
                     foreign.push(path);
                 }
             } else if kind.is_dir() {

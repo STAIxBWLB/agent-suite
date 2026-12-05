@@ -169,6 +169,7 @@ pub struct Finding {
 
 #[derive(Debug, Serialize)]
 pub struct Health {
+    pub recovered: bool,
     pub entries: usize,
     pub findings: Vec<Finding>,
 }
@@ -408,37 +409,40 @@ impl Secrets {
         staged.push(self.stage_index("prev.toml", &prev_index)?);
         staged.push(self.stage_index("index.toml", &index)?);
         let receipt = self.stage_receipt("undo", &[(id, size)])?;
-        transaction::publish(self, staged, &removals, receipt)?;
+        transaction::publish(self, "undo", staged, &removals, receipt)?;
         Ok(change)
     }
 
     /// Modes, symlinks, index drift, expiry and unclassifiable files.
     pub fn doctor(&self) -> Result<Health> {
         let mut findings = Vec::new();
-        // Children of a refused root are never inspected: that would traverse it.
-        for directory in [
-            self.root.clone(),
-            self.root.join("store"),
-            self.root.join("prev"),
-        ] {
-            match inspect_private(&directory, true, self.quarantine_parent()) {
-                Err(finding) if finding.code != "missing" => {
-                    findings.push(finding);
-                    if directory == self.root {
-                        break;
-                    }
-                }
-                _ => {}
+        // A refused root must never be traversed, including for leftovers.
+        if let Err(finding) = inspect_private(&self.root, true, self.quarantine_parent())
+            && finding.code != "missing"
+        {
+            return Ok(Health {
+                entries: 0,
+                recovered: false,
+                findings: vec![finding],
+            });
+        }
+        for name in ["store", "prev"] {
+            if let Err(finding) =
+                inspect_private(&self.root.join(name), true, self.quarantine_parent())
+                && finding.code != "missing"
+            {
+                findings.push(finding);
             }
         }
         if !findings.is_empty() {
-            // Nothing below a refused directory is read.
+            findings.extend(self.generation_leftovers()?);
             return Ok(Health {
                 entries: 0,
+                recovered: false,
                 findings,
             });
         }
-        let _lock = match self.read_lock() {
+        let (_lock, recovered) = match self.read_lock_with_recovery() {
             Ok(lock) => lock,
             Err(error) if transaction::pending(self)? => {
                 let pending = self.root.join(transaction::PENDING);
@@ -452,8 +456,10 @@ impl Secrets {
                         shell_quote(&pending.join("intent.json"))
                     ),
                 });
+                findings.extend(self.generation_leftovers()?);
                 return Ok(Health {
                     entries: 0,
+                    recovered: false,
                     findings,
                 });
             }
@@ -464,14 +470,38 @@ impl Secrets {
                 findings.push(finding);
             }
         }
-        if !findings.is_empty() {
-            return Ok(Health {
-                entries: 0,
-                findings,
-            });
-        }
-        let index = self.read_index("index.toml")?;
-        let (files, unsafe_entries) = self.walk_store()?;
+        let indexes_safe = findings.is_empty();
+        let inventory = (|| -> Result<_> {
+            findings.extend(self.generation_leftovers()?);
+            if !indexes_safe {
+                return Ok(None);
+            }
+            Ok(Some((self.read_index("index.toml")?, self.walk_store()?)))
+        })();
+        let (index, (files, unsafe_entries)) = match inventory {
+            Ok(Some(inventory)) => inventory,
+            Ok(None) => {
+                return Ok(Health {
+                    entries: 0,
+                    recovered,
+                    findings,
+                });
+            }
+            Err(error) if recovered => {
+                findings.push(Finding {
+                    code: "secrets-unreadable",
+                    subject: self.root.display().to_string(),
+                    detail: error.to_string(),
+                    repair: "asuite secrets doctor".into(),
+                });
+                return Ok(Health {
+                    entries: 0,
+                    recovered,
+                    findings,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         // An entry below a directory that was not read is not known to be missing.
         let unread = unsafe_entries
             .iter()
@@ -552,8 +582,42 @@ impl Secrets {
         }
         Ok(Health {
             entries: index.len(),
+            recovered,
             findings,
         })
+    }
+
+    fn generation_leftovers(&self) -> Result<Vec<Finding>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(path_error("read", &self.root, error)),
+        };
+        let mut findings = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((pid, serial)) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(".generation-"))
+                .and_then(|suffix| suffix.split_once('-'))
+            else {
+                continue;
+            };
+            let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            if !numeric(pid) || !numeric(serial) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            findings.push(Finding {
+                code: "secrets-generation-leftover",
+                subject: path.display().to_string(),
+                detail: format!("{} holds leftover secrets staging", path.display()),
+                repair: format!("rm -r -- {}", shell_quote(&path)),
+            });
+        }
+        findings.sort_by(|left, right| left.subject.cmp(&right.subject));
+        Ok(findings)
     }
 
     /// Every file under `store/` as (id, path), and a finding for each unsafe
@@ -668,7 +732,7 @@ impl Secrets {
         }
         staged.push(self.stage_index("index.toml", index)?);
         let receipt = self.stage_receipt(command, receipt)?;
-        transaction::publish(self, staged, &removals, receipt)
+        transaction::publish(self, command, staged, &removals, receipt)
     }
 
     fn stage_index(&self, name: &str, index: &Index) -> Result<Staged> {
@@ -809,6 +873,10 @@ impl Secrets {
 
     /// A kernel-released lock on `secrets/.lock`, held until the file is dropped.
     pub(crate) fn lock(&self) -> Result<fs::File> {
+        self.lock_with_recovery().map(|(file, _)| file)
+    }
+
+    fn lock_with_recovery(&self) -> Result<(fs::File, bool)> {
         ensure_private_dir(&self.root, &self.root)?;
         let path = self.root.join(".lock");
         // Writers refuse the same lock file readers refuse.
@@ -824,8 +892,8 @@ impl Secrets {
             .map_err(|error| path_error("open lock", &path, error))?;
         file.lock()
             .map_err(|error| path_error("lock", &path, error))?;
-        transaction::recover(self)?;
-        Ok(file)
+        let recovered = transaction::recover(self)?;
+        Ok((file, recovered))
     }
 
     pub(crate) fn operation_lock(&self, apply: bool) -> Result<Option<fs::File>> {
@@ -840,6 +908,11 @@ impl Secrets {
     /// Recheck under a fresh shared lock afterwards, since another writer
     /// can leave a new intent while the lock is released.
     pub(crate) fn read_lock(&self) -> Result<Option<fs::File>> {
+        self.read_lock_with_recovery().map(|(file, _)| file)
+    }
+
+    fn read_lock_with_recovery(&self) -> Result<(Option<fs::File>, bool)> {
+        let mut recovered = false;
         let path = self.root.join(".lock");
         loop {
             self.check_tree(&path)?;
@@ -851,9 +924,9 @@ impl Secrets {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     if !transaction::pending(self)? {
-                        return Ok(None);
+                        return Ok((None, recovered));
                     }
-                    drop(self.lock()?);
+                    recovered |= self.lock_with_recovery()?.1;
                     continue;
                 }
                 Err(error) => return Err(path_error("open lock", &path, error)),
@@ -861,10 +934,10 @@ impl Secrets {
             file.lock_shared()
                 .map_err(|error| path_error("lock", &path, error))?;
             if !transaction::pending(self)? {
-                return Ok(Some(file));
+                return Ok((Some(file), recovered));
             }
             drop(file);
-            drop(self.lock()?);
+            recovered |= self.lock_with_recovery()?.1;
         }
     }
 

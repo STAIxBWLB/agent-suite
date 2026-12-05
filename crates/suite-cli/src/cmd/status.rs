@@ -47,6 +47,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
             Ok(health) => serde_json::json!({
                 "entries": health.entries,
                 "findings": health.findings.len(),
+                "recovered": health.recovered,
             }),
             Err(error) => serde_json::json!({ "error": error }),
         };
@@ -91,14 +92,19 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
     }
     doctor::show_findings(&mut human, &status.findings);
     match &secrets {
-        Ok(health) => human.note(
-            &format!(
-                "Secrets  {} entries  {} findings",
-                health.entries,
-                health.findings.len()
-            ),
-            "value",
-        ),
+        Ok(health) => {
+            human.note(
+                &format!(
+                    "Secrets  {} entries  {} findings",
+                    health.entries,
+                    health.findings.len()
+                ),
+                "value",
+            );
+            if health.recovered {
+                human.note("Completed a pending secrets write.", "value");
+            }
+        }
         Err(error) => {
             human.note(&format!("Secrets  unreadable: {error}"), "value");
             human.note("asuite secrets doctor", "hint");

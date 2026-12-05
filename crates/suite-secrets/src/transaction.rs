@@ -41,6 +41,7 @@ pub(super) fn pending(secrets: &Secrets) -> Result<bool> {
 
 pub(super) fn publish(
     secrets: &Secrets,
+    command: &str,
     staged: Vec<Staged>,
     removals: &[PathBuf],
     receipt: Staged,
@@ -106,14 +107,25 @@ pub(super) fn publish(
     };
     // Once published, only finish may retire the generation. In particular,
     // a failed sync of the retirement must leave the staged bytes available.
-    sync_directory(&secrets.root)?;
-    sync_directory(secrets.quarantine_parent())?;
-    finish(secrets, &pending, &intent)
+    let result = (|| {
+        sync_directory(&secrets.root)?;
+        sync_directory(secrets.quarantine_parent())?;
+        finish(secrets, &pending, &intent)
+    })();
+    match result {
+        Err(error) => Err(format!(
+            "secrets {command} write is pending: {error}. Run asuite secrets doctor to complete it. Do not rerun the original command."
+        ).into()),
+        Ok(Some(error)) => Err(format!(
+            "secrets {command} write completed, but recovery cleanup failed: {error}. Run asuite secrets doctor to check for leftover staging. Do not rerun the original command."
+        ).into()),
+        Ok(None) => Ok(()),
+    }
 }
 
-pub(super) fn recover(secrets: &Secrets) -> Result<()> {
+pub(super) fn recover(secrets: &Secrets) -> Result<bool> {
     if !pending(secrets)? {
-        return Ok(());
+        return Ok(false);
     }
     let directory = secrets.root.join(PENDING);
     secrets.check_directories()?;
@@ -122,10 +134,18 @@ pub(super) fn recover(secrets: &Secrets) -> Result<()> {
     let intent = serde_json::from_slice(&read_private(&path)?).map_err(
         |_| "invalid secrets recovery intent; inspect the pending transaction directory",
     )?;
-    finish(secrets, &directory, &intent)
+    // Recovery completed even if cleanup failed. Doctor can now report
+    // any remaining generation alongside the recovered flag.
+    finish(secrets, &directory, &intent).map(|_| true)
 }
 
-fn finish(secrets: &Secrets, directory: &Path, intent: &Intent) -> Result<()> {
+/// The inner error is cleanup-only: every destination and the receipt
+/// have already been published and synced.
+fn finish(
+    secrets: &Secrets,
+    directory: &Path,
+    intent: &Intent,
+) -> Result<Option<Box<dyn std::error::Error + Send + Sync>>> {
     let valid_target = |target: &Path| {
         ["index.toml", "prev.toml", "receipts.jsonl"]
             .iter()
@@ -212,10 +232,17 @@ fn finish(secrets: &Secrets, directory: &Path, intent: &Intent) -> Result<()> {
     let retired = secrets.root.join(&intent.generation);
     fs::rename(directory, &retired)
         .map_err(|error| path_error("retire recovery generation", directory, error))?;
-    sync_directory(&secrets.root)?;
-    fs::remove_dir_all(&retired)
-        .map_err(|error| path_error("remove retired recovery generation", &retired, error))?;
-    sync_directory(&secrets.root)
+    Ok((|| -> Result<()> {
+        #[cfg(test)]
+        interrupt_after_publish()?;
+        sync_directory(&secrets.root)?;
+        fs::remove_dir_all(&retired)
+            .map_err(|error| path_error("remove retired recovery generation", &retired, error))?;
+        #[cfg(test)]
+        interrupt_after_publish()?;
+        sync_directory(&secrets.root)
+    })()
+    .err())
 }
 
 fn publish_file(staged: &Path, target: &Path, generation: &str, index: usize) -> Result<()> {
@@ -315,7 +342,14 @@ mod tests {
                 Some("2028-02-29".to_owned()),
                 true,
             );
-            assert!(result.is_err(), "step {step}");
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("secrets set write is pending"),
+                "step {step}"
+            );
+            assert!(error.contains(
+                "Run asuite secrets doctor to complete it. Do not rerun the original command."
+            ));
             let intent = fs::read(secrets.root.join(PENDING).join(INTENT)).unwrap();
             let intent = std::str::from_utf8(&intent).unwrap();
             assert!(intent.contains(id.as_str()));
@@ -351,13 +385,21 @@ mod tests {
         for step in 1..=5 {
             let (_temp, secrets, id) = fixture();
             INTERRUPT_AFTER.set(Some(step));
-            assert!(secrets.remove(&id, true).is_err());
+            let error = secrets.remove(&id, true).unwrap_err().to_string();
+            assert!(error.contains("secrets rm write is pending"));
+            assert!(error.contains(
+                "Run asuite secrets doctor to complete it. Do not rerun the original command."
+            ));
             assert!(secrets.get(&id).is_err()); // recovery removes the entry
             assert!(!pending(&secrets).unwrap());
             assert!(secrets.read_index("index.toml").unwrap().is_empty());
 
             INTERRUPT_AFTER.set(Some(step));
-            assert!(secrets.undo(&id, true).is_err());
+            let error = secrets.undo(&id, true).unwrap_err().to_string();
+            assert!(error.contains("secrets undo write is pending"));
+            assert!(error.contains(
+                "Run asuite secrets doctor to complete it. Do not rerun the original command."
+            ));
             let (kind, value) = secrets.get(&id).unwrap();
             assert_eq!(kind, Kind::Value);
             assert_eq!(value, OLD);
@@ -387,6 +429,57 @@ mod tests {
         assert!(!staging.exists());
         assert!(!pending(&secrets).unwrap());
         assert!(secrets.walk_store().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn late_cleanup_failures_report_a_completed_write() {
+        for step in [6, 7] {
+            let (_temp, secrets, id) = fixture();
+            INTERRUPT_AFTER.set(Some(step));
+            let error = secrets
+                .set(&id, Kind::File, NEW.to_vec(), None, None, true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("secrets set write completed, but recovery cleanup failed"));
+            assert!(error.contains("asuite secrets doctor to check for leftover staging"));
+            assert!(!pending(&secrets).unwrap());
+            assert_eq!(secrets.get(&id).unwrap().1, NEW);
+            assert_eq!(receipts(&secrets).lines().count(), 2);
+            let health = secrets.doctor().unwrap();
+            assert_eq!(
+                health
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "secrets-generation-leftover"),
+                step == 6
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_reports_recovery_even_when_late_cleanup_fails() {
+        for step in [6, 7] {
+            let (_temp, secrets, id) = fixture();
+            INTERRUPT_AFTER.set(Some(1));
+            assert!(
+                secrets
+                    .set(&id, Kind::File, NEW.to_vec(), None, None, true)
+                    .is_err()
+            );
+            INTERRUPT_AFTER.set(Some(step));
+            let health = secrets.doctor().unwrap();
+            assert!(health.recovered);
+            assert_eq!(
+                health
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "secrets-generation-leftover"),
+                step == 6
+            );
+            assert!(!pending(&secrets).unwrap());
+            assert_eq!(secrets.get(&id).unwrap().1, NEW);
+            assert_eq!(receipts(&secrets).lines().count(), 2);
+        }
     }
 
     #[test]

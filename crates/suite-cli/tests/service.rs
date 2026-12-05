@@ -46,15 +46,21 @@ impl Home {
         let state = self.root.join("state").display().to_string();
         let unit = self.unit().display().to_string();
         let fail = if fail_unload { "exit 5" } else { ":" };
+        // A `fail.load` file makes bootstrap and enable fail, as an
+        // interruption before the job is loaded would leave it.
+        let fail_load = format!(
+            "[ -e '{}' ] && exit 5",
+            self.root.join("fail.load").display()
+        );
         executable(
             &self.root.join("fake-bin/launchctl"),
             &format!(
                 r#"#!/bin/sh
 echo "launchctl $*" >> '{calls}'
 case "$1" in
-  bootstrap) [ -e '{state}' ] && {{ echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }}; printf '%s' "$3" > '{state}' ;;
+  bootstrap) {fail_load}; [ -e '{state}' ] && {{ echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }}; printf '%s' "$3" > '{state}' ;;
   bootout) {fail}; [ -e '{state}' ] || exit 113; rm -f '{state}' ;;
-  print) [ -e '{state}' ] || {{ echo "Could not find service" >&2; exit 113; }}; echo "	path = $(cat '{state}')" ;;
+  print) [ -e '{state}' ] || {{ echo "Could not find service" >&2; exit 113; }}; echo "	path = $(cat '{state}')"; echo "	state = running" ;;
 esac
 exit 0
 "#
@@ -66,10 +72,11 @@ exit 0
                 r#"#!/bin/sh
 echo "systemctl $*" >> '{calls}'
 case "$2" in
-  enable) printf '%s' '{unit}' > '{state}' ;;
+  enable) {fail_load}; printf '%s' '{unit}' > '{state}' ;;
   disable) {fail}; rm -f '{state}' ;;
   restart) {fail} ;;
-  show) if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi ;;
+  show) case "$3" in --property=ActiveState) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
+    if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi ;;
 esac
 exit 0
 "#
@@ -97,6 +104,14 @@ exit 0
     /// Manager calls that change state; `print` and `show` are read-only.
     fn mutations(&self) -> String {
         self.calls()
+            .lines()
+            .filter(|line| !line.contains(" print ") && !line.contains(" show "))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    fn mutations_since(&self, start: usize) -> String {
+        self.calls()[start..]
             .lines()
             .filter(|line| !line.contains(" print ") && !line.contains(" show "))
             .map(|line| format!("{line}\n"))
@@ -415,21 +430,29 @@ fn a_failed_reload_is_reported_and_a_rerun_is_idempotent() {
     let out = enable();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("rerun enable"));
-    // The unit and its receipt now name the new image, so a rerun is the
-    // identical re-enable the narrowed contract leaves alone.
+    // The new image was never applied, so the rerun sends the full
+    // sequence again instead of leaving the old definition loaded.
     home.fakes(false);
+    let before = home.calls().len();
     let out = enable();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["change"], "unchanged");
-    assert_eq!(
-        home.ok(&["service", "status", "--json"])["state"],
-        "enabled"
-    );
+    let rerun = home.calls()[before..].to_owned();
+    if cfg!(target_os = "macos") {
+        assert!(rerun.contains("launchctl bootout gui/"), "{rerun}");
+        assert!(rerun.contains("launchctl bootstrap gui/"), "{rerun}");
+    } else {
+        assert!(rerun.contains("systemctl --user enable --now"), "{rerun}");
+        assert!(rerun.contains("systemctl --user restart"), "{rerun}");
+    }
+    // Now settled: an identical rerun sends nothing.
+    let before = home.calls().len();
+    let out = enable();
+    assert!(out.status.success());
+    assert_eq!(home.mutations_since(before), "");
 }
 
 #[test]
@@ -536,5 +559,102 @@ fn a_control_character_in_path_is_refused() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("control character"));
+    assert!(!home.unit().exists());
+}
+
+#[test]
+fn a_first_enable_interrupted_before_load_is_completed_by_a_rerun() {
+    let home = Home::new();
+    fs::write(home.root.join("fail.load"), "").unwrap();
+    let out = home.run(&["service", "enable", "--apply"]);
+    assert!(!out.status.success());
+    assert!(home.unit().exists());
+    fs::remove_file(home.root.join("fail.load")).unwrap();
+    let before = home.calls().len();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    let rerun = home.calls()[before..].to_owned();
+    if cfg!(target_os = "macos") {
+        assert!(rerun.contains("launchctl bootstrap gui/"), "{rerun}");
+    } else {
+        assert!(rerun.contains("systemctl --user enable --now"), "{rerun}");
+    }
+    let status = home.ok(&["service", "status", "--json"]);
+    assert_eq!(status["state"], "enabled");
+    assert_eq!(status["loaded"]["state"], "loaded");
+}
+
+#[test]
+fn a_changed_reenable_interrupted_before_the_rename_stays_owned() {
+    let home = Home::new();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    let old = fs::read_to_string(home.unit()).unwrap();
+    // A read-only unit directory fails the publish after the receipt was
+    // written, as an interruption between them would.
+    let directory = home.unit().parent().unwrap().to_path_buf();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let changed = format!(
+        "{}:/opt/runtime/bin:/usr/bin:/bin",
+        home.root.join("fake-bin").display()
+    );
+    let out = home
+        .command()
+        .env("PATH", &changed)
+        .args(["service", "enable", "--apply"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(home.unit()).unwrap(), old);
+    assert_eq!(
+        home.ok(&["service", "status", "--json"])["state"],
+        "interrupted"
+    );
+    // Both a rerun and a disable accept the old, applied image.
+    let out = home
+        .command()
+        .env("PATH", &changed)
+        .args(["service", "enable", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        fs::read_to_string(home.unit())
+            .unwrap()
+            .contains("/opt/runtime/bin")
+    );
+    home.ok(&["service", "disable", "--apply", "--json"]);
+    assert!(!home.unit().exists());
+}
+
+#[test]
+fn a_disable_interrupted_after_the_unload_is_completed_by_a_rerun() {
+    let home = Home::new();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    // The manager already dropped the job, as after an interrupted disable.
+    fs::remove_file(home.root.join("state")).unwrap();
+    let before = home.calls().len();
+    let disabled = home.ok(&["service", "disable", "--apply", "--json"]);
+    assert_eq!(disabled["applied"], true);
+    assert!(!home.unit().exists());
+    if cfg!(target_os = "macos") {
+        assert!(!home.calls()[before..].contains("bootout"));
+    }
+}
+
+#[test]
+fn a_relative_agenthub_home_is_refused_by_enable() {
+    let home = Home::new();
+    let out = home
+        .command()
+        .env("AGENTHUB_HOME", "relative/hub")
+        .args(["service", "enable", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AGENTHUB_HOME"));
     assert!(!home.unit().exists());
 }

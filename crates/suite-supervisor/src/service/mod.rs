@@ -49,15 +49,48 @@ pub enum UnitState {
     Foreign,
 }
 
-fn unit_state(current: &Image, record: Option<&Receipt>) -> UnitState {
+fn unit_state(current: &Image, record: Option<&Receipt>, applied: Option<&str>) -> UnitState {
+    let is_applied = || {
+        applied.is_some_and(|digest| receipt::image_digest(current).is_ok_and(|own| own == digest))
+    };
     match record {
         None if current.bytes.is_none() => UnitState::NotEnabled,
         None => UnitState::Foreign,
         Some(record) if *current == record.after => UnitState::Enabled,
-        Some(record) if current.bytes.is_none() || *current == record.before => {
+        Some(record) if current.bytes.is_none() || *current == record.before || is_applied() => {
             UnitState::Interrupted
         }
         Some(_) => UnitState::Foreign,
+    }
+}
+
+/// `applied` sits beside the receipt: the digest of the unit image the
+/// manager last loaded through a successful enable sequence.
+fn applied_file(receipt_file: &Path) -> PathBuf {
+    receipt_file.with_extension("applied")
+}
+
+fn read_applied(receipt_file: &Path) -> Result<Option<String>> {
+    let file = applied_file(receipt_file);
+    match fs::read_to_string(&file) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refuse(&file, &format!("cannot be read: {error}"))),
+    }
+}
+
+fn write_applied(receipt_file: &Path, image: &Image) -> Result<()> {
+    let file = applied_file(receipt_file);
+    let temporary = file.with_extension(format!("applied.{}.tmp", std::process::id()));
+    fs::write(&temporary, format!("{}\n", receipt::image_digest(image)?))?;
+    fs::rename(&temporary, &file)?;
+    Ok(())
+}
+
+fn remove_applied(receipt_file: &Path) -> Result<()> {
+    match fs::remove_file(applied_file(receipt_file)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -180,8 +213,11 @@ pub fn enable(
     let current = read_unit(&unit)?;
     let receipt_file = receipt_file(paths, &unit)?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
-    let state = unit_state(&current, existing.as_ref());
-    if state == UnitState::Foreign {
+    let applied = read_applied(&receipt_file)?;
+    // The image enable writes now is also owned, so a changed re-enable
+    // interrupted between the receipt and the rename stays recoverable.
+    let state = unit_state(&current, existing.as_ref(), applied.as_deref());
+    if state == UnitState::Foreign && current != after {
         return Err(foreign(&unit, &receipt_file, existing.is_some()));
     }
     // One check before acting: the label must not be loaded from another
@@ -201,13 +237,20 @@ pub fn enable(
         ));
     }
     let changed = current != after;
-    // A loaded job keeps its old definition until it is reloaded; an
-    // identical re-enable leaves a loaded job alone.
-    let commands = match (probe.loaded_from(&unit), changed, manager) {
-        (false, _, _) => manager.load(&unit),
-        (true, false, _) => Vec::new(),
-        (true, true, Manager::Launchd) => [manager.unload(), manager.load(&unit)].concat(),
-        (true, true, Manager::Systemd) => vec![systemd::reload(), manager.restart()],
+    let desired = receipt::image_digest(&after)?;
+    let loaded = probe.loaded_from(&unit);
+    let settled =
+        !changed && applied.as_deref() == Some(desired.as_str()) && loaded && manager.active();
+    // Nothing is sent only when disk, desired and applied agree and the job
+    // runs; otherwise the full sequence runs again.
+    let commands = match (settled, manager) {
+        (true, _) => Vec::new(),
+        (false, Manager::Launchd) if loaded => [manager.unload(), manager.load(&unit)].concat(),
+        (false, Manager::Launchd) => manager.load(&unit),
+        (false, Manager::Systemd) if applied.as_deref() != Some(desired.as_str()) && loaded => {
+            [manager.load(&unit), vec![manager.restart()]].concat()
+        }
+        (false, Manager::Systemd) => manager.load(&unit),
     };
     let change = match (current.bytes.is_some(), changed) {
         (false, _) => "add",
@@ -266,6 +309,7 @@ pub fn enable(
     }
     run_commands(&plan.commands)
         .map_err(|error| format!("{error}; the unit was written, rerun enable to load it"))?;
+    write_applied(&receipt_file, &after)?;
     plan.applied = true;
     Ok(plan)
 }
@@ -283,7 +327,11 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     let current = read_unit(&unit)?;
     let receipt_file = receipt_file(paths, &unit)?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
-    let state = unit_state(&current, existing.as_ref());
+    let state = unit_state(
+        &current,
+        existing.as_ref(),
+        read_applied(&receipt_file)?.as_deref(),
+    );
     let mut plan = Plan {
         action: "disable",
         manager,
@@ -311,13 +359,14 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     } else {
         Vec::new()
     };
-    // An interrupted transition has nothing loaded from this unit to stop.
-    let unload = if state == UnitState::Enabled {
-        let probe = manager.probe();
-        check_manager(&probe, &unit)?;
-        manager.unload()
-    } else {
+    // The unload is skipped when the manager reports the label not loaded,
+    // so a rerun after the unload goes on to restore the unit.
+    let probe = manager.probe();
+    check_manager(&probe, &unit)?;
+    let unload = if probe == Probe::Absent {
         Vec::new()
+    } else {
+        manager.unload()
     };
     plan.commands = [unload.clone(), reload.clone()].concat();
     plan.change = if existing.before.bytes.is_none() {
@@ -336,6 +385,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     run_commands(&reload).map_err(|error| {
         format!("{error}; the unit was removed and its receipt kept, rerun disable")
     })?;
+    remove_applied(&receipt_file)?;
     receipt::write_receipt(&receipt_file, &receipt_image, None)?;
     plan.applied = true;
     Ok(plan)
@@ -353,7 +403,11 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     let current = read_unit(&unit)?;
     let receipt_file = receipt_file(paths, &unit)?;
     let (_, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
-    match unit_state(&current, existing.as_ref()) {
+    match unit_state(
+        &current,
+        existing.as_ref(),
+        read_applied(&receipt_file)?.as_deref(),
+    ) {
         UnitState::Enabled => {}
         UnitState::Foreign => return Err(foreign(&unit, &receipt_file, existing.is_some())),
         _ => {
@@ -461,7 +515,11 @@ pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<
     let (_, record) = receipt::read_receipt(&receipt_file(paths, &unit)?, &target(&unit))?;
     Ok(Status {
         manager,
-        state: unit_state(&current, record.as_ref()),
+        state: unit_state(
+            &current,
+            record.as_ref(),
+            read_applied(&receipt_file(paths, &unit)?)?.as_deref(),
+        ),
         drift,
         present: current.bytes.is_some(),
         matches: current == expected,
@@ -489,14 +547,26 @@ mod tests {
             pending: None,
         };
         let absent = Image::absent();
-        assert_eq!(unit_state(&absent, None), UnitState::NotEnabled);
-        assert_eq!(unit_state(&after, None), UnitState::Foreign);
-        assert_eq!(unit_state(&after, Some(&record)), UnitState::Enabled);
-        assert_eq!(unit_state(&before, Some(&record)), UnitState::Interrupted);
-        assert_eq!(unit_state(&absent, Some(&record)), UnitState::Interrupted);
+        assert_eq!(unit_state(&absent, None, None), UnitState::NotEnabled);
+        assert_eq!(unit_state(&after, None, None), UnitState::Foreign);
+        assert_eq!(unit_state(&after, Some(&record), None), UnitState::Enabled);
         assert_eq!(
-            unit_state(&Image::new("edited", 0o644), Some(&record)),
+            unit_state(&before, Some(&record), None),
+            UnitState::Interrupted
+        );
+        assert_eq!(
+            unit_state(&absent, Some(&record), None),
+            UnitState::Interrupted
+        );
+        assert_eq!(
+            unit_state(&Image::new("edited", 0o644), Some(&record), None),
             UnitState::Foreign
+        );
+        // The image the manager last loaded is owned too.
+        let applied = receipt::image_digest(&Image::new("loaded", 0o644)).unwrap();
+        assert_eq!(
+            unit_state(&Image::new("loaded", 0o644), Some(&record), Some(&applied)),
+            UnitState::Interrupted
         );
     }
 

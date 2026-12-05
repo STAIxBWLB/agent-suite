@@ -114,9 +114,20 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
             path.to_string_lossy().into_owned()
         }
     };
-    let hub_home = std::env::var_os("AGENTHUB_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
+    let raw_hub = std::env::var_os("AGENTHUB_HOME").filter(|value| !value.is_empty());
+    // enable refuses a set AGENTHUB_HOME it cannot carry, instead of
+    // dropping it.
+    if matches!(command, Command::Enable(_))
+        && invalid.is_none()
+        && raw_hub
+            .as_deref()
+            .is_some_and(|value| !std::path::Path::new(value).is_absolute())
+    {
+        invalid = Some(
+            "AGENTHUB_HOME is set but not an absolute path, so the unit cannot carry it; fix it, then retry",
+        );
+    }
+    let hub_home = raw_hub.map(PathBuf::from).filter(|path| path.is_absolute());
     if renders && std::env::var_os("AGENT_SUITE_HOME").is_some_and(|value| value.to_str().is_none())
     {
         return Err(

@@ -100,6 +100,10 @@ pub fn restart() -> Vec<String> {
     systemctl(&["restart", UNIT])
 }
 
+pub fn active_state() -> Vec<String> {
+    systemctl(&["show", "--property=ActiveState", UNIT])
+}
+
 pub fn loaded() -> Vec<String> {
     systemctl(&["show", "--property=LoadState,FragmentPath", UNIT])
 }

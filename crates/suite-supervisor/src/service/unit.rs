@@ -131,6 +131,29 @@ impl Manager {
             }
         }
     }
+
+    /// Whether the manager reports the job running: launchd `state =
+    /// running`, systemd `ActiveState` active or reloading.
+    pub(super) fn active(self) -> bool {
+        let command = match self {
+            Self::Launchd => launchd::loaded(uid()),
+            Self::Systemd => systemd::active_state(),
+        };
+        Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .is_some_and(|output| {
+                String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        "state = running" | "ActiveState=active" | "ActiveState=reloading"
+                    )
+                })
+            })
+    }
 }
 
 /// What the service manager reports for the label.

@@ -379,7 +379,7 @@ fn check_manager(probe: &Probe, unit: &Path) -> Result<()> {
 
 /// An exclusive lock on the service receipts, released by the kernel when
 /// the descriptor closes.
-struct Lock(#[allow(dead_code)] fs::File);
+struct Lock(#[allow(dead_code)] fs::File, (u64, u64));
 
 /// Lock the unit itself, so every suite home serializes on the same file:
 /// `.agent-suite.lock` beside the unit.
@@ -391,16 +391,34 @@ fn lock(paths: &Paths<'_>, manager: Manager) -> Result<Lock> {
     fs::create_dir_all(directory)?;
     check_path(&unit, &root)?;
     let path = directory.join(".agent-suite.lock");
-    let file = fs::OpenOptions::new()
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // The lock file is opened relative to a descriptor of the directory, so
+    // the identity recorded is the directory the lock lives in.
+    let held = fs::OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|error| refuse(&path, &format!("cannot be opened as a lock: {error}")))?;
-    use std::os::fd::AsRawFd;
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)
+        .map_err(|error| refuse(directory, &format!("cannot be opened: {error}")))?;
+    let held_metadata = held.metadata()?;
+    let held_identity = (held_metadata.dev(), held_metadata.ino());
+    // SAFETY: openat on a valid directory descriptor and a static name.
+    let fd = unsafe {
+        libc::openat(
+            held.as_raw_fd(),
+            c".agent-suite.lock".as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err(refuse(
+            &path,
+            &format!("cannot be opened as a lock: {error}"),
+        ));
+    }
+    // SAFETY: fd was just returned by openat and is owned here.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(format!(
@@ -409,7 +427,14 @@ fn lock(paths: &Paths<'_>, manager: Manager) -> Result<Lock> {
         )
         .into());
     }
-    Ok(Lock(file))
+    // The directory must still be the one locked once the lock is held.
+    if directory_identity(directory)? != held_identity {
+        return Err(refuse(
+            directory,
+            "was replaced while the lock was taken; retry",
+        ));
+    }
+    Ok(Lock(file, held_identity))
 }
 
 fn uid() -> u32 {
@@ -706,13 +731,20 @@ fn check_install_directory(link: &Path) -> Result<()> {
     }
 }
 
-/// The unit's directory identity, taken once an applied command holds the
-/// lock (which creates the directory).
-fn identity_of(unit: &Path, apply: bool) -> Result<Option<(u64, u64)>> {
-    if !apply {
+/// The identity of the directory the held lock lives in, confirmed against
+/// the unit's directory path.
+fn identity_of(unit: &Path, lock: Option<&Lock>) -> Result<Option<(u64, u64)>> {
+    let Some(lock) = lock else {
         return Ok(None);
+    };
+    let directory = unit.parent().ok_or("unit path has no parent")?;
+    if directory_identity(directory)? != lock.1 {
+        return Err(refuse(
+            directory,
+            "is not the directory whose lock this command holds; retry",
+        ));
     }
-    directory_identity(unit.parent().ok_or("unit path has no parent")?).map(Some)
+    Ok(Some(lock.1))
 }
 
 /// Recheck the guarded path, the directory identity and the unit image
@@ -896,7 +928,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
-    let identity = identity_of(&unit, apply)?;
+    let identity = identity_of(&unit, _lock.as_ref())?;
     // A line break would end a unit directive early.
     for (what, value) in [
         (
@@ -1030,6 +1062,14 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         )
         .into());
     }
+    // The runner refuses a logs directory it cannot open safely; refuse it
+    // here too, before the unit is published.
+    open_log(paths.suite_home, "service.log").map_err(|error| {
+        refuse(
+            &paths.suite_home.join("logs"),
+            &format!("cannot hold service logs ({error}); make it a real directory, then retry"),
+        )
+    })?;
     // Checked before the receipt changes, so a refusal leaves it settled.
     let identity = identity.ok_or("an applied enable holds the lock")?;
     // The receipt keeps the first before image across re-enables. It is
@@ -1057,7 +1097,6 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         &current,
         &after,
     )?;
-    fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
     let identity = Some(identity);
@@ -1085,7 +1124,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
-    let identity = identity_of(&unit, apply)?;
+    let identity = identity_of(&unit, _lock.as_ref())?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
@@ -1213,6 +1252,26 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     }
     // The unit must still be the owned image when the unload reads it.
     recheck(&unit, &root, identity, &current)?;
+    // Identities of the install link and its directory before the stop;
+    // only that link is removed afterwards.
+    let install_before = if manager == Manager::Systemd {
+        let link = systemd::install_link(&unit);
+        let wants = link.parent().ok_or("install link has no parent")?;
+        match fs::symlink_metadata(&link) {
+            Ok(metadata) => Some((directory_identity(wants)?, (metadata.dev(), metadata.ino()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(refuse(
+                    &link,
+                    &format!(
+                        "could not be inspected ({error}); the unit and its receipt were kept, check it, then retry"
+                    ),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     // Unload first. A failed unload is accepted only when the manager then
     // reports the label absent; otherwise the unit and receipt stay.
     if let Err(error) = run_commands(&unload)
@@ -1232,9 +1291,13 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         recheck(&unit, &root, identity, &current)?;
         let link = systemd::install_link(&unit);
         check_install_directory(&link)?;
+        let wants = link.parent().ok_or("install link has no parent")?;
         match fs::symlink_metadata(&link) {
             Ok(metadata)
-                if metadata.file_type().is_symlink() && systemd::points_at(&link, &unit, true) =>
+                if metadata.file_type().is_symlink()
+                    && systemd::points_at(&link, &unit, true)
+                    && install_before
+                        == Some((directory_identity(wants)?, (metadata.dev(), metadata.ino()))) =>
             {
                 fs::remove_file(&link)?;
             }
@@ -1285,7 +1348,7 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
-    let identity = identity_of(&unit, apply)?;
+    let identity = identity_of(&unit, _lock.as_ref())?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     match receipt::read_receipt(&receipt_file, &target(&unit))?.1 {

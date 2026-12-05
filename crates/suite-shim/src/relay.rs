@@ -854,8 +854,10 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         Backend {
             tool: "fixture".into(),
-            program: script,
-            args: Vec::new(),
+            // Run the script through sh: executing a file this process just wrote
+            // races a concurrent fork that still holds the write descriptor (ETXTBSY, #106).
+            program: "/bin/sh".into(),
+            args: vec![script.into()],
         }
     }
 

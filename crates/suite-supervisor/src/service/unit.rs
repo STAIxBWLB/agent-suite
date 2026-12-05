@@ -4,8 +4,9 @@ use super::Paths;
 use crate::{launchd, systemd};
 use serde::Serialize;
 use std::{
-    fs, io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    fs,
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -274,6 +275,52 @@ pub(super) fn check_path(unit: &Path, root: &Path) -> Result<()> {
         path = path.parent().ok_or("unit path has no parent")?;
     }
     Ok(())
+}
+
+/// Replace `expected` with `image`: a temporary file in the unit directory
+/// renamed over the unit, or a removal when `image` is absent.
+pub(super) fn publish(unit: &Path, expected: &Image, image: &Image) -> Result<()> {
+    if expected == image {
+        return Ok(());
+    }
+    let Some(bytes) = image.decode()? else {
+        return match fs::remove_file(unit) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    };
+    let directory = unit.parent().ok_or("unit path has no parent")?;
+    let temporary = directory.join(format!(
+        ".{}.asuite-{}",
+        unit.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unit"),
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(image.mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|error| {
+            refuse(
+                &temporary,
+                &format!("cannot be created: {error}; remove it if no asuite command is running, then retry"),
+            )
+        })?;
+    // Only the temporary file this call created is ever removed.
+    let written = (|| -> Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(image.mode))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, unit)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 pub(super) fn read_unit(unit: &Path) -> Result<Image> {

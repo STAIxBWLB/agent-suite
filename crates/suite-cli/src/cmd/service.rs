@@ -114,7 +114,7 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
             path.to_string_lossy().into_owned()
         }
     };
-    let raw_hub = std::env::var_os("AGENTHUB_HOME").filter(|value| !value.is_empty());
+    let raw_hub = std::env::var_os("AGENTHUB_HOME");
     // enable refuses a set AGENTHUB_HOME it cannot carry, instead of
     // dropping it.
     if matches!(command, Command::Enable(_))

@@ -5,8 +5,6 @@ use crate::systemd;
 use serde::Serialize;
 use std::{
     fs,
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use suite_catalog::{Result, catalog::Catalog};
@@ -51,7 +49,12 @@ pub enum UnitState {
     Foreign,
 }
 
-fn unit_state(current: &Image, record: Option<&Receipt>, applied: Option<&str>) -> UnitState {
+fn unit_state(
+    current: &Image,
+    record: Option<&Receipt>,
+    applied: Option<&str>,
+    desired: Option<&Image>,
+) -> UnitState {
     let is_applied = || {
         applied.is_some_and(|digest| receipt::image_digest(current).is_ok_and(|own| own == digest))
     };
@@ -59,7 +62,12 @@ fn unit_state(current: &Image, record: Option<&Receipt>, applied: Option<&str>) 
         None if current.bytes.is_none() => UnitState::NotEnabled,
         None => UnitState::Foreign,
         Some(record) if *current == record.after => UnitState::Enabled,
-        Some(record) if current.bytes.is_none() || *current == record.before || is_applied() => {
+        Some(record)
+            if current.bytes.is_none()
+                || *current == record.before
+                || is_applied()
+                || desired == Some(current) =>
+        {
             UnitState::Interrupted
         }
         Some(_) => UnitState::Foreign,
@@ -85,52 +93,6 @@ fn foreign(
             "exists and was not written by asuite service enable; move it aside, then retry",
         )
     }
-}
-
-/// Replace `expected` with `image`: a temporary file in the unit directory
-/// renamed over the unit, or a removal when `image` is absent.
-fn publish(unit: &Path, expected: &Image, image: &Image) -> Result<()> {
-    if expected == image {
-        return Ok(());
-    }
-    let Some(bytes) = image.decode()? else {
-        return match fs::remove_file(unit) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        };
-    };
-    let directory = unit.parent().ok_or("unit path has no parent")?;
-    let temporary = directory.join(format!(
-        ".{}.asuite-{}",
-        unit.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("unit"),
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(image.mode)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)
-        .map_err(|error| {
-            refuse(
-                &temporary,
-                &format!("cannot be created: {error}; remove it if no asuite command is running, then retry"),
-            )
-        })?;
-    // Only the temporary file this call created is ever removed.
-    let written = (|| -> Result<()> {
-        file.set_permissions(fs::Permissions::from_mode(image.mode))?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, unit)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written
 }
 
 fn receipt_file(paths: &Paths<'_>, unit: &Path) -> Result<PathBuf> {
@@ -188,8 +150,13 @@ pub fn enable(
     let applied = read_applied(&receipt_file)?;
     // The image enable writes now is also owned, so a changed re-enable
     // interrupted between the receipt and the rename stays recoverable.
-    let state = unit_state(&current, existing.as_ref(), applied.as_deref());
-    if state == UnitState::Foreign && current != after {
+    let state = unit_state(
+        &current,
+        existing.as_ref(),
+        applied.as_deref(),
+        Some(&after),
+    );
+    if state == UnitState::Foreign {
         return Err(foreign(&unit, &receipt_file, existing.is_some()));
     }
     // One check before acting: the label must not be loaded from another
@@ -263,25 +230,42 @@ pub fn enable(
         .into());
     }
     fs::create_dir_all(paths.suite_home.join("logs"))?;
-    if changed {
-        // The receipt goes first, so an interruption leaves the unit at its
-        // before image with a receipt that names it, and rerunning enable
-        // completes the transition.
+    let first = existing.is_none();
+    // First enable saves the before image before publishing. Re-enable
+    // publishes first, so the old unit stays covered by the receipt until
+    // the disk holds the desired image that a retry can recognize.
+    if !first {
+        publish(&unit, &current, &after)?;
+    }
+    if first
+        || existing
+            .as_ref()
+            .is_some_and(|record| record.after != after)
+    {
         let record = Receipt {
             version: 1,
             target: target(&unit),
             intent: receipt::digest(&("asuite-service-enable", &after))?,
-            before: existing.map_or(current.clone(), |receipt| receipt.before),
+            before: existing.map_or_else(|| current.clone(), |receipt| receipt.before),
             after: after.clone(),
             owner: Some("asuite".into()),
             pending: None,
         };
-        receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
+        receipt::write_receipt(&receipt_file, &receipt_image, Some(&record)).map_err(|error| {
+            format!(
+                "cannot save the service receipt {}: {error}; fix the receipt path, then rerun enable with the same environment",
+                receipt_file.display()
+            )
+        })?;
+    }
+    if first {
         publish(&unit, &current, &after)?;
     }
     run_commands(&plan.commands)
         .map_err(|error| format!("{error}; the unit was written, rerun enable to load it"))?;
-    write_applied(&receipt_file, &after)?;
+    write_applied(&receipt_file, &after).map_err(|error| {
+        format!("{error}; the service manager commands completed, rerun enable to record the applied unit")
+    })?;
     plan.applied = true;
     Ok(plan)
 }
@@ -299,10 +283,15 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     let current = read_unit(&unit)?;
     let receipt_file = receipt_file(paths, &unit)?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
+    let desired = Image::new(
+        manager.unit_text(paths.suite_home, paths.search_path, paths.hub_home),
+        0o644,
+    );
     let state = unit_state(
         &current,
         existing.as_ref(),
         read_applied(&receipt_file)?.as_deref(),
+        Some(&desired),
     );
     let mut plan = Plan {
         action: "disable",
@@ -379,6 +368,7 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         &current,
         existing.as_ref(),
         read_applied(&receipt_file)?.as_deref(),
+        None,
     ) {
         UnitState::Enabled => {}
         UnitState::Foreign => return Err(foreign(&unit, &receipt_file, existing.is_some())),
@@ -491,6 +481,7 @@ pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<
             &current,
             record.as_ref(),
             read_applied(&receipt_file(paths, &unit)?)?.as_deref(),
+            Some(&expected),
         ),
         drift,
         present: current.bytes.is_some(),
@@ -519,25 +510,33 @@ mod tests {
             pending: None,
         };
         let absent = Image::absent();
-        assert_eq!(unit_state(&absent, None, None), UnitState::NotEnabled);
-        assert_eq!(unit_state(&after, None, None), UnitState::Foreign);
-        assert_eq!(unit_state(&after, Some(&record), None), UnitState::Enabled);
+        assert_eq!(unit_state(&absent, None, None, None), UnitState::NotEnabled);
+        assert_eq!(unit_state(&after, None, None, None), UnitState::Foreign);
         assert_eq!(
-            unit_state(&before, Some(&record), None),
+            unit_state(&after, Some(&record), None, None),
+            UnitState::Enabled
+        );
+        assert_eq!(
+            unit_state(&before, Some(&record), None, None),
             UnitState::Interrupted
         );
         assert_eq!(
-            unit_state(&absent, Some(&record), None),
+            unit_state(&absent, Some(&record), None, None),
             UnitState::Interrupted
         );
         assert_eq!(
-            unit_state(&Image::new("edited", 0o644), Some(&record), None),
+            unit_state(&Image::new("edited", 0o644), Some(&record), None, None),
             UnitState::Foreign
         );
         // The image the manager last loaded is owned too.
         let applied = receipt::image_digest(&Image::new("loaded", 0o644)).unwrap();
         assert_eq!(
-            unit_state(&Image::new("loaded", 0o644), Some(&record), Some(&applied)),
+            unit_state(
+                &Image::new("loaded", 0o644),
+                Some(&record),
+                Some(&applied),
+                None
+            ),
             UnitState::Interrupted
         );
     }

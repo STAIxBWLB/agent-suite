@@ -26,44 +26,89 @@ fn a_first_enable_interrupted_before_load_is_completed_by_a_rerun() {
     assert_eq!(status["loaded"]["state"], "loaded");
 }
 
-#[test]
-fn a_changed_reenable_interrupted_before_the_rename_stays_owned() {
-    let home = Home::new();
-    home.ok(&["service", "enable", "--apply", "--json"]);
-    let old = fs::read_to_string(home.unit()).unwrap();
-    // A read-only unit directory fails the publish after the receipt was
-    // written, as an interruption between them would.
-    let directory = home.unit().parent().unwrap().to_path_buf();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
-    let changed = format!(
+fn changed_path(home: &Home) -> String {
+    format!(
         "{}:/opt/runtime/bin:/usr/bin:/bin",
         home.root.join("fake-bin").display()
-    );
-    let out = home
-        .command()
-        .env("PATH", &changed)
-        .args(["service", "enable", "--apply"])
+    )
+}
+
+fn change_path_and_run(home: &Home, args: &[&str]) -> std::process::Output {
+    home.command()
+        .env("PATH", changed_path(home))
+        .args(args)
         .output()
-        .unwrap();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(!out.status.success());
-    assert_eq!(fs::read_to_string(home.unit()).unwrap(), old);
-    assert_eq!(
-        home.ok(&["service", "status", "--json"])["state"],
-        "interrupted"
-    );
-    // Both a rerun and a disable accept the old, applied image.
-    let out = home
-        .command()
-        .env("PATH", &changed)
-        .args(["service", "enable", "--apply", "--json"])
-        .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn assert_ok(out: &std::process::Output) {
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn receipt_path(home: &Home) -> std::path::PathBuf {
+    use suite_hosts::receipt::{self, Target};
+    receipt::receipt_path(
+        &home.suite().join("receipts"),
+        &Target {
+            host: "service".into(),
+            file: home.unit(),
+            name: suite_supervisor::service::LABEL.into(),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn enable_refuses_an_identical_unit_without_a_receipt() {
+    let home = Home::new();
+    let preview = home.ok(&["service", "enable", "--json"]);
+    let unit = home.unit();
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    let contents = preview["text"].as_str().unwrap();
+    fs::write(&unit, contents).unwrap();
+    fs::set_permissions(&unit, fs::Permissions::from_mode(0o644)).unwrap();
+    for args in [
+        &["service", "enable"][..],
+        &["service", "enable", "--apply"][..],
+    ] {
+        let out = home.run(args);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("was not written by asuite"), "{error}");
+        assert_eq!(fs::read_to_string(&unit).unwrap(), contents);
+        assert!(!receipt_path(&home).exists());
+        assert!(home.mutations().is_empty());
+    }
+}
+
+#[test]
+fn a_changed_reenable_interrupted_before_publish_keeps_the_unapplied_unit_owned() {
+    let home = Home::new();
+    fs::write(home.root.join("fail.load"), "").unwrap();
+    assert!(!home.run(&["service", "enable", "--apply"]).status.success());
+    let receipt = receipt_path(&home);
+    assert!(!receipt.with_extension("applied").exists());
+    let old_receipt = fs::read(&receipt).unwrap();
+    let old_unit = fs::read(home.unit()).unwrap();
+
+    // Fail before publication while attempting to change the unapplied unit.
+    let directory = home.unit().parent().unwrap().to_path_buf();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = change_path_and_run(&home, &["service", "enable", "--apply"]);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(home.unit()).unwrap(), old_unit);
+    assert_eq!(fs::read(&receipt).unwrap(), old_receipt);
+
+    fs::remove_file(home.root.join("fail.load")).unwrap();
+    assert_ok(&change_path_and_run(
+        &home,
+        &["service", "enable", "--apply", "--json"],
+    ));
     assert!(
         fs::read_to_string(home.unit())
             .unwrap()
@@ -71,6 +116,47 @@ fn a_changed_reenable_interrupted_before_the_rename_stays_owned() {
     );
     home.ok(&["service", "disable", "--apply", "--json"]);
     assert!(!home.unit().exists());
+}
+
+#[test]
+fn a_changed_reenable_interrupted_after_publish_recovers_with_the_same_environment() {
+    for repair in ["enable", "disable"] {
+        let home = Home::new();
+        fs::write(home.root.join("fail.load"), "").unwrap();
+        assert!(!home.run(&["service", "enable", "--apply"]).status.success());
+        let receipt = receipt_path(&home);
+        let directory = receipt.parent().unwrap();
+        let old_receipt = fs::read(&receipt).unwrap();
+
+        // Fail after publication but before replacing the original receipt.
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = change_path_and_run(&home, &["service", "enable", "--apply"]);
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!failed.status.success());
+        assert_eq!(fs::read(&receipt).unwrap(), old_receipt);
+        assert!(
+            fs::read_to_string(home.unit())
+                .unwrap()
+                .contains("/opt/runtime/bin")
+        );
+
+        let status = change_path_and_run(&home, &["service", "status", "--json"]);
+        assert_ok(&status);
+        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(status["state"], "interrupted");
+        fs::remove_file(home.root.join("fail.load")).unwrap();
+        assert_ok(&change_path_and_run(
+            &home,
+            &["service", repair, "--apply", "--json"],
+        ));
+        if repair == "enable" {
+            assert_ne!(fs::read(&receipt).unwrap(), old_receipt);
+            // A later disable no longer depends on the re-enable environment.
+            home.ok(&["service", "disable", "--apply", "--json"]);
+        }
+        assert!(!home.unit().exists());
+        assert!(!receipt.exists());
+    }
 }
 
 #[test]
@@ -89,15 +175,17 @@ fn a_disable_interrupted_after_the_unload_is_completed_by_a_rerun() {
 }
 
 #[test]
-fn a_relative_agenthub_home_is_refused_by_enable() {
-    let home = Home::new();
-    let out = home
-        .command()
-        .env("AGENTHUB_HOME", "relative/hub")
-        .args(["service", "enable", "--apply"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("AGENTHUB_HOME"));
-    assert!(!home.unit().exists());
+fn a_set_nonabsolute_agenthub_home_is_refused_by_enable() {
+    for setting in ["relative/hub", ""] {
+        let home = Home::new();
+        let out = home
+            .command()
+            .env("AGENTHUB_HOME", setting)
+            .args(["service", "enable", "--apply"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("AGENTHUB_HOME"));
+        assert!(!home.unit().exists());
+    }
 }

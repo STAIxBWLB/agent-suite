@@ -33,17 +33,46 @@ impl Home {
             include_str!("../../../catalog/v1.toml"),
         )
         .unwrap();
-        let calls = root.join("calls");
-        for name in ["launchctl", "systemctl"] {
-            executable(
-                &root.join("fake-bin").join(name),
-                &format!(
-                    "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 0\n",
-                    calls.display()
-                ),
-            );
-        }
-        Self { _temp: temp, root }
+        let home = Self { _temp: temp, root };
+        home.fakes(false);
+        home
+    }
+
+    /// Stateful fakes: `state` holds the file the manager loaded the label
+    /// from. With `fail_unload`, bootout and disable fail and change nothing.
+    fn fakes(&self, fail_unload: bool) {
+        let calls = self.root.join("calls").display().to_string();
+        let state = self.root.join("state").display().to_string();
+        let unit = self.unit().display().to_string();
+        let fail = if fail_unload { "exit 5" } else { ":" };
+        executable(
+            &self.root.join("fake-bin/launchctl"),
+            &format!(
+                r#"#!/bin/sh
+echo "launchctl $*" >> '{calls}'
+case "$1" in
+  bootstrap) [ -e '{state}' ] && {{ echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }}; printf '%s' "$3" > '{state}' ;;
+  bootout) {fail}; [ -e '{state}' ] || exit 113; rm -f '{state}' ;;
+  print) [ -e '{state}' ] || {{ echo "Could not find service" >&2; exit 113; }}; echo "	path = $(cat '{state}')" ;;
+esac
+exit 0
+"#
+            ),
+        );
+        executable(
+            &self.root.join("fake-bin/systemctl"),
+            &format!(
+                r#"#!/bin/sh
+echo "systemctl $*" >> '{calls}'
+case "$2" in
+  enable) printf '%s' '{unit}' > '{state}' ;;
+  disable) {fail}; rm -f '{state}' ;;
+  show) if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; else echo LoadState=not-found; echo FragmentPath=; fi ;;
+esac
+exit 0
+"#
+            ),
+        );
     }
 
     fn home(&self) -> PathBuf {
@@ -61,6 +90,15 @@ impl Home {
         } else {
             self.home().join(".config/systemd/user/agent-suite.service")
         }
+    }
+
+    /// Manager calls that change state; `print` and `show` are read-only.
+    fn mutations(&self) -> String {
+        self.calls()
+            .lines()
+            .filter(|line| !line.contains(" print ") && !line.contains(" show "))
+            .map(|line| format!("{line}\n"))
+            .collect()
     }
 
     fn calls(&self) -> String {
@@ -180,7 +218,7 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     );
     assert!(!home.unit().exists());
     assert!(!home.suite().join("receipts").exists());
-    assert_eq!(home.calls(), "");
+    assert_eq!(home.mutations(), "");
 
     let applied = home.ok(&["service", "enable", "--apply", "--json"]);
     assert_eq!(applied["applied"], true);
@@ -200,12 +238,49 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     let again = home.ok(&["service", "enable", "--json"]);
     assert_eq!(again["change"], "unchanged");
 
+    // Re-enable after a PATH change reloads the loaded job.
+    let before = home.calls().len();
+    let out = home
+        .command()
+        .env(
+            "PATH",
+            format!(
+                "{}:/opt/runtime/bin:/usr/bin:/bin",
+                home.root.join("fake-bin").display()
+            ),
+        )
+        .args(["service", "enable", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        fs::read_to_string(home.unit())
+            .unwrap()
+            .contains("/opt/runtime/bin")
+    );
+    let reload = home.calls()[before..].to_owned();
+    if cfg!(target_os = "macos") {
+        assert!(reload.contains("launchctl bootout gui/"), "{reload}");
+        assert!(reload.contains("launchctl bootstrap gui/"), "{reload}");
+    } else {
+        assert!(
+            reload.contains("systemctl --user restart agent-suite.service"),
+            "{reload}"
+        );
+    }
+
     let status = home.ok(&["service", "status", "--json"]);
     assert_eq!(status["present"], true);
-    assert_eq!(status["matches"], true);
-    if cfg!(target_os = "macos") {
-        assert_eq!(status["loaded"], true);
-    }
+    assert_eq!(status["matches"], false);
+    assert_eq!(status["loaded"]["state"], "loaded");
+    assert_eq!(
+        status["loaded"]["source"],
+        home.unit().display().to_string()
+    );
 
     let restart = home.ok(&["service", "restart", "--apply", "--json"]);
     assert_eq!(restart["applied"], true);
@@ -245,7 +320,7 @@ fn symlinked_or_foreign_units_are_refused() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "foreign");
-    assert_eq!(home.calls(), "");
+    assert_eq!(home.mutations(), "");
 
     // A unit asuite did not write is neither replaced nor removed.
     fs::remove_file(&unit).unwrap();
@@ -255,7 +330,7 @@ fn symlinked_or_foreign_units_are_refused() {
         assert!(!out.status.success(), "{action}");
         assert_eq!(fs::read_to_string(&unit).unwrap(), "foreign");
     }
-    assert_eq!(home.calls(), "");
+    assert_eq!(home.mutations(), "");
 
     // A unit edited after enable is refused, not overwritten or restarted.
     fs::remove_file(&unit).unwrap();
@@ -274,16 +349,7 @@ fn symlinked_or_foreign_units_are_refused() {
 fn disable_keeps_unit_and_receipt_when_unload_fails() {
     let home = Home::new();
     home.ok(&["service", "enable", "--apply", "--json"]);
-    let calls = home.root.join("calls");
-    for name in ["launchctl", "systemctl"] {
-        executable(
-            &home.root.join("fake-bin").join(name),
-            &format!(
-                "#!/bin/sh\necho \"{name} $*\" >> '{}'\ncase \"$*\" in *bootout*|*disable*) exit 5 ;; esac\nexit 0\n",
-                calls.display()
-            ),
-        );
-    }
+    home.fakes(true);
     let out = home.run(&["service", "disable", "--apply"]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -293,6 +359,23 @@ fn disable_keeps_unit_and_receipt_when_unload_fails() {
     );
     assert!(home.unit().exists());
     assert!(fs::read_dir(home.suite().join("receipts")).unwrap().count() > 0);
+}
+
+#[test]
+fn a_label_loaded_from_another_file_is_not_claimed() {
+    let home = Home::new();
+    fs::write(home.root.join("state"), "/elsewhere/agent-suite").unwrap();
+    for action in ["enable", "restart"] {
+        let out = home.run(&["service", action, "--apply"]);
+        assert!(!out.status.success(), "{action}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("loaded from /elsewhere/agent-suite") || stderr.contains("not enabled"),
+            "{stderr}"
+        );
+    }
+    assert!(!home.unit().exists());
+    assert_eq!(home.mutations(), "");
 }
 
 #[test]

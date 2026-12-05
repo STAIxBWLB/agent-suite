@@ -70,5 +70,5 @@ pub fn restart() -> Vec<String> {
 }
 
 pub fn loaded() -> Vec<String> {
-    systemctl(&["show", "--property=LoadState", "--value", UNIT])
+    systemctl(&["show", "--property=LoadState,FragmentPath", UNIT])
 }

@@ -109,10 +109,19 @@ fn parse_config(
         if !names.insert(service.name.clone()) {
             return Err(config_error(file, format!("{key} is declared twice")));
         }
-        if catalog.get(&service.tool).is_none() {
+        let Some(tool) = catalog.get(&service.tool) else {
             return Err(config_error(
                 file,
                 format!("{key}.tool {} is not a catalog tool", service.tool),
+            ));
+        };
+        if !tool.binaries.contains(&service.tool) {
+            return Err(config_error(
+                file,
+                format!(
+                    "{key}.tool {} exports no launcher of that name; name a tool whose launcher matches its id",
+                    service.tool
+                ),
             ));
         }
         if let Some(address) = &service.address {
@@ -232,32 +241,110 @@ impl Manager {
         }
     }
 
-    /// Whether the manager has the service loaded; `None` when it could
-    /// not be asked or its answer is not recognised.
-    pub fn probe(self) -> Option<bool> {
+    /// Ask the manager whether the label is loaded and from which file.
+    pub fn probe(self) -> Probe {
         let command = match self {
             Self::Launchd => launchd::loaded(uid()),
             Self::Systemd => systemd::loaded(),
         };
-        let output = Command::new(&command[0])
+        let Ok(output) = Command::new(&command[0])
             .args(&command[1..])
             .stdin(Stdio::null())
             .output()
-            .ok()?;
+        else {
+            return Probe::Unknown;
+        };
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let field = |key: &str| {
+            stdout.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix(key)
+                    .map(|value| value.trim().to_owned())
+            })
+        };
         match self {
-            Self::Launchd if output.status.success() => Some(true),
-            Self::Launchd if stderr.contains("Could not find service") => Some(false),
-            Self::Launchd => None,
-            Self::Systemd if !output.status.success() => None,
-            Self::Systemd => match stdout.trim() {
-                "loaded" => Some(true),
-                "not-found" => Some(false),
-                _ => None,
+            Self::Launchd if output.status.success() => Probe::Loaded(
+                field("path = ")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from),
+            ),
+            Self::Launchd if stderr.contains("Could not find service") => Probe::Absent,
+            Self::Launchd => Probe::Unknown,
+            Self::Systemd if !output.status.success() => Probe::Unknown,
+            Self::Systemd => match field("LoadState=").as_deref() {
+                Some("not-found") => Probe::Absent,
+                Some("loaded") => Probe::Loaded(
+                    field("FragmentPath=")
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from),
+                ),
+                _ => Probe::Unknown,
             },
         }
     }
+}
+
+/// What the service manager reports for the label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase", tag = "state", content = "source")]
+pub enum Probe {
+    /// The manager could not be asked or its answer was not recognised.
+    Unknown,
+    Absent,
+    /// Loaded, from the named file when the manager reports one.
+    Loaded(Option<PathBuf>),
+}
+
+impl Probe {
+    fn loaded_from(&self, unit: &Path) -> bool {
+        matches!(self, Self::Loaded(Some(path)) if path == unit)
+    }
+}
+
+/// Refuse to act on a label the manager has loaded from another file.
+fn check_manager(probe: &Probe, unit: &Path) -> Result<()> {
+    match probe {
+        Probe::Loaded(Some(path)) if path != unit => Err(refuse(
+            unit,
+            &format!(
+                "the service manager has this label loaded from {}; unload that job by hand, then retry",
+                path.display()
+            ),
+        )),
+        Probe::Loaded(None) => Err(refuse(
+            unit,
+            "the service manager has this label loaded but does not name its file; unload it by hand, then retry",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// An exclusive lock on the service receipts, released by the kernel when
+/// the descriptor closes.
+struct Lock(#[allow(dead_code)] fs::File);
+
+fn lock(suite_home: &Path) -> Result<Lock> {
+    let receipts = suite_home.join("receipts");
+    fs::create_dir_all(&receipts)?;
+    let path = receipts.join(".service.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "{}: another asuite service command holds this lock; wait for it to finish, then retry",
+            path.display()
+        )
+        .into());
+    }
+    Ok(Lock(file))
 }
 
 fn uid() -> u32 {
@@ -404,6 +491,11 @@ fn publish(unit: &Path, expected: &Image, image: &Image) -> Result<()> {
 
 /// Preview or apply `enable`.
 pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
+    let _lock = if apply {
+        Some(lock(paths.suite_home)?)
+    } else {
+        None
+    };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, paths.user_home)?;
     let text = manager.unit_text(paths.suite_home, paths.search_path);
@@ -424,6 +516,15 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         }
         _ => {}
     }
+    let probe = manager.probe();
+    check_manager(&probe, &unit)?;
+    if existing.is_none() && probe == Probe::Unknown {
+        return Err(refuse(
+            &unit,
+            "the service manager could not be asked whether this label is loaded; check that it runs, then retry",
+        ));
+    }
+    let loaded = probe.loaded_from(&unit);
     let change = if current == after {
         "unchanged"
     } else if current.bytes.is_none() {
@@ -431,13 +532,21 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     } else {
         "replace"
     };
+    // A loaded job keeps its old definition until the manager reloads it.
+    let commands = match (manager, loaded) {
+        (_, false) => manager.load(&unit),
+        (Manager::Launchd, true) if current == after => Vec::new(),
+        (Manager::Launchd, true) => [manager.unload(), manager.load(&unit)].concat(),
+        (Manager::Systemd, true) if current == after => manager.load(&unit),
+        (Manager::Systemd, true) => [manager.load(&unit), vec![manager.restart()]].concat(),
+    };
     let mut plan = Plan {
         action: "enable",
         manager,
         unit: unit.clone(),
         change,
         text: Some(text),
-        commands: manager.load(&unit),
+        commands,
         applied: false,
         warnings: Vec::new(),
     };
@@ -461,7 +570,6 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
             result: receipt::image_digest(&after)?,
         }),
     };
-    fs::create_dir_all(&receipts)?;
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
     publish(&unit, &current, &after)?;
     record.pending = None;
@@ -474,6 +582,11 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
 
 /// Preview or apply `disable`.
 pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
+    let _lock = if apply {
+        Some(lock(paths.suite_home)?)
+    } else {
+        None
+    };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, paths.user_home)?;
     let current = read_unit(&unit)?;
@@ -506,6 +619,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if !owned(&current, &existing)? {
         return Err(refuse(&unit, CHANGED));
     }
+    check_manager(&manager.probe(), &unit)?;
     plan.change = if existing.before.bytes.is_none() {
         "remove"
     } else {
@@ -514,13 +628,16 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if !apply {
         return Ok(plan);
     }
-    // Unload must succeed unless the manager says the service is not loaded;
-    // otherwise the unit and receipt stay so a retry can unload it.
+    // Unload first. A failed unload is accepted only when the manager then
+    // reports the label absent; otherwise the unit and receipt stay.
     let (unload, reload) = plan.commands.split_at(manager.unload().len());
-    if manager.probe() != Some(false) {
-        run_commands(unload).map_err(|error| {
-            format!("{error}; the unit and its receipt were kept, retry disable once the service manager answers")
-        })?;
+    if let Err(error) = run_commands(unload)
+        && manager.probe() != Probe::Absent
+    {
+        return Err(format!(
+            "{error}; the unit and its receipt were kept, retry disable once the service manager answers"
+        )
+        .into());
     }
     existing.pending = Some(Pending {
         kind: Operation::Undo,
@@ -529,17 +646,24 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     });
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
     publish(&unit, &current, &existing.before)?;
+    // Reload before the receipt goes, so an interrupted disable is retried
+    // through the pending transition.
+    run_commands(reload).map_err(|error| {
+        format!("{error}; the unit was removed and its receipt kept, retry disable")
+    })?;
     receipt::write_receipt(&receipt_file, &written, None)?;
-    if let Err(error) = run_commands(reload) {
-        plan.warnings.push(error.to_string());
-    }
     plan.applied = true;
     Ok(plan)
 }
 
-/// Preview or apply `restart`. Only a unit this suite home enabled, and
-/// that is unchanged since, is restarted.
+/// Preview or apply `restart`. Only a unit this suite home enabled, that is
+/// unchanged since and that the manager loaded from it, is restarted.
 pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
+    let _lock = if apply {
+        Some(lock(paths.suite_home)?)
+    } else {
+        None
+    };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, paths.user_home)?;
     let current = read_unit(&unit)?;
@@ -553,6 +677,14 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
                 "was not enabled from this suite home; run asuite service enable --apply first",
             ));
         }
+    }
+    let probe = manager.probe();
+    check_manager(&probe, &unit)?;
+    if !probe.loaded_from(&unit) {
+        return Err(refuse(
+            &unit,
+            "is not loaded by the service manager; run asuite service enable --apply",
+        ));
     }
     let command = manager.restart();
     if apply {
@@ -577,8 +709,8 @@ pub struct Status {
     pub present: bool,
     /// Whether the unit on disk is what `enable` writes.
     pub matches: bool,
-    /// `None` when the manager could not be asked.
-    pub loaded: Option<bool>,
+    /// What the manager reports for the label.
+    pub loaded: Probe,
     pub services: Vec<Service>,
 }
 

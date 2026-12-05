@@ -104,10 +104,14 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
             }
             let (mut human, color) = report();
             human.section("service", None);
-            let loaded = match status.loaded {
-                Some(true) => "loaded",
-                Some(false) => "not loaded",
-                None => "unknown (the service manager could not be asked)",
+            let loaded = match &status.loaded {
+                service::Probe::Loaded(Some(path)) if *path == status.unit => "loaded".to_owned(),
+                service::Probe::Loaded(Some(path)) => format!("loaded from {}", path.display()),
+                service::Probe::Loaded(None) => "loaded from an unnamed file".to_owned(),
+                service::Probe::Absent => "not loaded".to_owned(),
+                service::Probe::Unknown => {
+                    "unknown (the service manager could not be asked)".to_owned()
+                }
             };
             let unit = match (status.present, status.matches) {
                 (false, _) => "absent",
@@ -118,7 +122,7 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
                 &[
                     ("unit".into(), status.unit.display().to_string()),
                     ("state".into(), unit.into()),
-                    ("manager".into(), loaded.into()),
+                    ("manager".into(), loaded),
                 ],
                 2,
                 true,

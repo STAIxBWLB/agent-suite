@@ -36,16 +36,15 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
             link.parent()
                 .map_or(target.clone(), |parent| parent.join(&target))
         };
-        let target = normalize(&target);
-        if target == normalize(unit) || (!exact && target.file_name() == unit.file_name()) {
-            return true;
+        // Follow the whole chain physically, as systemd does.
+        let resolved = std::fs::canonicalize(link)
+            .ok()
+            .zip(std::fs::canonicalize(unit).ok())
+            .is_some_and(|(left, right)| left == right);
+        if exact {
+            return resolved;
         }
-        // Follow the whole chain, as systemd does.
-        !exact
-            && std::fs::canonicalize(link)
-                .ok()
-                .zip(std::fs::canonicalize(unit).ok())
-                .is_some_and(|(left, right)| left == right)
+        resolved || normalize(&target) == normalize(unit) || target.file_name() == unit.file_name()
     })
 }
 
@@ -127,6 +126,7 @@ pub fn unit_text(launcher: &Path, suite_home: &Path, search_path: &str) -> Strin
 Description=agent-suite declared services
 
 [Service]
+Type=exec
 ExecStart={launcher} service run
 Environment={environment}
 Environment={search}

@@ -411,34 +411,48 @@ fn check_path(unit: &Path, root: &Path) -> Result<()> {
 }
 
 fn read_unit(unit: &Path) -> Result<Image> {
-    // Check the type and size first, so a FIFO or a huge file is refused
-    // without being opened.
-    match fs::symlink_metadata(unit) {
+    use std::io::Read;
+    // Open without following a link or blocking on a FIFO, then check the
+    // type and size on the open descriptor.
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(unit)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Image::absent()),
-        Err(error) => return Err(refuse(unit, &format!("cannot be read: {error}"))),
-        Ok(metadata) if !metadata.file_type().is_file() => {
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Err(refuse(
                 unit,
                 "is not a regular file; move it aside, then retry",
             ));
         }
-        Ok(metadata) if metadata.len() > receipt::CONFIG_LIMIT as u64 => {
-            return Err(refuse(
-                unit,
-                "is larger than a receipt can restore; move it aside, then retry",
-            ));
-        }
-        Ok(_) => {}
+        Err(error) => return Err(refuse(unit, &format!("cannot be read: {error}"))),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(refuse(
+            unit,
+            "is not a regular file; move it aside, then retry",
+        ));
     }
-    match fs::read(unit) {
-        Ok(bytes) if bytes.len() > receipt::CONFIG_LIMIT => Err(refuse(
+    let too_large = || {
+        refuse(
             unit,
             "is larger than a receipt can restore; move it aside, then retry",
-        )),
-        Ok(bytes) => Ok(Image::new(bytes, fs::metadata(unit)?.mode() & 0o7777)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Image::absent()),
-        Err(error) => Err(refuse(unit, &format!("cannot be read: {error}"))),
+        )
+    };
+    if metadata.len() > receipt::CONFIG_LIMIT as u64 {
+        return Err(too_large());
     }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(receipt::CONFIG_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > receipt::CONFIG_LIMIT {
+        return Err(too_large());
+    }
+    Ok(Image::new(bytes, metadata.mode() & 0o7777))
 }
 
 fn target(unit: &Path) -> Target {
@@ -452,9 +466,11 @@ fn target(unit: &Path) -> Target {
 /// Run each command; the first failure stops the sequence.
 fn run_commands(commands: &[Vec<String>]) -> Result<()> {
     for command in commands {
+        // Manager output goes to stderr so stdout stays one JSON document.
         let status = Command::new(&command[0])
             .args(&command[1..])
             .stdin(Stdio::null())
+            .stdout(Stdio::from(io::stderr()))
             .status()
             .map_err(|error| format!("{} could not start: {error}; check PATH", command[0]))?;
         if !status.success() {
@@ -904,6 +920,12 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     match receipt::read_receipt(&receipt_file, &target(&unit))?.1 {
+        Some(existing) if existing.pending.is_some() => {
+            return Err(refuse(
+                &unit,
+                "has an unfinished enable; run asuite service enable --apply to finish it, then retry",
+            ));
+        }
         Some(existing) if current == existing.after => {}
         Some(_) => return Err(refuse(&unit, CHANGED)),
         None => {

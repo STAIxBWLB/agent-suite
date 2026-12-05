@@ -970,7 +970,15 @@ fn activate(
                     return Err(error);
                 }
             }
-            let link_identity = Some(link_identity_of(&link)?);
+            // The proven identity (staged, or recorded by an earlier enable)
+            // is carried forward; the published destination must match it.
+            let link_identity = read_link_proof(&proof)?;
+            if link_identity.is_none() || link_identity != Some(link_identity_of(&link)?) {
+                return Err(refuse(
+                    &link,
+                    "is not the link this enable published; remove it by hand, then retry",
+                ));
+            }
             // A refusal before start removes the link this attempt created,
             // so a rejected enable leaves no startup dependency behind.
             let checked = (|| -> Result<()> {
@@ -1509,7 +1517,18 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
                     "changed during the stop and is not the asuite install link; the unit and its receipt were kept, remove it by hand, then retry",
                 ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // The link is gone (an earlier disable may have stopped between
+            // the two removals): drop the proof too, so nothing is left.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let proof = link_proof_path(&unit)?;
+                read_link_proof(&proof)?;
+                match fs::remove_file(&proof) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(refuse(&proof, &format!("cannot be removed: {error}")));
+                    }
+                    _ => {}
+                }
+            }
             Err(error) => {
                 return Err(refuse(
                     &link,

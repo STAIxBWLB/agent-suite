@@ -23,9 +23,15 @@ struct PackageMetadata {
 }
 
 pub fn latest(registry: &str, source: &str) -> Result<Version> {
-    let config = tempfile::tempdir()?;
+    let config = tempfile::tempdir()
+        .map_err(|error| format!("cannot create the npm lookup directory: {}", error.kind()))?;
     let path = config.path().join("bunfig.toml");
-    fs::write(&path, "")?;
+    fs::write(&path, "").map_err(|error| {
+        format!(
+            "cannot write the npm lookup configuration: {}",
+            error.kind()
+        )
+    })?;
     let output = Command::new("bun")
         .args(["info", "--no-env-file", "--silent"])
         .arg(format!("--registry={registry}"))
@@ -34,9 +40,16 @@ pub fn latest(registry: &str, source: &str) -> Result<Version> {
         .arg(format!("{source}@latest"))
         .arg("version")
         .current_dir(config.path())
-        .output()?;
-    let bytes = bun_output(output, "lookup")?;
-    Ok(Version::parse(std::str::from_utf8(&bytes)?.trim())?)
+        .output()
+        .map_err(|error| format!("cannot run bun registry lookup: {}", error.kind()))?;
+    // Registry subprocess output can contain configured credentials.
+    if !output.status.success() {
+        return Err(format!("bun registry lookup failed ({})", output.status).into());
+    }
+    let version =
+        std::str::from_utf8(&output.stdout).map_err(|_| "registry version is not UTF-8")?;
+    Version::parse(version.trim())
+        .map_err(|_| "registry returned an invalid semantic version".into())
 }
 
 pub fn prepare<'a>(

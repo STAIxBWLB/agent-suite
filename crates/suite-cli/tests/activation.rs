@@ -95,7 +95,7 @@ impl Fixture {
     fn set_release_latest(&self, version: &str) {
         fs::write(
             self.home.parent().unwrap().join("registry-bin/curl"),
-            format!("#!/bin/sh\nfor arg do case \"$arg\" in --head) head=1 ;; esac; done\n[ \"$head\" = 1 ] || exit 22\nprintf '%s' https://github.com/example/fixture/releases/tag/v{version}\n"),
+            format!("#!/bin/sh\nfor arg do case \"$arg\" in --head) head=1 ;; esac; done\n[ \"$head\" = 1 ] || exit 22\nprintf '200\\n%s' https://github.com/example/fixture/releases/tag/v{version}\n"),
         )
         .unwrap();
     }
@@ -312,17 +312,28 @@ fn implicit_targets_follow_the_registry_above_the_minimum() {
 #[test]
 fn registry_failure_reports_the_minimum_without_a_false_hold() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    fs::write(
+        fixture.home.parent().unwrap().join("registry-bin/curl"),
+        "#!/bin/sh\nprintf '429\\nhttps://secret-fixture@example.invalid/'\nprintf '%s' 'Authorization: secret-fixture' >&2\nexit 22\n",
+    ).unwrap();
+    let cause = "release lookup returned HTTP 429";
     for version in ["0.9.0", "1.0.0", "1.2.0"] {
         fixture.stage("fixture", version, "exit 0", None);
     }
     fixture.checked(&["install", "fixture", "--version", "0.9.0", "--json"]);
     let update = fixture.checked(&["update", "--json"]);
     assert_eq!(update["changes"][0]["current"], "1.0.0");
-    assert_eq!(update["registry_fallbacks"], json!({"fixture": "1.0.0"}));
+    assert_eq!(
+        update["registry_fallbacks"],
+        json!({"fixture": {"minimum":"1.0.0", "cause":cause}})
+    );
 
     fixture.checked(&["install", "fixture", "--version", "1.2.0", "--json"]);
     let plan = fixture.checked(&["update", "--dry-run", "--json"]);
-    assert_eq!(plan["registry_fallbacks"], json!({"fixture": "1.0.0"}));
+    assert_eq!(
+        plan["registry_fallbacks"],
+        json!({"fixture": {"minimum":"1.0.0", "cause":cause}})
+    );
     assert_eq!(plan["activate"], json!({}));
     assert_eq!(plan["held"], json!([]));
     let update = fixture.checked(&["update", "--json"]);
@@ -334,13 +345,18 @@ fn registry_failure_reports_the_minimum_without_a_false_hold() {
     assert_eq!(tool["latest"], "1.2.0");
     assert_eq!(tool["target"], "1.0.0");
     assert_eq!(tool["registry_fallback"], true);
+    assert_eq!(tool["registry_fallback_cause"], cause);
+    for report in [&update, &plan, &list] {
+        assert!(!report.to_string().contains("secret-fixture"));
+    }
     assert_eq!(tool["held"], false);
     for args in [&["update", "--dry-run"][..], &["list"]] {
         let output = fixture.run(args);
         assert!(output.status.success());
         let output = String::from_utf8(output.stdout).unwrap();
         assert!(
-            output.contains("registry lookup failed; using catalog minimum 1.0.0"),
+            output.contains("registry lookup failed (release lookup returned HTTP 429); using catalog minimum 1.0.0")
+            && !output.contains("secret-fixture"),
             "{output}"
         );
         assert!(!output.contains("held"), "{output}");

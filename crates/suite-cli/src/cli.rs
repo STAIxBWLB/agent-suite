@@ -280,7 +280,7 @@ fn latest(context: &Context, tool: &Tool) -> Result<Version> {
 
 struct TargetVersion {
     version: Version,
-    fallback: bool,
+    fallback: Option<String>,
 }
 
 fn resolve_target(context: &Context, tool: &Tool) -> Result<TargetVersion> {
@@ -291,9 +291,14 @@ fn resolve_target(context: &Context, tool: &Tool) -> Result<TargetVersion> {
                 .filter(|minimum| latest.cmp_precedence(minimum).is_lt())
                 .cloned()
                 .unwrap_or(latest),
-            false,
+            None,
         ),
-        Err(error) => (tool.pin.clone().ok_or(error)?, true),
+        Err(error) => {
+            let Some(minimum) = tool.pin.clone() else {
+                return Err(error);
+            };
+            (minimum, Some(error.to_string()))
+        }
     };
     Ok(TargetVersion { version, fallback })
 }
@@ -333,10 +338,16 @@ struct Hold {
     candidate: Version,
 }
 
+#[derive(Serialize)]
+struct RegistryFallback {
+    minimum: Version,
+    cause: String,
+}
+
 #[derive(Default)]
 struct TargetNotes {
     held: Vec<Hold>,
-    registry_fallbacks: BTreeMap<String, Version>,
+    registry_fallbacks: BTreeMap<String, RegistryFallback>,
 }
 
 impl TargetNotes {
@@ -384,10 +395,14 @@ fn install(
             let target = targets
                 .remove(id.as_str())
                 .expect("selected tool has a target")?;
-            if target.fallback {
-                notes
-                    .registry_fallbacks
-                    .insert(id.clone(), target.version.clone());
+            if let Some(cause) = target.fallback {
+                notes.registry_fallbacks.insert(
+                    id.clone(),
+                    RegistryFallback {
+                        minimum: target.version.clone(),
+                        cause,
+                    },
+                );
             }
             target.version
         };
@@ -547,6 +562,8 @@ struct ToolState {
     latest: Option<Version>,
     target: Option<Version>,
     registry_fallback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry_fallback_cause: Option<String>,
     pin: Option<Version>,
     held: bool,
     live_processes: Vec<LiveProcess>,
@@ -585,7 +602,8 @@ fn list(context: &Context, json: bool) -> Result<()> {
             let pin = tool.pin.as_ref();
             let resolved = targets.get(id).and_then(|target| target.as_ref().ok());
             let target = resolved.map(|target| &target.version).or(pin);
-            let registry_fallback = resolved.is_some_and(|target| target.fallback);
+            let cause = resolved.and_then(|target| target.fallback.as_ref());
+            let registry_fallback = cause.is_some();
             let held = !registry_fallback
                 && current
                     .zip(target)
@@ -599,6 +617,7 @@ fn list(context: &Context, json: bool) -> Result<()> {
                 latest,
                 target: target.cloned(),
                 registry_fallback,
+                registry_fallback_cause: cause.cloned(),
                 pin: pin.cloned(),
                 held,
                 live_processes: live
@@ -650,10 +669,8 @@ fn list(context: &Context, json: bool) -> Result<()> {
             ),
             "value",
         );
-        if tool.registry_fallback
-            && let Some(minimum) = &tool.pin
-        {
-            show_registry_fallback(&mut report, &tool.id, minimum);
+        if let (Some(cause), Some(minimum)) = (&tool.registry_fallback_cause, &tool.pin) {
+            show_registry_fallback(&mut report, &tool.id, minimum, cause);
         }
         show_processes(&mut report, &tool.live_processes);
     }
@@ -696,7 +713,7 @@ fn show_plan(
             activate: &'a BTreeMap<String, Version>,
             held: &'a [&'a Hold],
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            registry_fallbacks: &'a BTreeMap<String, Version>,
+            registry_fallbacks: &'a BTreeMap<String, RegistryFallback>,
         }
         return write_json(&Plan {
             dry_run: options.dry_run,
@@ -715,8 +732,8 @@ fn show_plan(
         }
     }
     show_holds(&mut report, &held, adopt, true);
-    for (id, minimum) in &notes.registry_fallbacks {
-        show_registry_fallback(&mut report, id, minimum);
+    for (id, fallback) in &notes.registry_fallbacks {
+        show_registry_fallback(&mut report, id, &fallback.minimum, &fallback.cause);
     }
     print_report(&report, color)
 }
@@ -737,7 +754,7 @@ fn show_activation(
             console_warnings: &'a [String],
             held: &'a [&'a Hold],
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            registry_fallbacks: &'a BTreeMap<String, Version>,
+            registry_fallbacks: &'a BTreeMap<String, RegistryFallback>,
         }
         return write_json(&ActivationOutput {
             activation: result,
@@ -776,8 +793,8 @@ fn show_activation(
     }
     show_inspection_warning(&mut report, result.inspection_warning.as_deref());
     show_holds(&mut report, &held, adopt, false);
-    for (id, minimum) in &notes.registry_fallbacks {
-        show_registry_fallback(&mut report, id, minimum);
+    for (id, fallback) in &notes.registry_fallbacks {
+        show_registry_fallback(&mut report, id, &fallback.minimum, &fallback.cause);
     }
     print_report(&report, color)
 }
@@ -805,9 +822,9 @@ fn show_holds(report: &mut Report, held: &[&Hold], adopt: bool, dry_run: bool) {
     }
 }
 
-fn show_registry_fallback(report: &mut Report, id: &str, minimum: &Version) {
+fn show_registry_fallback(report: &mut Report, id: &str, minimum: &Version, cause: &str) {
     report.note(
-        &format!("{id}: registry lookup failed; using catalog minimum {minimum}"),
+        &format!("{id}: registry lookup failed ({cause}); using catalog minimum {minimum}"),
         "hint",
     );
 }

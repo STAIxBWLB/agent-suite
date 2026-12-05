@@ -22,23 +22,40 @@ pub fn latest(source: &str) -> Result<Version> {
             "--output",
             "/dev/null",
             "--write-out",
-            "%{url_effective}",
+            "%{http_code}\n%{url_effective}",
             &url,
         ])
         .output()?;
+    // Only the numeric status and known curl exit codes are safe to report.
+    // Stderr and the effective URL can contain credentials.
+    let (status, resolved) = std::str::from_utf8(&output.stdout)
+        .unwrap_or_default()
+        .split_once('\n')
+        .unwrap_or_default();
     if !output.status.success() {
-        return Err(format!(
-            "look up latest release for {source}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+        let reason = match output.status.code() {
+            Some(5) => "could not resolve the proxy".into(),
+            Some(6) => "could not resolve the release host".into(),
+            Some(7) => "could not connect to the release host".into(),
+            Some(22) => match status.parse::<u16>() {
+                Ok(code) if (400..600).contains(&code) => {
+                    format!("release lookup returned HTTP {code}")
+                }
+                _ => "release lookup returned an HTTP error".into(),
+            },
+            Some(28) => "release lookup timed out".into(),
+            Some(35 | 60) => "TLS verification or connection failed".into(),
+            Some(code) => format!("curl release lookup failed (exit {code})"),
+            None => "curl release lookup was interrupted".into(),
+        };
+        return Err(reason.into());
     }
-    let resolved = std::str::from_utf8(&output.stdout)?.trim();
     let prefix = format!("https://github.com/{source}/releases/tag/v");
     let version = resolved
+        .trim()
         .strip_prefix(&prefix)
-        .ok_or_else(|| format!("no versioned latest release for {source}"))?;
-    Ok(Version::parse(version)?)
+        .ok_or("no versioned latest release was returned")?;
+    Version::parse(version).map_err(|_| "latest release tag is not a semantic version".into())
 }
 
 pub fn prepare<'a>(

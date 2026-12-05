@@ -807,7 +807,19 @@ fn publish(
         file.write_all(&bytes)?;
         file.sync_all()?;
         final_check()?;
-        fs::rename(&temporary, unit)?;
+        if expected.bytes.is_none() {
+            // An absent destination is published without replacing, so a
+            // file another writer created meanwhile is kept.
+            fs::hard_link(&temporary, unit).map_err(|error| {
+                refuse(
+                    unit,
+                    &format!("appeared during the update ({error}); check it, then retry"),
+                )
+            })?;
+            let _ = fs::remove_file(&temporary);
+        } else {
+            fs::rename(&temporary, unit)?;
+        }
         Ok(())
     })();
     if written.is_err() {
@@ -1400,7 +1412,14 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             ));
         }
         plan.commands.clear();
-        // Nothing to undo; an applied no-op is still applied.
+        // Nothing to undo here, but the label may still run from another
+        // configuration tree: an applied no-op needs a confirmed absence.
+        if apply && manager.probe() != Probe::Absent {
+            return Err(refuse(
+                &unit,
+                "is absent, but the service manager still has this label or did not answer; unload it by hand, then retry",
+            ));
+        }
         plan.applied = apply;
         return Ok(plan);
     };

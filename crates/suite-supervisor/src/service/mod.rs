@@ -178,15 +178,15 @@ pub fn enable(
     let changed = current != after;
     let desired = receipt::image_digest(&after)?;
     let loaded = probe.loaded_from(&unit);
-    let settled =
-        !changed && applied.as_deref() == Some(desired.as_str()) && loaded && manager.active();
+    let needs_reload = changed || applied.as_deref() != Some(desired.as_str());
+    let settled = !needs_reload && loaded && manager.active();
     // Nothing is sent only when disk, desired and applied agree and the job
     // runs; otherwise the full sequence runs again.
     let commands = match (settled, manager) {
         (true, _) => Vec::new(),
         (false, Manager::Launchd) if loaded => [manager.unload(), manager.load(&unit)].concat(),
         (false, Manager::Launchd) => manager.load(&unit),
-        (false, Manager::Systemd) if applied.as_deref() != Some(desired.as_str()) && loaded => {
+        (false, Manager::Systemd) if needs_reload && loaded => {
             [manager.load(&unit), vec![manager.restart()]].concat()
         }
         (false, Manager::Systemd) => manager.load(&unit),

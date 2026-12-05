@@ -53,7 +53,8 @@ pub fn unit_text(
             quote(&format!("AGENTHUB_HOME={}", home.display()))
         )
     });
-    let launcher = quote(&launcher.display().to_string());
+    // Environment= values are literal, but ExecStart words expand dollars.
+    let launcher = quote(&launcher.display().to_string()).replace('$', "$$");
     let environment = quote(&format!("AGENT_SUITE_HOME={}", suite_home.display()));
     format!(
         "[Unit]
@@ -106,4 +107,23 @@ pub fn active_state() -> Vec<String> {
 
 pub fn loaded() -> Vec<String> {
     systemctl(&["show", "--property=LoadState,FragmentPath", UNIT])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execstart_escapes_dollars_but_environment_keeps_them_literal() {
+        let home = Path::new("/suite/with-${name}");
+        let text = unit_text(&home.join("bin/asuite"), home, "/tools/$bin", Some(home));
+        for expected in [
+            r#"ExecStart="/suite/with-$${name}/bin/asuite" service run"#,
+            r#"Environment="AGENT_SUITE_HOME=/suite/with-${name}""#,
+            r#"Environment="AGENTHUB_HOME=/suite/with-${name}""#,
+            r#"Environment="PATH=/tools/$bin""#,
+        ] {
+            assert!(text.lines().any(|line| line == expected), "{text}");
+        }
+    }
 }

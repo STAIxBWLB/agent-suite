@@ -159,6 +159,42 @@ fn a_changed_reenable_interrupted_after_publish_recovers_with_the_same_environme
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_restarts_when_reverting_an_interrupted_change_to_the_applied_image() {
+    let home = Home::new();
+    let apply = ["service", "enable", "--apply", "--json"];
+    home.ok(&apply);
+    let original_unit = fs::read(home.unit()).unwrap();
+    let applied = receipt_path(&home).with_extension("applied");
+    let original_applied = fs::read(&applied).unwrap();
+
+    let before = home.calls().len();
+    assert_ok(&change_path_and_run(&home, &apply));
+    assert!(
+        home.mutations_since(before)
+            .contains("systemctl --user restart")
+    );
+    assert_ne!(fs::read(home.unit()).unwrap(), original_unit);
+    assert_ne!(fs::read(&applied).unwrap(), original_applied);
+    // Recreate the durable state of a stop after the new runner was started
+    // but before its applied digest was recorded.
+    fs::write(&applied, &original_applied).unwrap();
+
+    let before = home.calls().len();
+    home.ok(&apply);
+    assert_eq!(fs::read(home.unit()).unwrap(), original_unit);
+    assert_eq!(fs::read(&applied).unwrap(), original_applied);
+    assert_eq!(
+        home.mutations_since(before),
+        concat!(
+            "systemctl --user daemon-reload\n",
+            "systemctl --user enable --now agent-suite.service\n",
+            "systemctl --user restart agent-suite.service\n"
+        )
+    );
+}
+
 #[test]
 fn a_disable_interrupted_after_the_unload_is_completed_by_a_rerun() {
     let home = Home::new();

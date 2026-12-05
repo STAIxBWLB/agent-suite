@@ -264,6 +264,31 @@
         "1.0.107"
       ]
     },
+    "kiro": {
+      "id": "kiro",
+      "files": [
+        {
+          "scope": "user",
+          "path": "settings/mcp.json",
+          "override": {
+            "key": "KIRO_HOME",
+            "rule": "trim-presence",
+            "directory": ".kiro"
+          }
+        }
+      ],
+      "format": {
+        "kind": "json",
+        "key": "mcpServers"
+      },
+      "entry": {
+        "command": "string",
+        "args": "string[]"
+      },
+      "verified": [
+        "3.7.1"
+      ]
+    },
     "agy": {
       "id": "agy",
       "files": [

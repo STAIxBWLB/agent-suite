@@ -44,6 +44,7 @@ fn change(change: Change) -> Value {
 fn tagged_package_cases_replay_exact_bytes_and_modes() {
     for family in [
         "v1/copilot.json",
+        "v1/kiro.json",
         "v1/suite-managed.json",
         "v1/suite-managed-undo.json",
     ] {

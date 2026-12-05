@@ -130,6 +130,16 @@ fn parse_config(
                 format!("{key}.tool {} is not a catalog tool", service.tool),
             ));
         };
+        // The runner itself would start another runner that rereads these
+        // declarations, without bound.
+        if service.tool == "asuite" {
+            return Err(config_error(
+                file,
+                format!(
+                    "{key}.tool asuite would run the service runner recursively; name another tool"
+                ),
+            ));
+        }
         if !tool.binaries.contains(&service.tool) {
             return Err(config_error(
                 file,
@@ -665,11 +675,18 @@ fn read_link_proof(proof: &Path) -> Result<Option<(u64, u64)>> {
         ));
     }
     let mut text = String::new();
-    io::Read::read_to_string(&mut io::Read::take(file, 64), &mut text)
+    io::Read::read_to_string(&mut io::Read::take(file, 65), &mut text)
         .map_err(|error| refuse(proof, &format!("cannot be read: {error}")))?;
-    let mut parts = text.split_whitespace().map(str::parse::<u64>);
+    // Only the exact record enable writes is trusted: "<dev> <ino>\n",
+    // well under the read limit, so any oversized or padded file is refused.
+    let mut parts = text
+        .trim_end_matches('\n')
+        .split(' ')
+        .map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(dev)), Some(Ok(ino)), None) => Ok(Some((dev, ino))),
+        (Some(Ok(dev)), Some(Ok(ino)), None) if text == format!("{dev} {ino}\n") => {
+            Ok(Some((dev, ino)))
+        }
         _ => Err(refuse(proof, "is not an asuite install-link record")),
     }
 }
@@ -1884,6 +1901,11 @@ id = "acon"
 kind = "release"
 source = "example/acon"
 binaries = ["acon"]
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/asuite"
+binaries = ["asuite"]
 "#,
         )
         .unwrap()
@@ -1929,6 +1951,10 @@ address = "127.0.0.1:4317"
     #[test]
     fn invalid_declarations_are_refused() {
         for (text, needle) in [
+            (
+                "version = 1\n[[services]]\nname = \"x\"\ntool = \"asuite\"",
+                "recursively",
+            ),
             ("version = 2", "unsupported version"),
             ("version = 1\nextra = 1", "unknown field"),
             (

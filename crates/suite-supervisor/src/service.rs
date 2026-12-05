@@ -670,7 +670,12 @@ fn check_install_directory(link: &Path) -> Result<()> {
 /// Run the manager commands of an enable. On systemd, the label's source is
 /// confirmed after `daemon-reload` and before any command that starts or
 /// restarts the job.
-fn activate(manager: Manager, unit: &Path, commands: &[Vec<String>]) -> Result<()> {
+fn activate(
+    manager: Manager,
+    unit: &Path,
+    expected: &Image,
+    commands: &[Vec<String>],
+) -> Result<()> {
     let reload = systemd::reload();
     match commands.split_first() {
         Some((first, rest)) if manager == Manager::Systemd && *first == reload => {
@@ -684,6 +689,10 @@ fn activate(manager: Manager, unit: &Path, commands: &[Vec<String>]) -> Result<(
                 ));
             }
             check_drop_ins(unit)?;
+            // The reload read the file; it must still be the published one.
+            if read_unit(unit)? != *expected {
+                return Err(refuse(unit, CHANGED));
+            }
             run_commands(rest)?;
             // `enable --now` can exit zero after a failed start job.
             check_active(unit)
@@ -850,7 +859,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
-    activate(manager, &unit, &plan.commands)
+    activate(manager, &unit, &after, &plan.commands)
         .map_err(|error| format!("{error}; the unit was written, retry enable to reload it"))?;
     record.pending = None;
     receipt::write_receipt(&receipt_file, &written, Some(&record))?;
@@ -892,6 +901,8 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             ));
         }
         plan.commands.clear();
+        // Nothing to undo; an applied no-op is still applied.
+        plan.applied = apply;
         return Ok(plan);
     };
     if !owned(&current, &existing)? {
@@ -904,6 +915,9 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // refuses drop-ins (an `[Install] Also=` there would disable other units).
     if apply && manager == Manager::Systemd {
         run_commands(&[systemd::reload()])?;
+        if read_unit(&unit)? != current {
+            return Err(refuse(&unit, CHANGED));
+        }
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
@@ -966,7 +980,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             format!("{error}; the unit was removed and its receipt kept, retry disable")
         })?;
         receipt::write_receipt(&receipt_file, &receipt_image, None)?;
-        plan.commands = reload;
+        plan.commands = [vec![systemd::reload()], reload].concat();
         plan.applied = true;
         return Ok(plan);
     }
@@ -996,6 +1010,10 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         format!("{error}; the unit was removed and its receipt kept, retry disable")
     })?;
     receipt::write_receipt(&receipt_file, &written, None)?;
+    if manager == Manager::Systemd {
+        // Report the reload that ran before the probe.
+        plan.commands.insert(0, systemd::reload());
+    }
     plan.applied = true;
     Ok(plan)
 }
@@ -1032,6 +1050,9 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // applied restart reloads before checking the source and drop-ins.
     if apply && manager == Manager::Systemd {
         run_commands(&[systemd::reload()])?;
+        if read_unit(&unit)? != current {
+            return Err(refuse(&unit, CHANGED));
+        }
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;

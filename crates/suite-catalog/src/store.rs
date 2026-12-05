@@ -197,7 +197,12 @@ impl Store {
                 .binaries
                 .first()
                 .and_then(|name| staged.binaries.get(name));
-            staged.manifest = read_manifest(directory.path(), binary.map(PathBuf::as_path))?;
+            staged.manifest = read_manifest(
+                directory.path(),
+                binary.map(PathBuf::as_path),
+                &tool.id,
+                version,
+            )?;
         }
         if let Some(manifest) = &staged.manifest
             && manifest.version != *version
@@ -411,7 +416,12 @@ fn verify_binaries(root: &Path, tool: &Tool, binaries: &BTreeMap<String, PathBuf
     Ok(())
 }
 
-pub(crate) fn read_manifest(root: &Path, binary: Option<&Path>) -> Result<Option<Manifest>> {
+fn read_manifest(
+    root: &Path,
+    binary: Option<&Path>,
+    tool: &str,
+    version: &Version,
+) -> Result<Option<Manifest>> {
     let Some(binary) = binary else {
         return Ok(None);
     };
@@ -445,7 +455,13 @@ pub(crate) fn read_manifest(root: &Path, binary: Option<&Path>) -> Result<Option
             .find(|byte| !byte.is_ascii_whitespace())
             == Some(b'{')
     {
-        return Manifest::parse(&output.stdout).map(Some);
+        return Manifest::parse(&output.stdout).map(Some).map_err(|error| {
+            format!(
+                "{tool} {version}: manifest --json from {} does not match the asuite tool manifest contract (contracts/tool-manifest-v1.schema.json): {error}. Report this to the tool maintainers, or install the other tools by naming them.",
+                binary.display()
+            )
+            .into()
+        });
     }
     let help = run(&["--help"])?;
     let advertises_manifest = String::from_utf8_lossy(&help.stdout)
@@ -462,13 +478,72 @@ pub(crate) fn read_manifest(root: &Path, binary: Option<&Path>) -> Result<Option
     Ok(None)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, os::unix::fs::PermissionsExt, time::Duration};
+    #[test]
+    fn staged_manifest_errors_name_tool_version_binary_and_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store"));
+        let catalog = crate::catalog::Catalog::parse(
+            r#"version = 1
+[[tools]]
+id = "fixture"
+kind = "release"
+source = "example/fixture"
+binaries = ["fixture"]
+"#,
+        )
+        .unwrap();
+        let tool = catalog.get("fixture").unwrap();
+        let version = Version::new(2, 4, 1);
 
+        for (skills, cause) in [
+            (
+                r#"[{"name":"x","version":"1.0.0"}]"#,
+                "skills: expected a path string or {name, path}",
+            ),
+            (
+                r#"["../outside"]"#,
+                "skills: expected a relative package path",
+            ),
+        ] {
+            let error = store.install_staged(tool, &version, |root| {
+                let binary = root.join("fixture");
+                fs::write(
+                    &binary,
+                    format!(
+                        "#!/bin/sh\nprintf '%s' '{{\"version\":\"2.4.1\",\"skills\":{skills}}}'\n"
+                    ),
+                )?;
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+                Ok(StagedPackage {
+                    binaries: BTreeMap::from([("fixture".into(), PathBuf::from("fixture"))]),
+                    ..StagedPackage::default()
+                })
+            });
+            let Err(error) = error else {
+                panic!("invalid manifest installed");
+            };
+            let error = error.to_string();
+            for expected in [
+                "fixture 2.4.1: manifest --json",
+                "/fixture",
+                cause,
+                "contracts/tool-manifest-v1.schema.json",
+                "Report this to the tool maintainers",
+                "install the other tools by naming them",
+            ] {
+                assert!(error.contains(expected), "{expected}: {error}");
+            }
+            assert!(!store.version_dir(&tool.id, &version).exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn manifest_probe_waits_for_a_busy_binary() {
+        use std::{io::Write, time::Duration};
         let root = tempfile::tempdir().unwrap();
         let binary = root.path().join("tool");
         let mut writer = File::create(&binary).unwrap();
@@ -481,7 +556,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             drop(writer);
         });
-        let manifest = read_manifest(root.path(), Some(Path::new("tool"))).unwrap();
+        let manifest = read_manifest(
+            root.path(),
+            Some(Path::new("tool")),
+            "tool",
+            &Version::new(1, 0, 0),
+        )
+        .unwrap();
         release.join().unwrap();
         assert_eq!(manifest.unwrap().version, Version::new(1, 0, 0));
     }

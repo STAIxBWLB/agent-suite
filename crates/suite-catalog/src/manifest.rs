@@ -20,7 +20,7 @@ pub struct Manifest {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a path string or {name, path}")]
 enum SkillPath {
     Path(String),
     Named {
@@ -33,16 +33,18 @@ enum SkillPath {
 fn deserialize_skill_paths<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error> {
-    Option::<Vec<SkillPath>>::deserialize(deserializer).map(|skills| {
-        skills.map(|skills| {
-            skills
-                .into_iter()
-                .map(|skill| match skill {
-                    SkillPath::Path(path) | SkillPath::Named { path, .. } => path,
-                })
-                .collect()
+    Option::<Vec<SkillPath>>::deserialize(deserializer)
+        .map_err(|error| serde::de::Error::custom(format!("skills: {error}")))
+        .map(|skills| {
+            skills.map(|skills| {
+                skills
+                    .into_iter()
+                    .map(|skill| match skill {
+                        SkillPath::Path(path) | SkillPath::Named { path, .. } => path,
+                    })
+                    .collect()
+            })
         })
-    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -103,10 +105,10 @@ pub(crate) fn validate_metadata(
 ) -> Result<()> {
     let paths = skills
         .iter()
-        .map(String::as_str)
-        .chain(plugin.map(|plugin| plugin.path.as_str()))
-        .chain(instruction_block);
-    for path in paths {
+        .map(|path| ("skills", path.as_str()))
+        .chain(plugin.map(|plugin| ("consolePlugin.path", plugin.path.as_str())))
+        .chain(instruction_block.map(|path| ("instructionBlock", path)));
+    for (field, path) in paths {
         if path.is_empty()
             || path.chars().any(char::is_control)
             || path
@@ -116,7 +118,7 @@ pub(crate) fn validate_metadata(
                 .components()
                 .all(|component| matches!(component, Component::Normal(_)))
         {
-            return Err(format!("expected a relative package path, got {path:?}").into());
+            return Err(format!("{field}: expected a relative package path, got {path:?}").into());
         }
     }
     if let Some(name) = plugin.and_then(|plugin| plugin.tool.as_deref())
@@ -126,11 +128,15 @@ pub(crate) fn validate_metadata(
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
     {
-        return Err(format!("invalid console plugin tool {name:?}").into());
+        return Err(format!("consolePlugin.tool: invalid console plugin tool {name:?}").into());
     }
     for requirement in requirements {
         if !valid_name(&requirement.tool) {
-            return Err(format!("invalid requirement tool {:?}", requirement.tool).into());
+            return Err(format!(
+                "requires.tool: invalid requirement tool {:?}",
+                requirement.tool
+            )
+            .into());
         }
     }
     Ok(())

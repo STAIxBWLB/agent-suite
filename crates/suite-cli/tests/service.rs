@@ -69,7 +69,8 @@ case "$2" in
   enable) printf '%s' '{unit}' > '{state}' ;;
   disable) {fail}; rm -f '{state}' ;;
   restart) {fail} ;;
-  show) case "$3" in *DropInPaths*) echo "DropInPaths=$(cat '{state}.dropins' 2>/dev/null)"; exit 0 ;; esac
+  show) case "$3" in *ActiveState*) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
+    case "$3" in *DropInPaths*) echo "DropInPaths=$(cat '{state}.dropins' 2>/dev/null)"; exit 0 ;; esac
     if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi ;;
 esac
 exit 0

@@ -603,6 +603,28 @@ fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<
     written
 }
 
+/// Confirm the user manager reports the job active after it was started.
+fn check_active(unit: &Path) -> Result<()> {
+    let command = systemd::active_state();
+    let output = Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{} could not start: {error}; check PATH", command[0]))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let state = text.trim().trim_start_matches("ActiveState=");
+    if output.status.success() && matches!(state, "active" | "reloading" | "activating") {
+        return Ok(());
+    }
+    Err(refuse(
+        unit,
+        &format!(
+            "was enabled but the job is {state:?}, not active; read `journalctl --user -u {}` and retry enable",
+            systemd::UNIT
+        ),
+    ))
+}
+
 /// Refuse when the user manager applies drop-ins to the unit: they could
 /// change the runner the unit declares.
 fn check_drop_ins(unit: &Path) -> Result<()> {
@@ -662,7 +684,9 @@ fn activate(manager: Manager, unit: &Path, commands: &[Vec<String>]) -> Result<(
                 ));
             }
             check_drop_ins(unit)?;
-            run_commands(rest)
+            run_commands(rest)?;
+            // `enable --now` can exit zero after a failed start job.
+            check_active(unit)
         }
         _ => run_commands(commands),
     }
@@ -743,7 +767,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
-    if existing.is_none() && probe == Probe::Unknown {
+    if existing.is_none() && probe == Probe::Unknown && apply {
         return Err(refuse(
             &unit,
             "the service manager could not be asked whether this label is loaded; check that it runs, then retry",
@@ -785,7 +809,11 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         text: Some(text),
         commands,
         applied: false,
-        warnings: Vec::new(),
+        warnings: if probe == Probe::Unknown {
+            vec!["the service manager could not be asked; --apply refuses until it answers".into()]
+        } else {
+            Vec::new()
+        },
     };
     if !apply {
         return Ok(plan);
@@ -907,6 +935,21 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // Unload first. A failed unload is accepted only when the manager then
     // reports the label absent; otherwise the unit and receipt stay.
     let (unload, reload) = plan.commands.split_at(manager.unload().len());
+    // A disable that already unloaded and restored the unit only has its
+    // reload left; repeating the unload could fail on the missing unit.
+    if existing
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.kind == Operation::Undo)
+        && current == existing.before
+    {
+        run_commands(reload).map_err(|error| {
+            format!("{error}; the unit was removed and its receipt kept, retry disable")
+        })?;
+        receipt::write_receipt(&receipt_file, &receipt_image, None)?;
+        plan.applied = true;
+        return Ok(plan);
+    }
     if let Err(error) = run_commands(unload)
         && manager.probe() != Probe::Absent
     {

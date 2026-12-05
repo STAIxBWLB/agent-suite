@@ -44,15 +44,31 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
         if exact {
             return resolved;
         }
-        // systemd also matches the basename of the fully chased destination.
-        let chased_name = std::fs::canonicalize(link)
-            .ok()
-            .is_some_and(|path| path.file_name() == unit.file_name());
+        // systemd also matches the basename of the fully chased destination,
+        // even when that destination does not exist.
+        let chased_name = chase(link).is_some_and(|path| path.file_name() == unit.file_name());
         resolved
             || chased_name
             || normalize(&target) == normalize(unit)
             || target.file_name() == unit.file_name()
     })
+}
+
+/// Follow a link chain hop by hop, like systemd's `CHASE_NONEXISTENT`: the
+/// result is the last path reached, which need not exist.
+fn chase(link: &Path) -> Option<PathBuf> {
+    let mut path = link.to_path_buf();
+    for _ in 0..32 {
+        let Ok(target) = std::fs::read_link(&path) else {
+            return Some(path);
+        };
+        path = normalize(&if target.is_absolute() {
+            target
+        } else {
+            path.parent()?.join(target)
+        });
+    }
+    None
 }
 
 /// Resolve `.` and `..` lexically, without following links.
@@ -184,6 +200,10 @@ pub fn restart() -> Vec<String> {
     systemctl(&["restart", UNIT])
 }
 
+pub fn active_state() -> Vec<String> {
+    systemctl(&["show", "--property=ActiveState", UNIT])
+}
+
 pub fn drop_ins() -> Vec<String> {
     systemctl(&["show", "--property=DropInPaths", UNIT])
 }
@@ -251,6 +271,15 @@ mod chain_tests {
         std::os::unix::fs::symlink(elsewhere.join(UNIT), &middle).unwrap();
         let chased = units.join("chased.service");
         std::os::unix::fs::symlink(&middle, &chased).unwrap();
-        assert_eq!(foreign_links(&unit).unwrap(), [chased, local]);
+        assert_eq!(
+            foreign_links(&unit).unwrap(),
+            [chased.clone(), local.clone()]
+        );
+        // A chain that ends at a missing file with the unit's name.
+        let dangling = units.join("dangling.service");
+        let hop = root.join("hop.service");
+        std::os::unix::fs::symlink(root.join("gone").join(UNIT), &hop).unwrap();
+        std::os::unix::fs::symlink(&hop, &dangling).unwrap();
+        assert_eq!(foreign_links(&unit).unwrap(), [chased, dangling, local]);
     }
 }

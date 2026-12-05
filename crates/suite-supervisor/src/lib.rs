@@ -4,8 +4,11 @@ use serde::Serialize;
 pub use suite_catalog::Result;
 
 pub mod doctor;
+pub mod launchd;
 pub mod ps;
+pub mod service;
 pub mod status;
+pub mod systemd;
 
 #[derive(Debug, Serialize)]
 pub struct Finding {

@@ -125,6 +125,12 @@ fn parse_config(
             ));
         }
         if let Some(address) = &service.address {
+            if address.contains('%') {
+                return Err(config_error(
+                    file,
+                    format!("{key}.address {address} must not carry an IPv6 scope"),
+                ));
+            }
             let parsed: SocketAddr = address.parse().map_err(|_| {
                 config_error(
                     file,
@@ -708,6 +714,24 @@ fn activate(
     let reload = systemd::reload();
     match commands.split_first() {
         Some((first, rest)) if manager == Manager::Systemd && *first == reload => {
+            // asuite writes the one install link itself, before the reload so
+            // the manager loads the default.target dependency, instead of
+            // running a systemctl unit-file operation that could touch another
+            // tree.
+            recheck(unit, root, identity, expected)?;
+            let link = systemd::install_link(unit);
+            check_install_directory(&link)?;
+            if fs::symlink_metadata(&link).is_ok() && !systemd::points_at(&link, unit, true) {
+                return Err(refuse(
+                    &link,
+                    "does not point at the asuite unit; remove it by hand, then retry",
+                ));
+            }
+            if fs::symlink_metadata(&link).is_err() {
+                fs::create_dir_all(link.parent().ok_or("install link has no parent")?)?;
+                check_install_directory(&link)?;
+                std::os::unix::fs::symlink(unit, &link)?;
+            }
             run_commands(std::slice::from_ref(first))?;
             let probe = manager.probe();
             if !probe.loaded_from(unit) {
@@ -718,24 +742,15 @@ fn activate(
                 ));
             }
             check_drop_ins(unit)?;
-            // The reload read the file; it must still be the published one.
+            // The reload read the file; it must still be the published one,
+            // and the install link still ours.
             recheck(unit, root, identity, expected)?;
-            // `enable` writes the install link: its directory and any
-            // existing link are checked again right before it runs.
-            let link = systemd::install_link(unit);
             check_install_directory(&link)?;
-            if fs::symlink_metadata(&link).is_ok() && !systemd::points_at(&link, unit, true) {
+            if !systemd::points_at(&link, unit, true) {
                 return Err(refuse(
                     &link,
-                    "does not point at the asuite unit; remove it by hand, then retry",
+                    "changed during daemon-reload; restore it, then retry",
                 ));
-            }
-            // asuite writes the one install link itself instead of running a
-            // systemctl unit-file operation, so no other tree is touched.
-            if fs::symlink_metadata(&link).is_err() {
-                fs::create_dir_all(link.parent().ok_or("install link has no parent")?)?;
-                check_install_directory(&link)?;
-                std::os::unix::fs::symlink(unit, &link)?;
             }
             run_commands(rest)?;
             // `start` can exit zero after a failed start job.
@@ -1127,6 +1142,8 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // Remove only the install link asuite wrote; systemctl disable is never
     // used, so no other link or directory is touched.
     if manager == Manager::Systemd {
+        // The stop ran in between: recheck the locked directory and image.
+        recheck(&unit, &root, identity, &current)?;
         let link = systemd::install_link(&unit);
         if fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.file_type().is_symlink())
             && systemd::points_at(&link, &unit, true)

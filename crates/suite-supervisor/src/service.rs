@@ -735,6 +735,63 @@ fn activate(
     }
 }
 
+/// Confirm the job is stopped before the unit and receipt go.
+fn check_stopped(manager: Manager, unit: &Path) -> Result<()> {
+    let stopped = match manager {
+        Manager::Launchd => manager.probe() == Probe::Absent,
+        Manager::Systemd => {
+            let command = systemd::active_state();
+            Command::new(&command[0])
+                .args(&command[1..])
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .is_some_and(|output| {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    matches!(
+                        text.trim().trim_start_matches("ActiveState="),
+                        "inactive" | "failed"
+                    )
+                })
+        }
+    };
+    if stopped {
+        Ok(())
+    } else {
+        Err(refuse(
+            unit,
+            "the service manager still runs this job after the unload; the unit and its receipt were kept, stop it and retry disable",
+        ))
+    }
+}
+
+/// Undo `systemctl show-environment` quoting: a value in `$'...'` form
+/// carries C-style escapes.
+fn unquote_environment(value: &str) -> String {
+    let Some(inner) = value
+        .strip_prefix("$'")
+        .and_then(|rest| rest.strip_suffix('\''))
+    else {
+        return value.to_owned();
+    };
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
 /// The user manager must resolve its persistent configuration to the tree
 /// asuite guards: same `XDG_CONFIG_HOME` (or the `~/.config` default with
 /// the same `HOME`) and no `SYSTEMD_UNIT_PATH` override.
@@ -753,8 +810,10 @@ fn check_manager_tree(paths: &Paths<'_>, unit: &Path) -> Result<()> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let variable = |name: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(&format!("{name}=")).map(str::to_owned))
+        text.lines().find_map(|line| {
+            line.strip_prefix(&format!("{name}="))
+                .map(unquote_environment)
+        })
     };
     let config = variable("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -916,6 +975,11 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         )
         .into());
     }
+    // Checked before the receipt changes, so a refusal leaves it settled.
+    let identity = identity.ok_or("an applied enable holds the lock")?;
+    if manager == Manager::Systemd {
+        check_manager_tree(paths, &unit)?;
+    }
     // The receipt keeps the first before image across re-enables. It is
     // published with a pending transition first, so an interrupted write
     // is recognised and completed by the next enable or disable.
@@ -934,10 +998,6 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         }),
     };
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
-    let identity = identity.ok_or("an applied enable holds the lock")?;
-    if manager == Manager::Systemd {
-        check_manager_tree(paths, &unit)?;
-    }
     publish(
         &unit,
         &manager.unit_root(paths.user_home),
@@ -1112,6 +1172,8 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         )
         .into());
     }
+    // The unload can exit zero with the job still running.
+    check_stopped(manager, &unit)?;
     existing.pending = Some(Pending {
         kind: Operation::Undo,
         start: receipt::image_digest(&current)?,
@@ -1468,6 +1530,13 @@ address = "127.0.0.1:4317"
         assert!(owned(&before, &record).unwrap());
         assert!(owned(&after, &record).unwrap());
         assert!(!owned(&Image::new("edited", 0o644), &record).unwrap());
+    }
+
+    #[test]
+    fn manager_environment_quoting_is_undone() {
+        assert_eq!(unquote_environment("/plain/path"), "/plain/path");
+        assert_eq!(unquote_environment("$'/with space/x'"), "/with space/x");
+        assert_eq!(unquote_environment("$'/q\\'uote'"), "/q'uote");
     }
 
     #[test]

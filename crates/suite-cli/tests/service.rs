@@ -54,7 +54,7 @@ impl Home {
 echo "launchctl $*" >> '{calls}'
 case "$1" in
   bootstrap) [ -e '{state}' ] && {{ echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }}; printf '%s' "$3" > '{state}' ;;
-  bootout) {fail}; [ -e '{state}' ] || exit 113; rm -f '{state}' ;;
+  bootout) {fail}; [ -e '{state}.stuck' ] && exit 0; [ -e '{state}' ] || exit 113; rm -f '{state}' ;;
   print) [ -e '{state}' ] || {{ echo "Could not find service" >&2; exit 113; }}; echo "	path = $(cat '{state}')" ;;
 esac
 exit 0
@@ -69,7 +69,7 @@ echo "systemctl $*" >> '{calls}'
 case "$2" in
   show-environment) echo "HOME={home}" ;;
   enable) printf '%s' '{unit}' > '{state}' ;;
-  disable) {fail}; rm -f '{state}' ;;
+  disable) {fail}; [ -e '{state}.stuck' ] && exit 0; rm -f '{state}' ;;
   restart) {fail} ;;
   show) case "$3" in *ActiveState*) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
     case "$3" in *DropInPaths*) echo "DropInPaths=$(cat '{state}.dropins' 2>/dev/null)"; exit 0 ;; esac
@@ -471,6 +471,19 @@ fn a_unit_that_is_not_a_regular_file_is_refused_without_reading() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("not a regular file"), "{stderr}");
     }
+}
+
+#[test]
+fn disable_keeps_the_receipt_when_the_job_survives_a_successful_unload() {
+    let home = Home::new();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    fs::write(home.root.join("state.stuck"), "").unwrap();
+    let out = home.run(&["service", "disable", "--apply"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("still runs this job"), "{stderr}");
+    assert!(home.unit().exists());
+    assert!(fs::read_dir(home.suite().join("receipts")).unwrap().count() > 0);
 }
 
 #[test]

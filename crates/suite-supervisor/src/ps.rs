@@ -510,6 +510,9 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
         if !word.closed {
             // An arbitrary argv string can end inside a quoted word.
             output.push_str(REDACTED);
+        } else if word.decoded.is_empty() && !word.raw.contains(['\'', '"']) {
+            // Shell line continuations alone do not consume a pending value.
+            output.push_str(word.raw);
         } else if let Some(previous) = pending.take()
             && option.is_none()
             && !word.raw.starts_with("--")
@@ -564,9 +567,11 @@ fn decode_double_quoted(word: &str) -> String {
     let mut chars = word.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\'
-            && let Some(escaped) = chars.next_if(|ch| matches!(ch, '"' | '\\'))
+            && let Some(escaped) = chars.next_if(|ch| matches!(ch, '"' | '\\' | '\n'))
         {
-            decoded.push(escaped);
+            if escaped != '\n' {
+                decoded.push(escaped);
+            }
         } else {
             decoded.push(ch);
         }
@@ -601,6 +606,9 @@ fn shell_word(text: &str) -> ShellWord<'_> {
     for (index, ch) in text.char_indices() {
         if escaped {
             escaped = false;
+            if ch == '\n' {
+                continue;
+            }
         } else if ch == '\\' && !matches!(quote, Some(('\'', _))) {
             escaped = true;
             continue;
@@ -1775,6 +1783,36 @@ binaries = ['ahub']",
                 [expected],
                 "{command}"
             );
+        }
+    }
+
+    #[test]
+    fn embedded_host_options_hide_line_continuations() {
+        let redactor = super::Redactor::new(&[]);
+        for (command, expected) in [
+            (
+                "acon --origin\\\n internal.example",
+                "acon --origin\\\n <redacted>",
+            ),
+            (
+                "acon --origin=\\\ninternal.example",
+                "acon --origin=<redacted>",
+            ),
+            (
+                "sh -c \"acon --origin\\\n internal.example\"",
+                "sh -c \"acon --origin <redacted>\"",
+            ),
+            (
+                "acon --origin \\\n  internal.example",
+                "acon --origin \\\n  <redacted>",
+            ),
+            (
+                "sh -c \"acon --origin \\\n  internal.example\"",
+                "sh -c \"acon --origin   <redacted>\"",
+            ),
+            (r#"acon --origin "" next"#, "acon --origin <redacted> next"),
+        ] {
+            assert_eq!(redactor.argv(&[command.to_owned()]), [expected]);
         }
     }
 

@@ -35,6 +35,7 @@ id = "fixture"
 kind = "npm"
 source = "@example/fixture"
 binaries = ["fixture"]
+mcp = { server = "fixture" }
 "#,
         )
         .unwrap();
@@ -48,11 +49,40 @@ binaries = ["fixture"]
             )
             .unwrap();
             let executable = package.join("bin/fixture");
+            let backend = r#"
+if [ "$1" = mcp ]; then
+  exec /usr/bin/python3 -u -c '
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "fixture", "version": "VERSION"}}
+    elif method == "server/discover":
+        result = {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}
+    elif method == "tools/list":
+        result = {"tools": []}
+    elif method == "resources/list":
+        result = {"resources": []}
+    elif method == "resources/templates/list":
+        result = {"resourceTemplates": []}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                          "error": {"code": -32601, "message": "unknown method"}}))
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+'
+fi
+printf '%s %s\n' 'VERSION' "$0"
+if [ "$1" = hold ]; then exec /bin/sleep 60; fi
+"#;
             fs::write(
                 &executable,
-                format!(
-                    "#!/bin/sh\nprintf '%s %s\\n' '{version}' \"$0\"\nif [ \"$1\" = hold ]; then exec /bin/sleep 60; fi\n"
-                ),
+                format!("#!/bin/sh{backend}").replace("VERSION", version),
             )
             .unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -135,6 +165,16 @@ fn preview_and_apply_keep_the_legacy_store_and_hub_releases_intact() {
 
     let report = fixture.checked(&["adopt", "--apply", "--json"]);
     assert_eq!(report["applied"], true);
+    assert_eq!(report["activation"]["changes"][0]["id"], "fixture");
+    assert!(
+        suite_catalog::snapshot::load(
+            &suite_catalog::store::Store::new(&fixture.suite),
+            "fixture",
+            &semver::Version::new(2, 0, 0)
+        )
+        .unwrap()
+        .is_some()
+    );
     assert_eq!(
         fs::read_link(&entry).unwrap(),
         fixture.suite.join("bin/fixture")
@@ -155,7 +195,9 @@ fn preview_and_apply_keep_the_legacy_store_and_hub_releases_intact() {
         launch.starts_with(&format!("2.0.0 {}/2.0.0/", package.display())),
         "{launch}"
     );
-    fixture.checked(&["adopt", "--apply", "--json"]);
+    let rerun = fixture.checked(&["adopt", "--apply", "--json"]);
+    assert_eq!(rerun["tools"], serde_json::json!([]));
+    assert_eq!(rerun["already_adopted"], serde_json::json!(["fixture"]));
 
     let child = fixture
         .command(&entry)
@@ -175,6 +217,13 @@ fn preview_and_apply_keep_the_legacy_store_and_hub_releases_intact() {
     fs::remove_file(package.join("current")).unwrap();
     symlink("1.0.0", package.join("current")).unwrap();
     fs::remove_file(package.join("previous")).unwrap();
+    let moved = fixture.checked(&["adopt", "--json"]);
+    assert_eq!(moved["tools"], serde_json::json!([]));
+    assert_eq!(moved["already_adopted"], serde_json::json!(["fixture"]));
+    assert_eq!(
+        fs::read_link(package.join("current")).unwrap(),
+        Path::new("1.0.0")
+    );
     let gc = fixture.checked(&["gc", "--json"]);
     assert!(package.join("2.0.0").exists(), "{gc}");
     assert_eq!(

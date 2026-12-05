@@ -866,6 +866,19 @@ fn show_activation(
         });
     }
     let (mut report, color) = report();
+    add_activation_report(&mut report, result, console_warnings)?;
+    show_holds(&mut report, &held, adopt, false);
+    for (id, fallback) in &notes.registry_fallbacks {
+        show_registry_fallback(&mut report, id, &fallback.minimum, &fallback.cause);
+    }
+    print_report(&report, color)
+}
+
+fn add_activation_report(
+    report: &mut Report,
+    result: &Activation,
+    console_warnings: &[String],
+) -> Result<()> {
     if result.changes.is_empty() {
         report.line("No activation changes.")?;
     } else {
@@ -884,7 +897,7 @@ fn show_activation(
     }
     if !result.live_older.is_empty() {
         report.section("Processes on older versions", None);
-        show_processes(&mut report, &result.live_older);
+        show_processes(report, &result.live_older);
     }
     for path in &result.preserved_links {
         report.bullet(
@@ -893,16 +906,12 @@ fn show_activation(
             false,
         );
     }
-    show_compatibility(&mut report, &result.compatibility);
+    show_compatibility(report, &result.compatibility);
     for warning in console_warnings {
         report.bullet(MarkerName::Warn, warning, false);
     }
-    show_inspection_warning(&mut report, result.inspection_warning.as_deref());
-    show_holds(&mut report, &held, adopt, false);
-    for (id, fallback) in &notes.registry_fallbacks {
-        show_registry_fallback(&mut report, id, &fallback.minimum, &fallback.cause);
-    }
-    print_report(&report, color)
+    show_inspection_warning(report, result.inspection_warning.as_deref());
+    Ok(())
 }
 
 fn show_holds(report: &mut Report, held: &[&Hold], adopt: bool, dry_run: bool) {
@@ -939,7 +948,9 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
     let variables = sync::environment();
     let home = sync::canonical_home(&variables)?;
     let hub = sync::hub_home(&home, &variables)?;
-    suite_supervisor::adopt::check_gc_location(&context.store, &hub)?;
+    suite_supervisor::adopt::check_gc_location(&context.store, &hub).map_err(|error| {
+        format!("Cannot verify the hub release directory boundary for gc: {error}")
+    })?;
     let result = gc::collect(&context.store, options.dry_run)?;
     if options.json {
         return write_json(&result);

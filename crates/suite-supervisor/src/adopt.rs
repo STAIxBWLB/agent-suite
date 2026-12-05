@@ -41,6 +41,7 @@ pub struct HandUnit {
 pub struct AdoptPlan {
     pub legacy_store: PathBuf,
     pub tools: Vec<Migration>,
+    pub already_adopted: Vec<String>,
     pub hand_written_units: Vec<HandUnit>,
     pub applied: bool,
 }
@@ -224,22 +225,28 @@ fn check_links(
     Ok(())
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct PlannedTools {
+    migrate: Vec<Migration>,
+    already_adopted: Vec<String>,
+}
+
 fn plan_tools(
     paths: &Paths<'_>,
     store: &Store,
     catalog: &Catalog,
     legacy: &Path,
-) -> Result<Vec<Migration>> {
+) -> Result<PlannedTools> {
     check_destinations(paths, store, legacy)?;
     let mut parent = paths.user_home.to_owned();
     for part in LEGACY_STORE.split('/') {
         parent.push(part);
         if !plain_directory(&parent)? {
-            return Ok(Vec::new());
+            return Ok(PlannedTools::default());
         }
     }
     plain_directory(&store.home().join("pkgs"))?;
-    let mut tools = Vec::new();
+    let mut planned = PlannedTools::default();
     for tool in catalog
         .tools
         .iter()
@@ -255,6 +262,15 @@ fn plan_tools(
         let previous = version_link(&root, "previous")?.filter(|version| version != &current);
         plain_directory(&store.package_dir(&tool.id))?;
         let suite_current = activate::pointer(store, &tool.id, "current")?;
+        let installed = store.version_dir(&tool.id, &current);
+        if suite_current.is_some() && plain_directory(&installed)? {
+            let receipt = store.read_receipt(&tool.id, &current)?;
+            if receipt.source == tool.source {
+                suite_catalog::store::verify_tree(&installed, &receipt)?;
+                planned.already_adopted.push(tool.id.clone());
+                continue;
+            }
+        }
         let suite_previous = activate::pointer(store, &tool.id, "previous")?;
         if suite_current
             .as_ref()
@@ -275,9 +291,9 @@ fn plan_tools(
             previous,
         };
         check_links(paths, store, &root, tool, &migration)?;
-        tools.push(migration);
+        planned.migrate.push(migration);
     }
-    Ok(tools)
+    Ok(planned)
 }
 
 pub fn plan(paths: &Paths<'_>, store: &Store, catalog: &Catalog) -> Result<AdoptPlan> {
@@ -286,7 +302,8 @@ pub fn plan(paths: &Paths<'_>, store: &Store, catalog: &Catalog) -> Result<Adopt
     let hand_written_units = units::list(paths.user_home, store, catalog)?;
     Ok(AdoptPlan {
         legacy_store,
-        tools,
+        tools: tools.migrate,
+        already_adopted: tools.already_adopted,
         hand_written_units,
         applied: false,
     })
@@ -343,7 +360,11 @@ fn copy_prefix(root: &Path, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(paths: &Paths<'_>, store: &Store, catalog: &Catalog) -> Result<AdoptPlan> {
+pub fn apply(
+    paths: &Paths<'_>,
+    store: &Store,
+    catalog: &Catalog,
+) -> Result<(AdoptPlan, Option<activate::Activation>)> {
     let mut plan = plan(paths, store, catalog)?;
     let mut prepared = Vec::new();
     let mut current = BTreeMap::new();
@@ -378,15 +399,17 @@ pub fn apply(paths: &Paths<'_>, store: &Store, catalog: &Catalog) -> Result<Adop
             })?);
         }
     }
-    if !prepared.is_empty() {
+    let activation = if prepared.is_empty() {
+        None
+    } else {
         let locked = store.lock()?;
-        if plan_tools(paths, store, catalog, &plan.legacy_store)? != plan.tools {
+        if plan_tools(paths, store, catalog, &plan.legacy_store)?.migrate != plan.tools {
             return Err("The legacy version links changed during adoption. Stop writes to the legacy store, then rerun asuite adopt.".into());
         }
         for package in prepared {
             locked.promote(package)?;
         }
-        activate::activate_with_previous(
+        Some(activate::activate_with_previous(
             &locked,
             catalog,
             &current,
@@ -394,8 +417,8 @@ pub fn apply(paths: &Paths<'_>, store: &Store, catalog: &Catalog) -> Result<Adop
             paths.user_bin,
             true,
             &previous,
-        )?;
-    }
+        )?)
+    };
     plan.applied = true;
-    Ok(plan)
+    Ok((plan, activation))
 }

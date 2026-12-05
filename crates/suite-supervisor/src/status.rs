@@ -17,7 +17,7 @@ use suite_catalog::{
 };
 use suite_hosts::{
     console,
-    entry::{inspect_entry, pending_resumable, plan_entry},
+    entry::{find_receipt, inspect_entry, pending_resumable, plan_entry},
     hosts::{Scope, TABLE},
     paths::{HostEnvironment, HostPaths, ResolveOptions, resolve_host_paths, resolve_skill_roots},
     receipt::{self, Operation, Receipt, Target},
@@ -82,12 +82,13 @@ pub fn status(
     };
     let host_paths = resolve_host_paths(environment, &ResolveOptions::default())?;
     let skill_roots = std::cell::OnceCell::new();
+    let directory = store.home().join("receipts");
     let receipts = owned_receipts(store, &mut findings);
     // A write to a file with an interrupted sync breaks that sync's resume.
     let pending_files: BTreeSet<_> = receipts
         .iter()
         .filter(|(_, receipt)| receipt.pending.is_some())
-        .map(|(_, receipt)| receipt.target.file.clone())
+        .map(|(_, receipt)| write_target(&host_paths, &receipt.target).file)
         .collect();
     // Without readable receipts a drifted entry looks like skew, and a sync
     // repair cannot succeed: print inspection commands for host states.
@@ -99,6 +100,7 @@ pub fn status(
         .err()
         .map(|error| error.to_string());
     let mut visited = BTreeSet::new();
+    let mut active_servers = BTreeSet::new();
     let console_root = console::root(hub)?;
     let mut tools = Vec::new();
     for tool in &catalog.tools {
@@ -176,6 +178,9 @@ pub fn status(
             .or(tool.mcp.as_ref());
         let mut hosts = Vec::new();
         if current_valid && let Some(mcp) = mcp {
+            if current.is_some() {
+                active_servers.insert(mcp.server.clone());
+            }
             let mut targets = BTreeMap::new();
             for (host, paths) in &host_paths.paths {
                 for file in paths {
@@ -184,27 +189,32 @@ pub fn status(
                         file: file.clone(),
                         name: mcp.server.clone(),
                     };
-                    targets.insert((host.clone(), file.clone()), (target, None));
+                    targets.insert((host.clone(), file.clone()), target);
                 }
             }
-            for receipt in receipts
+            for (_, receipt) in receipts
                 .iter()
                 .filter(|(_, receipt)| receipt.target.name == mcp.server)
             {
-                visited.insert(receipt.0.clone());
-                let target = &receipt.1.target;
-                targets.insert(
-                    (target.host.clone(), target.file.clone()),
-                    (target.clone(), Some(receipt)),
-                );
+                let target = write_target(&host_paths, &receipt.target);
+                targets.insert((target.host.clone(), target.file.clone()), target);
             }
-            for (_, (target, receipt)) in targets {
+            for target in targets.into_values() {
+                let legacy = legacy_paths_at(&host_paths, &target);
+                let resolved = find_receipt(&directory, &target, legacy);
+                let receipt_invalid = resolved.is_err();
+                let receipt = resolved.ok().and_then(|(path, _, receipt)| {
+                    let receipt =
+                        receipt.filter(|receipt| receipt.owner.as_deref() == Some("asuite"))?;
+                    visited.insert(path.clone());
+                    Some((path, receipt))
+                });
                 if let Some(alignment) = host_alignment(
                     store,
                     tool,
                     current.is_some(),
                     &target,
-                    receipt,
+                    receipt.as_ref(),
                     HostContext {
                         paths: &host_paths,
                         receipts_unreadable,
@@ -212,6 +222,7 @@ pub fn status(
                         store_refusal: store_refusal.as_deref(),
                         mcp,
                         manifest_known,
+                        receipt_invalid,
                     },
                     &mut findings,
                 ) {
@@ -277,22 +288,73 @@ pub fn status(
         if let Some(pending) = &receipt.pending
             && !visited.contains(path)
         {
-            let label = format!(
-                "entry {} (no active tool uses this name)",
-                receipt.target.name
-            );
-            findings.push(match pending_resumable(&receipt.target, pending) {
-                Ok(true) => pending_finding("host-entry-pending", &label, path, receipt),
-                Ok(false) => pending_finding("host-entry-pending-drift", &label, path, receipt),
+            let orphaned = !active_servers.contains(receipt.target.name.as_str());
+            let name = &receipt.target.name;
+            let label = if orphaned {
+                format!("entry {name} (no active tool uses this name)")
+            } else {
+                format!("entry {name}")
+            };
+            let target = write_target(&host_paths, &receipt.target);
+            findings.push(match pending_resumable(&target, pending) {
+                Ok(resumable) => {
+                    let state = if resumable { "host-entry-pending" } else { "host-entry-pending-drift" };
+                    let mut finding = pending_finding(state, &label, path, &target, &pending.kind);
+                    if pending.kind == Operation::Undo && orphaned {
+                        let reachable = host_paths.paths.get(&target.host)
+                            .is_some_and(|paths| paths.as_slice() == std::slice::from_ref(&target.file))
+                            || agy_workspace(&target).is_some();
+                        let selected = find_receipt(&directory, &target, legacy_paths_at(&host_paths, &target))
+                            .is_ok_and(|(selected, _, _)| selected == *path);
+                        let workspace = agy_workspace(&target).map_or_else(String::new, |workspace| {
+                            format!(" --workspace {}", shell_quote(workspace))
+                        });
+                        let command = format!("asuite sync --hosts {}{workspace} --undo", target.host);
+                        if resumable && reachable && selected && store_refusal.is_none() {
+                            finding.detail = format!("{label} {} entry in {} has an interrupted undo. {command} includes every suite-owned entry for this host.", target.host, target.file.display());
+                            finding.repair = command;
+                        } else {
+                            finding.detail = format!("{label} {} entry in {} has an interrupted undo. Inspect the file and journal, reconcile any changes to the file, and restore the old entry name and host path to the sync selection before rerunning the undo.", target.host, target.file.display());
+                        }
+                    }
+                    finding
+                }
                 Err(error) => finding(
                     "host-entry-unreadable",
-                    format!("{}: {error}", receipt.target.file.display()),
-                    format!("ls -ld -- {}", shell_quote(&receipt.target.file)),
+                    format!("{}: {error}", target.file.display()),
+                    format!("ls -ld -- {}", shell_quote(&target.file)),
                 ),
             });
         }
     }
     Ok(Status { tools, findings })
+}
+
+fn write_target(paths: &HostPaths, target: &Target) -> Target {
+    let mut target = target.clone();
+    if let Some(redirect) = paths
+        .redirects
+        .iter()
+        .find(|redirect| redirect.target == target.host && redirect.from == target.file)
+    {
+        target.file = redirect.to.clone();
+    }
+    target
+}
+
+fn legacy_paths_at<'a>(paths: &'a HostPaths, target: &Target) -> &'a [PathBuf] {
+    if paths
+        .paths
+        .get(&target.host)
+        .is_some_and(|files| files.as_slice() == std::slice::from_ref(&target.file))
+    {
+        paths
+            .legacy_paths
+            .get(&target.host)
+            .map_or(&[], Vec::as_slice)
+    } else {
+        &[]
+    }
 }
 
 fn skill_alignment(
@@ -419,6 +481,7 @@ struct HostContext<'a> {
     store_refusal: Option<&'a str>,
     mcp: &'a Mcp,
     manifest_known: bool,
+    receipt_invalid: bool,
 }
 
 fn host_alignment(
@@ -512,10 +575,7 @@ fn host_alignment(
         // entry may carry host settings (env) a replacement would drop.
         // An unreadable or unsafe receipt still marks the entry as asuite's;
         // a readable one with another owner does not.
-        let owned = receipt.is_some()
-            || receipt::receipt_path(&store.home().join("receipts"), target).is_ok_and(|path| {
-                path.symlink_metadata().is_ok() && receipt::read_receipt(&path, target).is_err()
-            });
+        let owned = receipt.is_some() || context.receipt_invalid;
         if owned && workspace.is_some() && actual.get("cwd") != wanted.get("cwd") {
             stale = Some(wanted);
             return Ok(Some("host-entry-drift"));
@@ -558,8 +618,15 @@ fn host_alignment(
         ));
     } else if matches!(state, "host-entry-pending" | "host-entry-pending-drift")
         && let Some((receipt_path, receipt)) = receipt
+        && let Some(pending) = &receipt.pending
     {
-        findings.push(pending_finding(state, &tool.id, receipt_path, receipt));
+        findings.push(pending_finding(
+            state,
+            &tool.id,
+            receipt_path,
+            target,
+            &pending.kind,
+        ));
     } else if let Some(entry) = stale {
         // Ask sync's own planner (read-only) whether the repair can succeed.
         let mut paths = context.paths.clone();
@@ -597,6 +664,7 @@ fn host_alignment(
                 format!("ls -ld -- {}", shell_quote(file)),
             ),
         };
+        let (refusal, repair) = launcher_repair(store, tool, direct, refusal, repair);
         let detail = if state == "host-entry-drift" {
             "has a missing or incorrect workspace cwd"
         } else {
@@ -620,9 +688,15 @@ fn host_alignment(
             context.receipts_unreadable,
             false,
         );
+        let (refusal, repair) = launcher_repair(store, tool, false, String::new(), repair);
         findings.push(finding(
             state,
-            format!("{} {} entry in {}", tool.id, target.host, file.display()),
+            format!(
+                "{} {} entry in {}{refusal}",
+                tool.id,
+                target.host,
+                file.display()
+            ),
             repair,
         ));
     }
@@ -633,12 +707,44 @@ fn host_alignment(
     })
 }
 
+fn launcher_repair(
+    store: &Store,
+    tool: &Tool,
+    direct: bool,
+    refusal: String,
+    repair: String,
+) -> (String, String) {
+    if tool.uses_mcp_shim() && !direct && repair.starts_with("asuite sync ") {
+        let bin = store.home().join("bin");
+        let preflight = || -> Result<()> {
+            activate::preflight_launcher(&bin, &std::env::current_exe()?)?;
+            Ok(())
+        };
+        if let Err(error) = preflight() {
+            return (
+                format!("; sync refuses the launcher: {error}"),
+                format!(
+                    "ls -ld -- {} {}",
+                    shell_quote(&bin.join(activate::LAUNCHER)),
+                    shell_quote(&bin.join("asuite"))
+                ),
+            );
+        }
+    }
+    (refusal, repair)
+}
+
 /// The recovery for an interrupted sync recorded in a receipt's journal.
-fn pending_finding(state: &'static str, label: &str, path: &Path, receipt: &Receipt) -> Finding {
-    let target = &receipt.target;
+fn pending_finding(
+    state: &'static str,
+    label: &str,
+    path: &Path,
+    target: &Target,
+    kind: &Operation,
+) -> Finding {
     let file = target.file.display();
-    let command = match receipt.pending.as_ref().map(|pending| &pending.kind) {
-        Some(Operation::Undo) => "asuite sync --undo",
+    let command = match kind {
+        Operation::Undo => "asuite sync --undo",
         _ => "asuite sync --apply",
     };
     let rerun = if command == "asuite sync --undo" {
@@ -997,6 +1103,7 @@ mod tests {
                 store_refusal: None,
                 mcp: tool.mcp.as_ref().unwrap(),
                 manifest_known: true,
+                receipt_invalid: false,
             },
             &mut findings,
         )

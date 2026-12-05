@@ -2048,6 +2048,39 @@ fn status_reports_codex_grants_that_lag_the_installed_manifest() {
         let doctor = fixture.run(&["doctor"]);
         assert!(String::from_utf8(doctor.stdout).unwrap().contains(&repair));
 
+        if !direct {
+            let launcher = fixture.store.home().join("bin/.asuite-launcher");
+            let before = fs::read(&launcher).unwrap();
+            let config = fixture.home.join(".codex/config.toml");
+            let config_before = fs::read(&config).unwrap();
+            fs::remove_file(&launcher).unwrap();
+            fs::create_dir(&launcher).unwrap();
+            let status = fixture.checked(&["status", "--json"]);
+            let finding = status["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|finding| finding["code"] == "host-entry-stale")
+                .unwrap();
+            assert!(
+                finding["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unsafe launcher file"),
+                "{finding}"
+            );
+            let repair = finding["repair"].as_str().unwrap();
+            assert!(
+                repair.starts_with("ls -ld -- ") && repair.contains(launcher.to_str().unwrap()),
+                "{finding}"
+            );
+            assert!(launcher.is_dir());
+            assert_eq!(fs::read(config).unwrap(), config_before);
+            fs::remove_dir(&launcher).unwrap();
+            fs::write(&launcher, before).unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
         sync();
         assert_eq!(codex(&fixture.checked(&["status", "--json"])), "aligned");
         let config: toml::Table = fs::read_to_string(fixture.home.join(".codex/config.toml"))
@@ -2057,6 +2090,161 @@ fn status_reports_codex_grants_that_lag_the_installed_manifest() {
         let args = config["mcp_servers"]["fixture"]["args"].as_array().unwrap();
         assert_eq!(args.len() == 1, direct, "{args:?}");
     }
+}
+
+#[test]
+fn status_reads_a_redirected_codex_entry_with_its_legacy_receipt() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let manifest = |version: &str, tools: Value| json!({"version": version, "mcp": {"server": "fixture", "tools": tools}});
+    let read = json!({"name": "read_entry", "readOnly": true});
+    let list = json!({"name": "list_entries", "readOnly": true});
+    fixture.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(manifest("1.0.0", json!([read]))),
+    );
+    fixture.checked(&["install", "fixture", "--json"]);
+
+    let orca = fixture.home.join("orca");
+    let profile = orca.join("codex-accounts/test/home");
+    let personal = fixture.home.join(".codex/config.toml");
+    fs::create_dir_all(&profile).unwrap();
+    let run = |args: &[&str], orca_home: &Path| {
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("CODEX_HOME", &profile)
+            .env("ORCA_USER_DATA_PATH", orca_home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let sync = [
+        "sync", "--hosts", "codex", "--tools", "fixture", "--apply", "--json",
+    ];
+    run(&sync, &fixture.home.join("unmanaged"));
+    let legacy = profile.join("config.toml");
+    fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    fs::copy(&legacy, &personal).unwrap();
+    fs::write(&legacy, "# Profile content is irrelevant after redirect\n").unwrap();
+
+    fixture.stage(
+        "fixture",
+        "1.1.0",
+        "exit 0",
+        Some(manifest("1.1.0", json!([read, list]))),
+    );
+    fixture.checked(&["install", "fixture", "--version", "1.1.0", "--json"]);
+    let status = run(&["status", "--json"], &orca);
+    let hosts = status["tools"][0]["hosts"].as_array().unwrap();
+    let codex: Vec<_> = hosts
+        .iter()
+        .filter(|row| row["target"] == "codex")
+        .collect();
+    assert_eq!(codex.len(), 1, "{hosts:?}");
+    assert_eq!(codex[0]["file"], personal.to_str().unwrap());
+    assert_eq!(codex[0]["state"], "host-entry-stale");
+    let stale = status["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "host-entry-stale")
+        .unwrap();
+    assert_eq!(
+        stale["repair"],
+        "asuite sync --hosts codex --tools fixture --apply"
+    );
+
+    let target = Target {
+        host: "codex".into(),
+        file: legacy,
+        name: "fixture".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    use suite_hosts::receipt::{self, Operation, Pending};
+    let (image, mut receipt) = receipt::read_receipt(&path, &target).unwrap();
+    let stored = receipt.as_mut().unwrap();
+    stored.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&stored.after).unwrap(),
+        result: receipt::image_digest(&stored.before).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, receipt.as_ref()).unwrap();
+    let status = run(&["status", "--json"], &orca);
+    let hosts = status["tools"][0]["hosts"].as_array().unwrap();
+    assert!(
+        hosts
+            .iter()
+            .any(|row| row["file"] == personal.to_str().unwrap()
+                && row["state"] == "host-entry-pending"),
+        "{status}"
+    );
+}
+
+#[test]
+fn status_orphaned_undo_repair_clears_the_old_journal() {
+    use suite_hosts::receipt::{self, Operation, Pending};
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    for (version, server) in [("1.0.0", "old"), ("2.0.0", "new")] {
+        fixture.stage(
+            "fixture",
+            version,
+            "exit 0",
+            Some(json!({"version": version, "mcp": {"server": server}})),
+        );
+    }
+    fixture.checked(&["install", "fixture", "--version", "1.0.0", "--json"]);
+    let file = fixture.home.join(".claude.json");
+    fs::write(&file, b"{}\n").unwrap();
+    fixture.checked(&[
+        "sync", "--hosts", "claude", "--tools", "fixture", "--apply", "--json",
+    ]);
+    let target = Target {
+        host: "claude".into(),
+        file,
+        name: "old".into(),
+    };
+    let path = receipt_path(&fixture.store.home().join("receipts"), &target).unwrap();
+    let (image, mut receipt) = receipt::read_receipt(&path, &target).unwrap();
+    let stored = receipt.as_mut().unwrap();
+    stored.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&stored.after).unwrap(),
+        result: receipt::image_digest(&stored.before).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, receipt.as_ref()).unwrap();
+    fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
+
+    let status = fixture.checked(&["status", "--json"]);
+    let pending = status["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "host-entry-pending")
+        .unwrap();
+    assert!(
+        pending["detail"]
+            .as_str()
+            .unwrap()
+            .contains("every suite-owned entry"),
+        "{pending}"
+    );
+    let repair = pending["repair"].as_str().unwrap();
+    assert_eq!(repair, "asuite sync --hosts claude --undo");
+    let result = fixture.run(&repair.split_whitespace().skip(1).collect::<Vec<_>>());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(target.file).unwrap(), b"{}\n");
 }
 
 #[test]

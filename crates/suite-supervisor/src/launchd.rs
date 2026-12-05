@@ -18,8 +18,19 @@ fn escape(text: &str) -> String {
 }
 
 /// The plist that keeps `<launcher> service run` alive.
-pub fn unit_text(launcher: &Path, suite_home: &Path, search_path: &str) -> String {
+pub fn unit_text(
+    launcher: &Path,
+    suite_home: &Path,
+    search_path: &str,
+    hub_home: Option<&Path>,
+) -> String {
     let search_path = escape(search_path);
+    let hub = hub_home.map_or_else(String::new, |home| {
+        format!(
+            "\n    <key>AGENTHUB_HOME</key>\n    <string>{}</string>",
+            escape(&home.display().to_string())
+        )
+    });
     let launcher = escape(&launcher.display().to_string());
     let suite = escape(&suite_home.display().to_string());
     format!(
@@ -40,7 +51,7 @@ pub fn unit_text(launcher: &Path, suite_home: &Path, search_path: &str) -> Strin
     <key>AGENT_SUITE_HOME</key>
     <string>{suite}</string>
     <key>PATH</key>
-    <string>{search_path}</string>
+    <string>{search_path}</string>{hub}
   </dict>
   <key>WorkingDirectory</key>
   <string>{suite}</string>

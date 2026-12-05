@@ -221,11 +221,17 @@ impl Manager {
     /// The unit runs the stable launcher, never a versioned path.
     /// `search_path` becomes the service's `PATH`, so tool launchers find
     /// the runtimes they found in the shell that ran `enable`.
-    pub fn unit_text(self, suite_home: &Path, search_path: &str) -> String {
+    /// `hub_home` carries a non-default `AGENTHUB_HOME` to the services.
+    pub fn unit_text(
+        self,
+        suite_home: &Path,
+        search_path: &str,
+        hub_home: Option<&Path>,
+    ) -> String {
         let launcher = suite_home.join("bin/asuite");
         match self {
-            Self::Launchd => launchd::unit_text(&launcher, suite_home, search_path),
-            Self::Systemd => systemd::unit_text(&launcher, suite_home, search_path),
+            Self::Launchd => launchd::unit_text(&launcher, suite_home, search_path, hub_home),
+            Self::Systemd => systemd::unit_text(&launcher, suite_home, search_path, hub_home),
         }
     }
 
@@ -489,6 +495,8 @@ pub struct Paths<'a> {
     pub suite_home: &'a Path,
     /// The `PATH` written into the unit.
     pub search_path: &'a str,
+    /// `AGENTHUB_HOME` when the enabling shell set it.
+    pub hub_home: Option<&'a Path>,
 }
 
 const CHANGED: &str = "changed since asuite wrote it; move it aside or restore it, then retry";
@@ -668,6 +676,13 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
             paths.suite_home.to_string_lossy().into_owned(),
         ),
         ("PATH", paths.search_path.to_owned()),
+        (
+            "AGENTHUB_HOME",
+            paths
+                .hub_home
+                .map(|home| home.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
     ] {
         if value.chars().any(char::is_control) {
             return Err(format!(
@@ -676,7 +691,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
             .into());
         }
     }
-    let text = manager.unit_text(paths.suite_home, paths.search_path);
+    let text = manager.unit_text(paths.suite_home, paths.search_path, paths.hub_home);
     let after = Image::new(&text, 0o644);
     let current = read_unit(&unit)?;
     let receipts = paths.suite_home.join("receipts");
@@ -724,6 +739,13 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         return Err(refuse(
             &unit,
             "the service manager could not be asked whether this label is loaded; check that it runs, then retry",
+        ));
+    }
+    // Without a receipt, a loaded job is not asuite's, even from this path.
+    if existing.is_none() && matches!(probe, Probe::Loaded(_)) {
+        return Err(refuse(
+            &unit,
+            "the service manager has this label loaded but asuite has no receipt for it; unload it by hand, then retry",
         ));
     }
     let loaded = probe.loaded_from(&unit);
@@ -935,6 +957,11 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             ));
         }
     }
+    // systemd answers from its cached definition until daemon-reload, so an
+    // applied restart reloads before checking the source and drop-ins.
+    if apply && manager == Manager::Systemd {
+        run_commands(&[systemd::reload()])?;
+    }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
     if !probe.loaded_from(&unit) {
@@ -979,7 +1006,7 @@ pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<
     let unit = manager.unit_path(paths.user_home);
     let current = read_unit(&unit)?;
     let expected = Image::new(
-        manager.unit_text(paths.suite_home, paths.search_path),
+        manager.unit_text(paths.suite_home, paths.search_path, paths.hub_home),
         0o644,
     );
     let loaded = manager.probe();
@@ -1228,24 +1255,28 @@ address = "127.0.0.1:4317"
     fn units_name_the_stable_launcher() {
         let suite = Path::new("/h/.agenthub/suite");
         for manager in [Manager::Launchd, Manager::Systemd] {
-            let text = manager.unit_text(suite, "/opt/bun/bin:/usr/bin");
+            let text = manager.unit_text(suite, "/opt/bun/bin:/usr/bin", Some(Path::new("/h/hub")));
             assert!(text.contains("/opt/bun/bin:/usr/bin"), "{text}");
+            assert!(
+                text.contains("AGENTHUB_HOME") && text.contains("/h/hub"),
+                "{text}"
+            );
             assert!(text.contains("/h/.agenthub/suite/bin/asuite"), "{text}");
             assert!(!text.contains("pkgs/"), "{text}");
         }
         assert!(
             Manager::Systemd
-                .unit_text(suite, "/usr/bin")
+                .unit_text(suite, "/usr/bin", None)
                 .contains("Restart=always")
         );
         assert!(
             !Manager::Systemd
-                .unit_text(suite, "/usr/bin")
+                .unit_text(suite, "/usr/bin", None)
                 .contains("WorkingDirectory")
         );
         assert!(
             Manager::Launchd
-                .unit_text(suite, "/usr/bin")
+                .unit_text(suite, "/usr/bin", None)
                 .contains("<key>KeepAlive</key>")
         );
     }

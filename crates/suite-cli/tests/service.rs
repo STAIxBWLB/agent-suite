@@ -238,6 +238,10 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     let text = preview["text"].as_str().unwrap();
     assert!(text.contains("/usr/bin:/bin"), "{text}");
     assert!(
+        text.contains(&home.root.join("hub").display().to_string()),
+        "{text}"
+    );
+    assert!(
         text.contains(&home.suite().join("bin/asuite").display().to_string()),
         "{text}"
     );

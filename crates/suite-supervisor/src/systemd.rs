@@ -117,8 +117,19 @@ fn quote(text: &str) -> String {
 
 /// The unit that keeps `<launcher> service run` alive. The runner sets each
 /// child's working directory, so the unit names none.
-pub fn unit_text(launcher: &Path, suite_home: &Path, search_path: &str) -> String {
+pub fn unit_text(
+    launcher: &Path,
+    suite_home: &Path,
+    search_path: &str,
+    hub_home: Option<&Path>,
+) -> String {
     let search = quote(&format!("PATH={search_path}"));
+    let hub = hub_home.map_or_else(String::new, |home| {
+        format!(
+            "Environment={}\n",
+            quote(&format!("AGENTHUB_HOME={}", home.display()))
+        )
+    });
     let launcher = quote(&launcher.display().to_string());
     let environment = quote(&format!("AGENT_SUITE_HOME={}", suite_home.display()));
     format!(
@@ -130,7 +141,7 @@ Type=exec
 ExecStart={launcher} service run
 Environment={environment}
 Environment={search}
-Restart=always
+{hub}Restart=always
 RestartSec=1
 
 [Install]

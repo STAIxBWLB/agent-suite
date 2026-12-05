@@ -97,10 +97,14 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
     let manager = Manager::current();
     let user_home = user_home()?;
     let search_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let hub_home = std::env::var_os("AGENTHUB_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let paths = Paths {
         user_home: &user_home,
         suite_home: context.store.home(),
         search_path: &search_path,
+        hub_home: hub_home.as_deref(),
     };
     match command {
         Command::Enable(flags) => {

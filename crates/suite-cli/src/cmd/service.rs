@@ -111,6 +111,16 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
     let hub_home = std::env::var_os("AGENTHUB_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
+    if renders
+        && hub_home
+            .as_deref()
+            .is_some_and(|home| home.to_str().is_none())
+    {
+        return Err(
+            "AGENTHUB_HOME is not valid UTF-8, so the unit cannot carry it; fix it, then retry"
+                .into(),
+        );
+    }
     let paths = Paths {
         user_home: &user_home,
         suite_home: context.store.home(),

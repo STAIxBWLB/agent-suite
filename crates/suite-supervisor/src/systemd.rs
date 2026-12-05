@@ -209,6 +209,10 @@ pub fn restart() -> Vec<String> {
     systemctl(&["restart", UNIT])
 }
 
+pub fn show_environment() -> Vec<String> {
+    systemctl(&["show-environment"])
+}
+
 pub fn active_state() -> Vec<String> {
     systemctl(&["show", "--property=ActiveState", UNIT])
 }

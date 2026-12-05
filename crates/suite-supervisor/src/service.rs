@@ -721,8 +721,56 @@ fn activate(
             // `enable --now` can exit zero after a failed start job.
             check_active(unit)
         }
-        _ => run_commands(commands),
+        // launchd reads the plist at bootstrap: recheck immediately before
+        // each bootstrap, after any bootout that ran first.
+        _ => {
+            for command in commands {
+                if command.get(1).map(String::as_str) == Some("bootstrap") {
+                    recheck(unit, root, identity, expected)?;
+                }
+                run_commands(std::slice::from_ref(command))?;
+            }
+            Ok(())
+        }
     }
+}
+
+/// The user manager must resolve its persistent configuration to the tree
+/// asuite guards: same `XDG_CONFIG_HOME` (or the `~/.config` default with
+/// the same `HOME`) and no `SYSTEMD_UNIT_PATH` override.
+fn check_manager_tree(paths: &Paths<'_>, unit: &Path) -> Result<()> {
+    let command = systemd::show_environment();
+    let output = Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{} could not start: {error}; check PATH", command[0]))?;
+    if !output.status.success() {
+        return Err(refuse(
+            unit,
+            "the user manager did not report its environment; check that it runs, then retry",
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let variable = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")).map(str::to_owned))
+    };
+    let config = variable("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| variable("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let ours = systemd::config_home(paths.user_home);
+    if variable("SYSTEMD_UNIT_PATH").is_some() || config.as_deref() != Some(ours.as_path()) {
+        return Err(refuse(
+            unit,
+            &format!(
+                "the user manager's configuration tree is not {}; align its XDG_CONFIG_HOME, HOME and SYSTEMD_UNIT_PATH with this shell, then retry",
+                ours.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Preview or apply `enable`.
@@ -887,6 +935,9 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     };
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
     let identity = identity.ok_or("an applied enable holds the lock")?;
+    if manager == Manager::Systemd {
+        check_manager_tree(paths, &unit)?;
+    }
     publish(
         &unit,
         &manager.unit_root(paths.user_home),
@@ -980,6 +1031,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // install configuration, so an applied disable reloads first and then
     // refuses drop-ins (an `[Install] Also=` there would disable other units).
     if apply && manager == Manager::Systemd {
+        check_manager_tree(paths, &unit)?;
         run_commands(&[systemd::reload()])?;
         recheck(
             &unit,

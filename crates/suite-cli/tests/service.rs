@@ -45,6 +45,7 @@ impl Home {
         let calls = self.root.join("calls").display().to_string();
         let state = self.root.join("state").display().to_string();
         let unit = self.unit().display().to_string();
+        let home = self.home().display().to_string();
         let fail = if fail_unload { "exit 5" } else { ":" };
         executable(
             &self.root.join("fake-bin/launchctl"),
@@ -66,6 +67,7 @@ exit 0
                 r#"#!/bin/sh
 echo "systemctl $*" >> '{calls}'
 case "$2" in
+  show-environment) echo "HOME={home}" ;;
   enable) printf '%s' '{unit}' > '{state}' ;;
   disable) {fail}; rm -f '{state}' ;;
   restart) {fail} ;;

@@ -123,10 +123,14 @@ impl Manager {
                 let fragment = field("FragmentPath=")
                     .filter(|path| !path.is_empty())
                     .map(PathBuf::from);
-                match (field("LoadState=").as_deref(), fragment) {
-                    (_, Some(path)) => Probe::Loaded(Some(path)),
-                    (Some("not-found"), None) => Probe::Absent,
-                    (Some("loaded"), None) => Probe::Loaded(None),
+                match (
+                    field("LoadState=").as_deref(),
+                    fragment,
+                    field("ActiveState=").as_deref(),
+                ) {
+                    (_, Some(path), _) => Probe::Loaded(Some(path)),
+                    (Some("not-found"), None, Some("inactive" | "failed")) => Probe::Absent,
+                    (Some("loaded"), None, _) => Probe::Loaded(None),
                     _ => Probe::Unknown,
                 }
             }

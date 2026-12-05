@@ -120,7 +120,11 @@ pub fn active_state() -> Vec<String> {
 }
 
 pub fn loaded() -> Vec<String> {
-    systemctl(&["show", "--property=LoadState,FragmentPath", UNIT])
+    systemctl(&[
+        "show",
+        "--property=LoadState,FragmentPath,ActiveState",
+        UNIT,
+    ])
 }
 
 #[cfg(test)]

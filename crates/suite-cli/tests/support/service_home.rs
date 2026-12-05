@@ -44,6 +44,7 @@ impl Home {
     pub fn fakes(&self, fail_unload: bool) {
         let calls = self.root.join("calls").display().to_string();
         let state = self.root.join("state").display().to_string();
+        let missing_fragment = self.root.join("missing.fragment").display().to_string();
         let unit = self.unit().display().to_string();
         let fail = if fail_unload { "exit 5" } else { ":" };
         // A `fail.load` file makes bootstrap and enable fail, as an
@@ -76,7 +77,15 @@ case "$2" in
   disable) {fail}; rm -f '{state}' ;;
   restart) {fail} ;;
   show) case "$3" in --property=ActiveState) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
-    if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi ;;
+    if [ -e '{missing_fragment}' ]; then
+      printf '%s\n' LoadState=not-found FragmentPath= ActiveState=active
+    elif [ -e '{state}' ]; then
+      printf '%s\n' LoadState=loaded "FragmentPath=$(cat '{state}')" ActiveState=active
+    elif [ -e '{unit}' ]; then
+      printf '%s\n' LoadState=loaded 'FragmentPath={unit}' ActiveState=inactive
+    else
+      printf '%s\n' LoadState=not-found FragmentPath= ActiveState=inactive
+    fi ;;
 esac
 exit 0
 "#

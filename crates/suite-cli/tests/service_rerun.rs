@@ -243,6 +243,25 @@ fn restart_refuses_a_unit_not_recorded_as_applied() {
     assert!(home.mutations_since(before).is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_does_not_treat_an_active_label_with_no_fragment_as_absent() {
+    let home = Home::new();
+    fs::write(home.root.join("missing.fragment"), "").unwrap();
+    for (action, cause) in [
+        ("enable", "could not be asked whether this label is loaded"),
+        ("disable", "has not confirmed the label absent"),
+    ] {
+        let out = home.run(&["service", action, "--apply"]);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(cause), "{error}");
+    }
+    assert!(!home.unit().exists());
+    assert!(!receipt_path(&home).exists());
+    assert!(home.mutations().is_empty());
+}
+
 #[test]
 fn disable_refuses_a_loaded_label_without_a_receipt() {
     let home = Home::new();

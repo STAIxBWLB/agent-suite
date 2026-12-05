@@ -100,6 +100,13 @@ impl Fixture {
         .unwrap();
     }
 
+    fn set_release_lookup_failure(&self) {
+        fs::write(
+        self.home.parent().unwrap().join("registry-bin/curl"),
+        "#!/bin/sh\nprintf '429\\nhttps://secret-fixture@example.invalid/'\nprintf '%s' 'Authorization: secret-fixture' >&2\nexit 22\n",
+    ).unwrap();
+    }
+
     fn stage(&self, id: &str, version: &str, body: &str, manifest: Option<Value>) {
         self.stage_with(id, version, body, manifest, |_| {});
     }
@@ -312,10 +319,7 @@ fn implicit_targets_follow_the_registry_above_the_minimum() {
 #[test]
 fn registry_failure_reports_the_minimum_without_a_false_hold() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
-    fs::write(
-        fixture.home.parent().unwrap().join("registry-bin/curl"),
-        "#!/bin/sh\nprintf '429\\nhttps://secret-fixture@example.invalid/'\nprintf '%s' 'Authorization: secret-fixture' >&2\nexit 22\n",
-    ).unwrap();
+    fixture.set_release_lookup_failure();
     let cause = "release lookup returned HTTP 429";
     for version in ["0.9.0", "1.0.0", "1.2.0"] {
         fixture.stage("fixture", version, "exit 0", None);
@@ -360,6 +364,26 @@ fn registry_failure_reports_the_minimum_without_a_false_hold() {
             "{output}"
         );
         assert!(!output.contains("held"), "{output}");
+    }
+}
+
+#[test]
+fn unpinned_lookup_failure_names_the_tool_without_credentials() {
+    let catalog = tool_catalog("1.0.0").replace("pin = \"1.0.0\"\n", "");
+    let fixture = Fixture::new(&catalog);
+    fixture.set_release_lookup_failure();
+    fixture.stage("fixture", "1.0.0", "exit 0", None);
+    fixture.checked(&["install", "fixture", "--version", "1.0.0", "--json"]);
+
+    for command in ["install", "update"] {
+        let output = fixture.run(&[command, "fixture"]);
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret-fixture"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("fixture: registry lookup failed: release lookup returned HTTP 429")
+        );
+        assert!(!stderr.contains("secret-fixture"));
     }
 }
 

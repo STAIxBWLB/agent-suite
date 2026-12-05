@@ -295,7 +295,7 @@ fn resolve_target(context: &Context, tool: &Tool) -> Result<TargetVersion> {
         ),
         Err(error) => {
             let Some(minimum) = tool.pin.clone() else {
-                return Err(error);
+                return Err(format!("{}: registry lookup failed: {error}", tool.id).into());
             };
             (minimum, Some(error.to_string()))
         }

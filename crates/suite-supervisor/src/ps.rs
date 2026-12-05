@@ -510,6 +510,9 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
         if !word.closed {
             // An arbitrary argv string can end inside a quoted word.
             output.push_str(REDACTED);
+        } else if word.decoded.is_empty() && !word.raw.contains(['\'', '"']) {
+            // Shell line continuations alone do not consume a pending value.
+            output.push_str(word.raw);
         } else if let Some(previous) = pending.take()
             && option.is_none()
             && !word.raw.starts_with("--")
@@ -1799,6 +1802,15 @@ binaries = ['ahub']",
                 "sh -c \"acon --origin\\\n internal.example\"",
                 "sh -c \"acon --origin <redacted>\"",
             ),
+            (
+                "acon --origin \\\n  internal.example",
+                "acon --origin \\\n  <redacted>",
+            ),
+            (
+                "sh -c \"acon --origin \\\n  internal.example\"",
+                "sh -c \"acon --origin   <redacted>\"",
+            ),
+            (r#"acon --origin "" next"#, "acon --origin <redacted> next"),
         ] {
             assert_eq!(redactor.argv(&[command.to_owned()]), [expected]);
         }

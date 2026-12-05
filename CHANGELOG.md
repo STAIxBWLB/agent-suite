@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `asuite adopt` to preview, then with `--apply` copy the current and previous versions from the dotfiles tool store and repoint launchers. It leaves the dotfiles store intact and lists hand-written service units with the command to unload each.
+
+- Add `asuite service` to preview, enable, disable and restart one user launchd or systemd unit that keeps declared services running. Writes need `--apply` and keep a receipt that restores the before image.
+
 - Name the tool, version, executable and cause when installation rejects a tool manifest.
 
 - Validate both skill entry formats in the tool manifest schema.

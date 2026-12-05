@@ -1,0 +1,6 @@
+Repository: https://github.com/STAIxBWLB/dotfiles.git
+Tag: v2.88.0
+Commit: d35a0e4046cbd011a154d069dbeadb3a7e19c368
+Source: internal/aitooling/family.go
+Source SHA-256: 05fdbf50ab06b0eb4ab15eab7b88a86d4f6ea324799b30a9bdf6865945f4928a
+layout.txt: exact excerpts from lines 18-21, 64-67, 164-167, 187-197, and 424-430

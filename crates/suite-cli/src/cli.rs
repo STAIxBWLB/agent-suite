@@ -1,3 +1,5 @@
+#[path = "cmd/adopt.rs"]
+mod adopt;
 #[path = "cmd/blocks.rs"]
 mod blocks;
 #[path = "cmd/doctor.rs"]
@@ -130,6 +132,13 @@ enum Command {
     Service {
         #[command(subcommand)]
         command: service::Command,
+    },
+    /// Copy legacy dotfiles versions and repoint their PATH links.
+    Adopt {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Show command usage.
     Help,
@@ -282,6 +291,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Doctor { json } => doctor::run(&context, json),
         Command::Secrets { command } => secrets::run(context.store.home(), command),
         Command::Service { command } => service::run(&context, command),
+        Command::Adopt { apply, json } => adopt::run(&context, apply, json),
         Command::Help | Command::Version | Command::Structure { .. } => {
             unreachable!("handled before loading the store")
         }
@@ -926,6 +936,10 @@ fn show_registry_fallback(report: &mut Report, id: &str, minimum: &Version, caus
 }
 
 fn gc_command(context: &Context, options: Options) -> Result<()> {
+    let variables = sync::environment();
+    let home = sync::canonical_home(&variables)?;
+    let hub = sync::hub_home(&home, &variables)?;
+    suite_supervisor::adopt::check_gc_location(&context.store, &hub)?;
     let result = gc::collect(&context.store, options.dry_run)?;
     if options.json {
         return write_json(&result);

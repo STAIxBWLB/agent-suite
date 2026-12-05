@@ -115,6 +115,27 @@ pub fn activate(
     user_bin: &Path,
     adopt: bool,
 ) -> Result<Activation> {
+    activate_with_previous(
+        store,
+        catalog,
+        candidates,
+        executable,
+        user_bin,
+        adopt,
+        &BTreeMap::new(),
+    )
+}
+
+/// Activate staged versions, supplying already-installed predecessors during migration.
+pub fn activate_with_previous(
+    store: &LockedStore<'_>,
+    catalog: &Catalog,
+    candidates: &BTreeMap<String, Version>,
+    executable: &Path,
+    user_bin: &Path,
+    adopt: bool,
+    previous_versions: &BTreeMap<String, Version>,
+) -> Result<Activation> {
     let store = store.store();
     let mut selected = current_versions(store)?;
     let changes = candidates
@@ -122,12 +143,21 @@ pub fn activate(
         .map(|(id, version)| {
             let current = selected.insert(id.clone(), version.clone());
             let previous = pointer(store, id, "previous")?;
-            let changed = current.as_ref() != Some(version);
+            let current_changed = current.as_ref() != Some(version);
+            let next_previous = previous_versions.get(id).cloned().or_else(|| {
+                if current_changed {
+                    current.clone()
+                } else {
+                    previous.clone()
+                }
+            });
+            let changed = current_changed || next_previous != previous;
             Ok(PointerChange {
                 id,
                 version,
                 current,
                 previous,
+                next_previous,
                 changed,
             })
         })
@@ -168,7 +198,7 @@ pub fn activate(
             continue;
         }
         let directory = store.package_dir(item.id);
-        let applied = write_pointer(&directory, "previous", item.current.as_ref())
+        let applied = write_pointer(&directory, "previous", item.next_previous.as_ref())
             .and_then(|()| write_pointer(&directory, "current", Some(item.version)));
         if let Err(error) = applied {
             return restore_pointers(store, &changes[..=index], error);
@@ -188,11 +218,7 @@ pub fn activate(
         .map(|item| VersionChange {
             id: item.id.clone(),
             current: item.version.clone(),
-            previous: if item.changed {
-                item.current
-            } else {
-                item.previous
-            },
+            previous: item.next_previous,
         })
         .collect();
     Ok(Activation {
@@ -209,6 +235,7 @@ struct PointerChange<'a> {
     version: &'a Version,
     current: Option<Version>,
     previous: Option<Version>,
+    next_previous: Option<Version>,
     changed: bool,
 }
 

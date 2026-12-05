@@ -318,7 +318,11 @@ fn run_inner(
                     }
                     continue;
                 }
-                if let Some(id) = response_id {
+                // A backend request can reuse a pending host id; only a
+                // response settles the host call.
+                if response.get("method").is_none()
+                    && let Some(id) = response_id
+                {
                     pending.remove(&id.to_string());
                 }
                 stdout.write_all(&frame)?;
@@ -1140,6 +1144,70 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             }
         }
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn backend_request_with_host_id_keeps_the_host_call_pending() {
+        use std::os::unix::net::UnixStream;
+
+        let directory = tempfile::tempdir().unwrap();
+        let spec = backend(directory.path(), "exit 1");
+        let (input_tx, input_rx) = mpsc::channel();
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let client = Mutex::new(Some(client));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let relay_output = output.clone();
+        let worker = thread::spawn(move || {
+            let connect = || {
+                client
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("one shared session"))
+            };
+            run(
+                &spec,
+                None,
+                None,
+                &|_| {},
+                Some(&connect),
+                ChannelReader {
+                    receiver: input_rx,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(relay_output),
+            )
+        });
+        let frame = request_frame("7", "tools/call", json!({})).unwrap();
+        input_tx
+            .send(frame.strip_suffix(b"\n").unwrap().to_vec())
+            .unwrap();
+        let mut request = vec![0; frame.len()];
+        server.read_exact(&mut request).unwrap();
+        // The backend's own request reuses the host's id, then it goes away.
+        writeln!(
+            server,
+            "{}",
+            json!({"jsonrpc":"2.0","id":"7","method":"sampling/createMessage","params":{}})
+        )
+        .unwrap();
+        wait_for_output(&output, "sampling/createMessage");
+        drop(server);
+        // The host call is still pending, so it gets the retry error.
+        wait_for_output(&output, "shared backend disconnected during request");
+        drop(input_tx);
+        worker.join().unwrap().unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let failed = output
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|frame| frame.get("error").is_some())
+            .unwrap();
+        assert_eq!(failed["id"], "7", "{output}");
     }
 
     #[test]

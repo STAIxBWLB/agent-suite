@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Name the tool, version, executable and cause when installation rejects a tool manifest.
+
 - Validate both skill entry formats in the tool manifest schema.
 
 - Accept `{name, path}` skill entries in tool manifests, as amem 0.49.0 and 0.50.0 print them.

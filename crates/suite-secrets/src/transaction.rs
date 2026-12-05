@@ -114,7 +114,7 @@ pub(super) fn publish(
     })();
     match result {
         Err(error) if self::pending(secrets).unwrap_or(true) => Err(format!(
-            "secrets {command} write is pending: {error}. Run asuite secrets doctor to complete it before retrying."
+            "secrets {command} write is pending: {error}. Run asuite secrets doctor to complete it. Do not rerun the original command."
         ).into()),
         other => other,
     }
@@ -330,7 +330,9 @@ mod tests {
                 error.contains("secrets set write is pending"),
                 "step {step}"
             );
-            assert!(error.contains("asuite secrets doctor"));
+            assert!(error.contains(
+                "Run asuite secrets doctor to complete it. Do not rerun the original command."
+            ));
             let intent = fs::read(secrets.root.join(PENDING).join(INTENT)).unwrap();
             let intent = std::str::from_utf8(&intent).unwrap();
             assert!(intent.contains(id.as_str()));
@@ -366,25 +368,21 @@ mod tests {
         for step in 1..=5 {
             let (_temp, secrets, id) = fixture();
             INTERRUPT_AFTER.set(Some(step));
-            assert!(
-                secrets
-                    .remove(&id, true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("secrets rm write is pending")
-            );
+            let error = secrets.remove(&id, true).unwrap_err().to_string();
+            assert!(error.contains("secrets rm write is pending"));
+            assert!(error.contains(
+                "Run asuite secrets doctor to complete it. Do not rerun the original command."
+            ));
             assert!(secrets.get(&id).is_err()); // recovery removes the entry
             assert!(!pending(&secrets).unwrap());
             assert!(secrets.read_index("index.toml").unwrap().is_empty());
 
             INTERRUPT_AFTER.set(Some(step));
-            assert!(
-                secrets
-                    .undo(&id, true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("secrets undo write is pending")
-            );
+            let error = secrets.undo(&id, true).unwrap_err().to_string();
+            assert!(error.contains("secrets undo write is pending"));
+            assert!(error.contains(
+                "Run asuite secrets doctor to complete it. Do not rerun the original command."
+            ));
             let (kind, value) = secrets.get(&id).unwrap();
             assert_eq!(kind, Kind::Value);
             assert_eq!(value, OLD);

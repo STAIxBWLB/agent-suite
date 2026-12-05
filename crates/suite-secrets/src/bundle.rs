@@ -332,6 +332,7 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
             index = Some((
                 parse_index(&text).map_err(|error| reject(&error.to_string()))?,
                 ordinal,
+                text,
             ));
         } else if let Some(id) = path.strip_prefix("store/")
             && Id::parse(id).is_ok()
@@ -354,7 +355,7 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
     if rest.len() < 1024 || rest.iter().any(|byte| *byte != 0) {
         return Err("the bundle archive has no end marker".into());
     }
-    let (index, index_member) = index.ok_or("the bundle has no index.toml")?;
+    let (index, index_member, index_text) = index.ok_or("the bundle has no index.toml")?;
     if !index.keys().eq(files.keys()) {
         return Err("the bundle index and its files name different ids".into());
     }
@@ -369,17 +370,37 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
         )
         .into());
     }
-    for (position, (id, entry)) in index.iter().enumerate() {
+    for (id, entry) in &index {
         let invalid = |error| format!("bundle member {}: {error}", ordinals[id]);
         if let Some(expires) = &entry.expires {
-            validate_date(expires).map_err(|_| format!(
-                "bundle member {index_member} (index.toml), entry {}: invalid expires date; use YYYY-MM-DD",
-                position + 1
-            ))?;
+            validate_date(expires).map_err(|_| {
+                let location = expiry_line(&index_text, id)
+                    .map_or_else(String::new, |line| format!(", line {line}"));
+                format!("bundle member {index_member} (index.toml{location}): invalid expires date; use YYYY-MM-DD")
+            })?;
         }
         validate_value(entry.kind, &files[id]).map_err(invalid)?;
     }
     Ok((index, files))
+}
+
+fn expiry_line(index: &str, id: &str) -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct IndexedExpiry {
+        expires: Option<toml::Spanned<String>>,
+    }
+
+    let entries: BTreeMap<String, IndexedExpiry> = toml::from_str(index).ok()?;
+    let start = entries.get(id)?.expires.as_ref()?.span().start;
+    Some(
+        index
+            .as_bytes()
+            .get(..start)?
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count()
+            + 1,
+    )
 }
 
 fn decrypt(encrypted: &[u8], identities: &[x25519::Identity]) -> Result<Vec<u8>> {
@@ -503,8 +524,12 @@ mod tests {
         fs::write(&identity_path, identity.to_string().expose_secret()).unwrap();
         fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)).unwrap();
         let bundle = fixture.path().join("bundle.age");
-        let files = BTreeMap::from([("credential".to_owned(), b"fixture value".to_vec())]);
-        let index = b"[credential]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\nexpires = \"2026-02-30\"\n";
+        let files = BTreeMap::from([
+            ("z-credential".to_owned(), b"fixture value".to_vec()),
+            ("a-credential".to_owned(), b"other fixture value".to_vec()),
+        ]);
+        // File order differs from BTreeMap order, and the name stays private.
+        let index = b"[z-credential]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\nexpires = \"2026-02-30\"\n[a-credential]\nkind = \"value\"\ncreated = \"x\"\nupdated = \"x\"\n";
         let plain = archive(index, &files).unwrap();
         let recipient = identity.to_public();
         let encryptor =
@@ -522,7 +547,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 error,
-                "bundle member 1 (index.toml), entry 1: invalid expires date; use YYYY-MM-DD"
+                "bundle member 1 (index.toml, line 5): invalid expires date; use YYYY-MM-DD"
             );
             assert!(!secrets.root().exists());
         }

@@ -463,6 +463,15 @@ impl Session {
                     )
                     .into());
                 }
+                if self.stream.is_some()
+                    && response.get("result").is_none()
+                    && response.get("error").is_none()
+                {
+                    return Err(format!(
+                        "the socket {method} response carries neither result nor error\n{response}"
+                    )
+                    .into());
+                }
                 return Ok(response);
             }
         }
@@ -671,6 +680,37 @@ done
             !summary.contains("socket-only") && detail.contains("socket-only"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn socket_response_without_result_or_error_fails_socket_capture() {
+        for method in ["initialize", "tools/list"] {
+            let (snapshot, error) = if method == "initialize" {
+                capture_with(|request| {
+                    let mut response = socket_answer(request, false)?;
+                    if request["method"] == "initialize" {
+                        response.as_object_mut().unwrap().remove("result");
+                    }
+                    Some(response)
+                })
+            } else {
+                capture_with(|request| {
+                    let mut response = socket_answer(request, false)?;
+                    if request["method"] == "tools/list" {
+                        response.as_object_mut().unwrap().remove("result");
+                    }
+                    Some(response)
+                })
+            };
+            assert!(snapshot.socket.is_none(), "{method}");
+            let error = error.unwrap();
+            assert!(
+                error.contains(&format!(
+                    "{method} response carries neither result nor error\n"
+                )),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,53 @@
+{
+  "sizes": {
+    "crates/suite-cli/src/cli.rs": {
+      "lines": 1005,
+      "bytes": 30524
+    },
+    "crates/suite-cli/src/cmd/sync.rs": {
+      "lines": 1573,
+      "bytes": 60359
+    },
+    "crates/suite-cli/tests/activation.rs": {
+      "lines": 4515,
+      "bytes": 168243
+    },
+    "crates/suite-cli/tests/secrets.rs": {
+      "lines": 1208,
+      "bytes": 44063
+    },
+    "crates/suite-hosts/src/entry.rs": {
+      "lines": 870,
+      "bytes": 29870
+    },
+    "crates/suite-mux/src/start.rs": {
+      "lines": 1366,
+      "bytes": 50020
+    },
+    "crates/suite-secrets/src/bundle.rs": {
+      "lines": 609,
+      "bytes": 22992
+    },
+    "crates/suite-secrets/src/lib.rs": {
+      "lines": 1712,
+      "bytes": 61143
+    },
+    "crates/suite-shim/src/capture.rs": {
+      "lines": 932,
+      "bytes": 36106
+    },
+    "crates/suite-shim/src/relay.rs": {
+      "lines": 1953,
+      "bytes": 76329
+    },
+    "crates/suite-supervisor/src/ps.rs": {
+      "lines": 2201,
+      "bytes": 75053
+    },
+    "crates/suite-supervisor/src/status.rs": {
+      "lines": 1179,
+      "bytes": 42712
+    }
+  },
+  "sharedNames": []
+}

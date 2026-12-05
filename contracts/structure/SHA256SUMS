@@ -1,0 +1,7 @@
+3ea6e67c355591d4a5375d214f2361216cd622395174158a9d8409dd04bc145c  upstream/.agenthub/sdlc.toml
+6139b879f322f9c5c876d7a576234e8c75c42a831fad646f002121390d99194b  upstream/src/cli/commands/structure.ts
+f157439fb5e86c35aa8b40c1aecb93671098d856bd73054e057a987225fccd08  upstream/src/hub/eval-gate.ts
+0b11041f33ed396acbc800ae5846479061304db4dbcb4f9bd6e49858399f499b  upstream/src/hub/sdlc.ts
+2eb63dbcaf7db44d05924037a933dfec1b8763d24c54e429c455709b5a59a8d0  upstream/src/hub/structure-budget.ts
+98b84c599175ff3f32ee76b10350967ed3524ec8db06d58f6c12f1ddd3bfd0c2  upstream/src/hub/structure-scan.ts
+656e78e2d0b85b85ed3c092e8a12c62bc8104a589ef1c6ec9f58a136a659c88a  upstream/test/fixtures/structure/budget.json

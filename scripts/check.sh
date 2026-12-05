@@ -18,6 +18,12 @@ scripts/check-vendor-mcp-stdio.sh
   cut -d ' ' -f 3- SHA256SUMS | LC_ALL=C sort | diff - "$scratch/files"
   shasum -a 256 -c SHA256SUMS
 )
+(
+  cd contracts/structure
+  find upstream -type f | LC_ALL=C sort > "$scratch/structure-files"
+  cut -d ' ' -f 3- SHA256SUMS | LC_ALL=C sort | diff - "$scratch/structure-files"
+  shasum -a 256 -c SHA256SUMS
+)
 (cd contracts/fixtures && shasum -a 256 -c SHA256SUMS)
 # Keep rustup and Cargo on the pre-fetched toolchain while isolating the suite.
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -31,3 +37,6 @@ cargo run --quiet --locked --offline --bin asuite -- help |
   awk '/^Commands:$/ { commands=1; next } commands && /^[^[:space:]]/ { commands=0; next } commands && NF { print $1 }' > "$scratch/commands"
 awk -F '`' '/^\| `asuite [^ -]/ { split($2, words, " "); print words[2] }' README.md |
   diff - "$scratch/commands"
+test -f .agenthub/sdlc.toml
+test -f scripts/structure-budget.baseline.json
+cargo run --quiet --locked --offline --bin asuite -- structure check

@@ -1,0 +1,30 @@
+{
+  "rules": {
+    "roots": ["src"],
+    "maxLines": 10,
+    "maxBytes": 100,
+    "shared": ["test/helpers/**"],
+    "baseline": "baseline.json",
+    "grow": "refuse"
+  },
+  "baseline": {
+    "sizes": {
+      "src/old.ts": {"lines": 20, "bytes": 150},
+      "src/settled.ts": {"lines": 14, "bytes": 110}
+    },
+    "sharedNames": ["[\"test/old.test.ts\",\"fixture\"]"]
+  },
+  "files": [
+    {"path": "src/new.ts", "lines": 11, "bytes": 80, "declared": [], "exported": []},
+    {"path": "src/old.ts", "lines": 21, "bytes": 140, "declared": [], "exported": []},
+    {"path": "test/helpers/sample.ts", "lines": 1, "bytes": 10, "declared": ["fixture"], "exported": ["fixture"]},
+    {"path": "test/new.test.ts", "lines": 1, "bytes": 10, "declared": ["fixture"], "exported": []}
+  ],
+  "expected": [
+    ["size", "src/new.ts"],
+    ["growth", "src/old.ts"],
+    ["size", "src/settled.ts"],
+    ["shared-name", "test/new.test.ts"],
+    ["shared-name", "test/old.test.ts"]
+  ]
+}

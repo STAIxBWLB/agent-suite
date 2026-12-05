@@ -20,6 +20,7 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite ps` | List family processes by layer, with counts, RSS and endpoints. |
 | `asuite doctor` | Diagnose store and host health and print repair commands. |
 | `asuite secrets` | Store run-time credentials and pass them to commands. |
+| `asuite structure check` | Check Git-tracked file sizes and growth against the project budget. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 

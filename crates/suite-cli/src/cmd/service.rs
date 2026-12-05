@@ -95,6 +95,8 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
             show(&service::disable(&paths, manager, flags.apply)?, flags.json)
         }
         Command::Restart(flags) => {
+            // The restarted runner reads the declarations; refuse a broken file first.
+            service::load_config(paths.suite_home, &context.catalog)?;
             show(&service::restart(&paths, manager, flags.apply)?, flags.json)
         }
         Command::Status { json } => {

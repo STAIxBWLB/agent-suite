@@ -483,7 +483,18 @@ fn owned(current: &Image, record: &Receipt) -> Result<bool> {
 }
 
 /// Republish `image` only if the unit still holds `expected`.
-fn publish(unit: &Path, expected: &Image, image: &Image) -> Result<()> {
+/// The path is checked again here: the unit and its parents must still be
+/// a regular file (or absent) and real directories.
+fn publish(unit: &Path, user_home: &Path, expected: &Image, image: &Image) -> Result<()> {
+    check_path(unit, user_home)?;
+    if let Ok(metadata) = fs::symlink_metadata(unit)
+        && !metadata.file_type().is_file()
+    {
+        return Err(refuse(
+            unit,
+            "is no longer a regular file; restore it, then retry",
+        ));
+    }
     if read_unit(unit)? != *expected {
         return Err(refuse(unit, CHANGED));
     }
@@ -590,7 +601,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         }),
     };
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
-    publish(&unit, &current, &after)?;
+    publish(&unit, paths.user_home, &current, &after)?;
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
@@ -642,6 +653,15 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         return Err(refuse(&unit, CHANGED));
     }
     check_manager(&manager.probe(), &unit)?;
+    if manager == Manager::Systemd {
+        let foreign = systemd::foreign_links(&unit)?;
+        if let Some(link) = foreign.first() {
+            return Err(refuse(
+                link,
+                "links to the asuite unit but was not created by enable; disable would remove it, so remove it by hand, then retry",
+            ));
+        }
+    }
     plan.change = if existing.before.bytes.is_none() {
         "remove"
     } else {
@@ -667,7 +687,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         result: receipt::image_digest(&existing.before)?,
     });
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
-    publish(&unit, &current, &existing.before)?;
+    publish(&unit, paths.user_home, &current, &existing.before)?;
     // Reload before the receipt goes, so an interrupted disable is retried
     // through the pending transition.
     run_commands(reload).map_err(|error| {

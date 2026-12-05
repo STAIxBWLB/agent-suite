@@ -1068,9 +1068,10 @@ fn activate(
                 Ok(())
             })();
             if let Err(error) = checked {
-                if !created {
-                    return Err(error);
-                }
+                // A refused start also withdraws a proven link an earlier,
+                // interrupted enable published, so no boot dependency
+                // remains on a configuration asuite refused.
+
                 // Remove only the link this attempt created, and only while
                 // both directories are still the ones it wrote into.
                 let unit_identity = identity.ok_or("an applied enable holds the lock")?;
@@ -1116,6 +1117,18 @@ fn activate(
         _ => {
             for command in commands {
                 if command.get(1).map(String::as_str) == Some("bootstrap") {
+                    // bootout can return while launchd still releases the
+                    // label; wait, bounded, until it is gone.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while manager.probe() != Probe::Absent {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(refuse(
+                                unit,
+                                "launchd still holds the label after bootout; retry enable",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     recheck(unit, root, identity, expected)?;
                 }
                 run_commands(std::slice::from_ref(command))?;

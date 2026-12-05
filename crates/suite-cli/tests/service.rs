@@ -485,6 +485,33 @@ fn disable_keeps_the_receipt_when_the_job_survives_a_successful_unload() {
 }
 
 #[test]
+fn a_symlinked_xdg_config_home_is_refused() {
+    let home = Home::new();
+    let real = home.root.join("real-config");
+    fs::create_dir(&real).unwrap();
+    let link = home.root.join("linked-config");
+    symlink(&real, &link).unwrap();
+    let out = home
+        .command()
+        .env("XDG_CONFIG_HOME", &link)
+        .args(["service", "enable", "--apply"])
+        .output()
+        .unwrap();
+    if cfg!(target_os = "macos") {
+        // launchd ignores XDG_CONFIG_HOME.
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else {
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("is a symlink"));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn invalid_config_is_refused_before_any_write() {
     let home = Home::new();
     fs::write(

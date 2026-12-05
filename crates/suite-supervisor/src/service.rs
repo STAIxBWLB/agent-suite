@@ -415,8 +415,18 @@ fn refuse(unit: &Path, detail: &str) -> Box<dyn std::error::Error + Send + Sync>
     format!("{}: {detail}", unit.display()).into()
 }
 
-/// Refuse a unit path that is, or sits under, a symlink below `root`.
+/// Refuse a unit path that is, or sits under, a symlink below `root`. A
+/// configuration root other than the user home (an absolute
+/// `XDG_CONFIG_HOME`) must itself be a real directory.
 fn check_path(unit: &Path, root: &Path) -> Result<()> {
+    if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|value| Path::new(&value) == root)
+        && fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(refuse(
+            root,
+            "is a symlink; point XDG_CONFIG_HOME at the real directory, then retry",
+        ));
+    }
     if !unit.starts_with(root) {
         return Err(refuse(unit, "is outside its configuration root"));
     }
@@ -1145,11 +1155,20 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         // The stop ran in between: recheck the locked directory and image.
         recheck(&unit, &root, identity, &current)?;
         let link = systemd::install_link(&unit);
-        if fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.file_type().is_symlink())
-            && systemd::points_at(&link, &unit, true)
-        {
-            check_install_directory(&link)?;
-            fs::remove_file(&link)?;
+        check_install_directory(&link)?;
+        match fs::symlink_metadata(&link) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink() && systemd::points_at(&link, &unit, true) =>
+            {
+                fs::remove_file(&link)?;
+            }
+            Ok(_) => {
+                return Err(refuse(
+                    &link,
+                    "changed during the stop and is not the asuite install link; the unit and its receipt were kept, remove it by hand, then retry",
+                ));
+            }
+            Err(_) => {}
         }
     }
     existing.pending = Some(Pending {

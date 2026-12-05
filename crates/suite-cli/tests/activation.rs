@@ -2221,6 +2221,28 @@ fn status_orphaned_undo_repair_clears_the_old_journal() {
     receipt::write_receipt(&path, &image, receipt.as_ref()).unwrap();
     fixture.checked(&["install", "fixture", "--version", "2.0.0", "--json"]);
 
+    let before_drift = fs::read(&target.file).unwrap();
+    fs::write(&target.file, b"{\"foreign\":true}\n").unwrap();
+    let status = fixture.checked(&["status", "--json"]);
+    let drift = status["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "host-entry-pending-drift")
+        .unwrap();
+    let detail = drift["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("changed after an interrupted asuite sync --undo"),
+        "{drift}"
+    );
+    assert!(
+        detail.contains("matches a digest") && detail.contains(path.to_str().unwrap()),
+        "{drift}"
+    );
+    assert!(!detail.contains("Restore the old entry name"), "{drift}");
+    assert!(drift["repair"].as_str().unwrap().starts_with("ls -ld -- "));
+    fs::write(&target.file, before_drift).unwrap();
+
     let status = fixture.checked(&["status", "--json"]);
     let pending = status["findings"]
         .as_array()
@@ -2232,7 +2254,7 @@ fn status_orphaned_undo_repair_clears_the_old_journal() {
         pending["detail"]
             .as_str()
             .unwrap()
-            .contains("every suite-owned entry"),
+            .contains("undoes all suite-owned MCP entries and unlinks suite-owned skill links for every tool on this host. It writes without --apply."),
         "{pending}"
     );
     let repair = pending["repair"].as_str().unwrap();

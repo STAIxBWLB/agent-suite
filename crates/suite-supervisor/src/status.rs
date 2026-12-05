@@ -299,22 +299,27 @@ pub fn status(
             findings.push(match pending_resumable(&target, pending) {
                 Ok(resumable) => {
                     let state = if resumable { "host-entry-pending" } else { "host-entry-pending-drift" };
-                    let mut finding = pending_finding(state, &label, path, &target, &pending.kind);
+                    let mut finding = pending_finding(state, &label, path, &target, &pending.kind, orphaned);
                     if pending.kind == Operation::Undo && orphaned {
                         let reachable = host_paths.paths.get(&target.host)
                             .is_some_and(|paths| paths.as_slice() == std::slice::from_ref(&target.file))
                             || agy_workspace(&target).is_some();
                         let selected = find_receipt(&directory, &target, legacy_paths_at(&host_paths, &target))
                             .is_ok_and(|(selected, _, _)| selected == *path);
-                        let workspace = agy_workspace(&target).map_or_else(String::new, |workspace| {
-                            format!(" --workspace {}", shell_quote(workspace))
-                        });
-                        let command = format!("asuite sync --hosts {}{workspace} --undo", target.host);
                         if resumable && reachable && selected && store_refusal.is_none() {
-                            finding.detail = format!("{label} {} entry in {} has an interrupted undo. {command} includes every suite-owned entry for this host.", target.host, target.file.display());
+                            let workspace = agy_workspace(&target).map_or_else(String::new, |workspace| {
+                                format!(" --workspace {}", shell_quote(workspace))
+                            });
+                            let command = format!("asuite sync --hosts {}{workspace} --undo", target.host);
+                            finding.detail = format!("{label} {} entry in {} has an interrupted undo. {command} undoes all suite-owned MCP entries and unlinks suite-owned skill links for every tool on this host. It writes without --apply.", target.host, target.file.display());
                             finding.repair = command;
                         } else {
-                            finding.detail = format!("{label} {} entry in {} has an interrupted undo. Inspect the file and journal, reconcile any changes to the file, and restore the old entry name and host path to the sync selection before rerunning the undo.", target.host, target.file.display());
+                            if let Some(reason) = &store_refusal {
+                                finding.detail.push_str(&format!(" Sync cannot start because it cannot read the suite store: {reason}. Repair the store before retrying."));
+                            }
+                            if !reachable || !selected {
+                                finding.detail.push_str(" Restore the old entry name and host path to the sync selection before retrying.");
+                            }
                         }
                     }
                     finding
@@ -626,6 +631,7 @@ fn host_alignment(
             receipt_path,
             target,
             &pending.kind,
+            false,
         ));
     } else if let Some(entry) = stale {
         // Ask sync's own planner (read-only) whether the repair can succeed.
@@ -741,13 +747,17 @@ fn pending_finding(
     path: &Path,
     target: &Target,
     kind: &Operation,
+    orphaned: bool,
 ) -> Finding {
     let file = target.file.display();
     let command = match kind {
         Operation::Undo => "asuite sync --undo",
         _ => "asuite sync --apply",
     };
-    let rerun = if command == "asuite sync --undo" {
+    let orphaned_undo = orphaned && *kind == Operation::Undo;
+    let rerun = if orphaned_undo {
+        "Inspect the journal before retrying the undo"
+    } else if command == "asuite sync --undo" {
         "Rerun it with its original host and tool selection"
     } else {
         "Rerun it with its original options while the tool version it synced is active (a changed manifest is refused as a different intent)"
@@ -758,8 +768,13 @@ fn pending_finding(
             target.host
         )
     } else {
+        let retry = if orphaned_undo {
+            "rerun the undo with a selection that includes this entry"
+        } else {
+            "rerun the interrupted command with its original options"
+        };
         format!(
-            "{file} changed after an interrupted {command} of {label} {}. Undo only the changes made since then, so the whole file matches a digest in the pending journal of {}, rerun the interrupted command with its original options, then reapply those changes.",
+            "{file} changed after an interrupted {command} of {label} {}. Undo only the changes made since then, so the whole file matches a digest in the pending journal of {}, {retry}, then reapply those changes.",
             target.host,
             path.display()
         )

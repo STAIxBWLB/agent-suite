@@ -667,12 +667,39 @@ fn check_install_directory(link: &Path) -> Result<()> {
     }
 }
 
+/// The unit's directory identity, taken once an applied command holds the
+/// lock (which creates the directory).
+fn identity_of(unit: &Path, apply: bool) -> Result<Option<(u64, u64)>> {
+    if !apply {
+        return Ok(None);
+    }
+    directory_identity(unit.parent().ok_or("unit path has no parent")?).map(Some)
+}
+
+/// Recheck the guarded path, the directory identity and the unit image
+/// after the manager may have read the unit and before it acts on it.
+fn recheck(unit: &Path, root: &Path, identity: Option<(u64, u64)>, expected: &Image) -> Result<()> {
+    check_path(unit, root)?;
+    if let Some(identity) = identity {
+        let directory = unit.parent().ok_or("unit path has no parent")?;
+        if directory_identity(directory)? != identity {
+            return Err(refuse(directory, "was replaced during the update; retry"));
+        }
+    }
+    if read_unit(unit)? != *expected {
+        return Err(refuse(unit, CHANGED));
+    }
+    Ok(())
+}
+
 /// Run the manager commands of an enable. On systemd, the label's source is
 /// confirmed after `daemon-reload` and before any command that starts or
 /// restarts the job.
 fn activate(
     manager: Manager,
     unit: &Path,
+    root: &Path,
+    identity: Option<(u64, u64)>,
     expected: &Image,
     commands: &[Vec<String>],
 ) -> Result<()> {
@@ -690,9 +717,7 @@ fn activate(
             }
             check_drop_ins(unit)?;
             // The reload read the file; it must still be the published one.
-            if read_unit(unit)? != *expected {
-                return Err(refuse(unit, CHANGED));
-            }
+            recheck(unit, root, identity, expected)?;
             run_commands(rest)?;
             // `enable --now` can exit zero after a failed start job.
             check_active(unit)
@@ -828,9 +853,15 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
         return Ok(plan);
     }
     let launcher = paths.suite_home.join("bin/asuite");
-    if !fs::metadata(&launcher)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-    {
+    let executable = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(launcher.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: access reads a NUL-terminated path and has no other effect.
+            fs::metadata(&launcher).is_ok_and(|metadata| metadata.is_file())
+                && unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0
+        })
+    };
+    if !executable {
         return Err(format!(
             "{}: the stable launcher the unit runs is missing or not executable; install asuite into this suite home, then retry",
             launcher.display()
@@ -859,8 +890,16 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     fs::create_dir_all(paths.suite_home.join("logs"))?;
     // The transition stays pending until the manager has the new job, so a
     // retry reloads it again.
-    activate(manager, &unit, &after, &plan.commands)
-        .map_err(|error| format!("{error}; the unit was written, retry enable to reload it"))?;
+    let identity = identity_of(&unit, true)?;
+    activate(
+        manager,
+        &unit,
+        &manager.unit_root(paths.user_home),
+        identity,
+        &after,
+        &plan.commands,
+    )
+    .map_err(|error| format!("{error}; the unit was written, retry enable to reload it"))?;
     record.pending = None;
     receipt::write_receipt(&receipt_file, &written, Some(&record))?;
     plan.applied = true;
@@ -876,6 +915,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
+    let identity = identity_of(&unit, apply)?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
@@ -934,9 +974,12 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // refuses drop-ins (an `[Install] Also=` there would disable other units).
     if apply && manager == Manager::Systemd {
         run_commands(&[systemd::reload()])?;
-        if read_unit(&unit)? != current {
-            return Err(refuse(&unit, CHANGED));
-        }
+        recheck(
+            &unit,
+            &manager.unit_root(paths.user_home),
+            identity,
+            &current,
+        )?;
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
@@ -1002,10 +1045,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         return Ok(plan);
     }
     // The unit must still be the owned image when the unload reads it.
-    check_path(&unit, &root)?;
-    if read_unit(&unit)? != current {
-        return Err(refuse(&unit, CHANGED));
-    }
+    recheck(&unit, &root, identity, &current)?;
     // Unload first. A failed unload is accepted only when the manager then
     // reports the label absent; otherwise the unit and receipt stay.
     if let Err(error) = run_commands(&unload)
@@ -1040,6 +1080,7 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
+    let identity = identity_of(&unit, apply)?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     match receipt::read_receipt(&receipt_file, &target(&unit))?.1 {
@@ -1062,9 +1103,12 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // applied restart reloads before checking the source and drop-ins.
     if apply && manager == Manager::Systemd {
         run_commands(&[systemd::reload()])?;
-        if read_unit(&unit)? != current {
-            return Err(refuse(&unit, CHANGED));
-        }
+        recheck(
+            &unit,
+            &manager.unit_root(paths.user_home),
+            identity,
+            &current,
+        )?;
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
@@ -1112,6 +1156,7 @@ pub struct Status {
 /// Read-only service state.
 pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<Status> {
     let unit = manager.unit_path(paths.user_home);
+    check_path(&unit, &manager.unit_root(paths.user_home))?;
     let current = read_unit(&unit)?;
     let expected = Image::new(
         manager.unit_text(paths.suite_home, paths.search_path, paths.hub_home),

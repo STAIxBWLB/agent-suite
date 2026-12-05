@@ -138,4 +138,19 @@ mod tests {
             ["क्ष", "क्ष"]
         );
     }
+
+    #[test]
+    fn shared_wrap_applies_ecmascript_whitespace_after_terminal_sanitization() {
+        let options = || WrapOptions {
+            hang: 0,
+            ..WrapOptions::default()
+        };
+        // leading-bom-trimmed-at-wrap from the upstream v0.1.7 wrap fixtures.
+        assert_eq!(
+            wrap("aaaa ﻿bbb", Some(4), options()).unwrap(),
+            ["aaaa", "bbb"]
+        );
+        // c1-next-line-removed-before-wrap from the upstream v0.1.7 wrap fixtures.
+        assert_eq!(wrap("aaab", Some(4), options()).unwrap(), ["aaab"]);
+    }
 }

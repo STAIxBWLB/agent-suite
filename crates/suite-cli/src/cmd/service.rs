@@ -96,14 +96,17 @@ fn show(plan: &Plan, json: bool) -> Result<()> {
 pub(super) fn run(context: &Context, command: Command) -> Result<()> {
     let manager = Manager::current();
     let user_home = user_home()?;
+    // Only the actions that render the unit need PATH as text.
+    let renders = matches!(command, Command::Enable(_) | Command::Status { .. });
     let search_path = match std::env::var("PATH") {
         Ok(path) => path,
         Err(std::env::VarError::NotPresent) => "/usr/bin:/bin".into(),
-        Err(std::env::VarError::NotUnicode(_)) => {
+        Err(std::env::VarError::NotUnicode(_)) if renders => {
             return Err(
                 "PATH is not valid UTF-8, so the unit cannot carry it; fix PATH, then retry".into(),
             );
         }
+        Err(std::env::VarError::NotUnicode(path)) => path.to_string_lossy().into_owned(),
     };
     let hub_home = std::env::var_os("AGENTHUB_HOME")
         .map(PathBuf::from)

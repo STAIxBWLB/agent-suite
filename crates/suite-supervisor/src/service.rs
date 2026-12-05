@@ -879,10 +879,29 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     let current = read_unit(&unit)?;
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
-    let mut commands = manager.unload();
-    if manager == Manager::Systemd {
-        commands.push(systemd::reload());
-    }
+    // systemd: reload, unload, reload. launchd: unload.
+    let systemd_reload = || {
+        if manager == Manager::Systemd {
+            vec![systemd::reload()]
+        } else {
+            Vec::new()
+        }
+    };
+    let unload = manager.unload();
+    let resumed = existing.as_ref().is_some_and(|record| {
+        record
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.kind == Operation::Undo)
+            && current == record.before
+    });
+    // A disable that already unloaded and restored the unit only has its
+    // reload left; repeating the unload could fail on the missing unit.
+    let commands = if resumed {
+        [systemd_reload(), systemd_reload()].concat()
+    } else {
+        [systemd_reload(), unload.clone(), systemd_reload()].concat()
+    };
     let mut plan = Plan {
         action: "disable",
         manager,
@@ -964,27 +983,32 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if !apply {
         return Ok(plan);
     }
-    // Unload first. A failed unload is accepted only when the manager then
-    // reports the label absent; otherwise the unit and receipt stay.
-    let (unload, reload) = plan.commands.split_at(manager.unload().len());
-    // A disable that already unloaded and restored the unit only has its
-    // reload left; repeating the unload could fail on the missing unit.
-    if existing
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.kind == Operation::Undo)
-        && current == existing.before
-    {
-        let reload = reload.to_vec();
-        run_commands(&reload).map_err(|error| {
+    let root = manager.unit_root(paths.user_home);
+    // After the final reload the unit must be what this disable left.
+    let settle = |written: &Image| -> Result<()> {
+        run_commands(&systemd_reload()).map_err(|error| {
             format!("{error}; the unit was removed and its receipt kept, retry disable")
         })?;
-        receipt::write_receipt(&receipt_file, &receipt_image, None)?;
-        plan.commands = [vec![systemd::reload()], reload].concat();
+        check_path(&unit, &root)?;
+        if read_unit(&unit)? != existing.before {
+            return Err(refuse(&unit, CHANGED));
+        }
+        receipt::write_receipt(&receipt_file, written, None)?;
+        Ok(())
+    };
+    if resumed {
+        settle(&receipt_image)?;
         plan.applied = true;
         return Ok(plan);
     }
-    if let Err(error) = run_commands(unload)
+    // The unit must still be the owned image when the unload reads it.
+    check_path(&unit, &root)?;
+    if read_unit(&unit)? != current {
+        return Err(refuse(&unit, CHANGED));
+    }
+    // Unload first. A failed unload is accepted only when the manager then
+    // reports the label absent; otherwise the unit and receipt stay.
+    if let Err(error) = run_commands(&unload)
         && manager.probe() != Probe::Absent
     {
         return Err(format!(
@@ -998,22 +1022,10 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         result: receipt::image_digest(&existing.before)?,
     });
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
-    publish(
-        &unit,
-        &manager.unit_root(paths.user_home),
-        &current,
-        &existing.before,
-    )?;
+    publish(&unit, &root, &current, &existing.before)?;
     // Reload before the receipt goes, so an interrupted disable is retried
     // through the pending transition.
-    run_commands(reload).map_err(|error| {
-        format!("{error}; the unit was removed and its receipt kept, retry disable")
-    })?;
-    receipt::write_receipt(&receipt_file, &written, None)?;
-    if manager == Manager::Systemd {
-        // Report the reload that ran before the probe.
-        plan.commands.insert(0, systemd::reload());
-    }
+    settle(&written)?;
     plan.applied = true;
     Ok(plan)
 }

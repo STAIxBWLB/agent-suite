@@ -471,16 +471,37 @@ impl Secrets {
             }
         }
         let indexes_safe = findings.is_empty();
-        findings.extend(self.generation_leftovers()?);
-        if !indexes_safe {
-            return Ok(Health {
-                entries: 0,
-                recovered,
-                findings,
-            });
-        }
-        let index = self.read_index("index.toml")?;
-        let (files, unsafe_entries) = self.walk_store()?;
+        let inventory = (|| -> Result<_> {
+            findings.extend(self.generation_leftovers()?);
+            if !indexes_safe {
+                return Ok(None);
+            }
+            Ok(Some((self.read_index("index.toml")?, self.walk_store()?)))
+        })();
+        let (index, (files, unsafe_entries)) = match inventory {
+            Ok(Some(inventory)) => inventory,
+            Ok(None) => {
+                return Ok(Health {
+                    entries: 0,
+                    recovered,
+                    findings,
+                });
+            }
+            Err(error) if recovered => {
+                findings.push(Finding {
+                    code: "secrets-unreadable",
+                    subject: self.root.display().to_string(),
+                    detail: error.to_string(),
+                    repair: "asuite secrets doctor".into(),
+                });
+                return Ok(Health {
+                    entries: 0,
+                    recovered,
+                    findings,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         // An entry below a directory that was not read is not known to be missing.
         let unread = unsafe_entries
             .iter()

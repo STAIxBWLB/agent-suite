@@ -1082,31 +1082,66 @@ fn doctor_reports_abandoned_generation_without_removing_it() {
     home.assert_no_leak();
 }
 
+fn seed_pending_receipt(home: &Home) -> PathBuf {
+    use serde_json::json;
+
+    let pending = home.secrets().join(".pending-write");
+    fs::create_dir(&pending).unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Interrupt after publishing the only remaining destination.
+    fs::hard_link(home.secrets().join("receipts.jsonl"), pending.join("0")).unwrap();
+    let intent = pending.join("intent.json");
+    fs::write(
+        &intent,
+        json!({
+            "generation": ".generation-123-4",
+            "entries": [{"target": "receipts.jsonl", "staged": 0}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(intent, fs::Permissions::from_mode(0o600)).unwrap();
+    pending
+}
+
+#[test]
+fn doctor_preserves_recovery_notice_when_the_index_is_malformed() {
+    let mut home = Home::new();
+    seed(&mut home);
+    let pending = seed_pending_receipt(&home);
+    fs::write(home.secrets().join("index.toml"), "[").unwrap();
+
+    let output = home.ok(&["doctor", "--json"], b"");
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["recovered"], true);
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "secrets-unreadable")
+        .unwrap();
+    assert!(
+        finding["detail"]
+            .as_str()
+            .unwrap()
+            .contains("invalid index")
+    );
+    assert_eq!(finding["repair"], "asuite secrets doctor");
+    assert!(!pending.exists());
+    home.fails(&["doctor", "--json"]);
+    home.assert_no_leak();
+}
+
 #[test]
 fn status_and_doctor_show_when_they_complete_a_pending_write() {
-    use serde_json::{Value, json};
+    use serde_json::Value;
 
     for command in ["status", "doctor"] {
         let mut home = Home::new();
         seed(&mut home);
         for json_output in [false, true] {
-            let pending = home.secrets().join(".pending-write");
-            fs::create_dir(&pending).unwrap();
-            fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
-
-            // Interrupt after publishing the only remaining destination.
-            fs::hard_link(home.secrets().join("receipts.jsonl"), pending.join("0")).unwrap();
-            let intent = pending.join("intent.json");
-            fs::write(
-                &intent,
-                json!({
-                    "generation": ".generation-123-4",
-                    "entries": [{"target": "receipts.jsonl", "staged": 0}]
-                })
-                .to_string(),
-            )
-            .unwrap();
-            fs::set_permissions(intent, fs::Permissions::from_mode(0o600)).unwrap();
+            let pending = seed_pending_receipt(&home);
 
             let mut args = vec![command];
             if json_output {

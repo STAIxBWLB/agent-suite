@@ -898,7 +898,13 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         return Err(refuse(&unit, CHANGED));
     }
     // The receipt proves the file; the manager must also confirm it loaded
-    // the label from that file, or that the label is absent.
+    // the label from that file, or that the label is absent. systemd answers
+    // from its cache until daemon-reload, and `disable` reads the on-disk
+    // install configuration, so an applied disable reloads first and then
+    // refuses drop-ins (an `[Install] Also=` there would disable other units).
+    if apply && manager == Manager::Systemd {
+        run_commands(&[systemd::reload()])?;
+    }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
     if probe == Probe::Unknown {
@@ -906,6 +912,18 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             &unit,
             "the service manager could not confirm which file this label is loaded from; check that it runs, then retry",
         ));
+    }
+    if manager == Manager::Systemd && probe != Probe::Absent {
+        check_drop_ins(&unit)?;
+    }
+    if manager == Manager::Systemd {
+        let local = unit.with_file_name(format!("{}.d", systemd::UNIT));
+        if fs::symlink_metadata(&local).is_ok() {
+            return Err(refuse(
+                &local,
+                "holds drop-ins that systemctl disable would follow; remove it, then retry",
+            ));
+        }
     }
     if manager == Manager::Systemd {
         let own = systemd::install_link(&unit);

@@ -8,6 +8,8 @@ mod mcp_shim;
 mod ps;
 #[path = "cmd/secrets.rs"]
 mod secrets;
+#[path = "cmd/service.rs"]
+mod service;
 #[path = "cmd/status.rs"]
 mod status;
 #[path = "cmd/structure.rs"]
@@ -124,6 +126,11 @@ enum Command {
         #[command(subcommand)]
         command: structure::Command,
     },
+    /// Keep declared services running under the user service manager.
+    Service {
+        #[command(subcommand)]
+        command: service::Command,
+    },
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -204,6 +211,20 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Some(Command::Structure { command }) => return structure::run(command),
         Some(command) => command,
     };
+    // The service unit carries the suite home as text: refuse an override it
+    // cannot carry before resolution silently falls back to another home.
+    if matches!(
+        command,
+        Command::Service {
+            command: service::Command::Enable(_) | service::Command::Status { .. }
+        }
+    ) && env::var_os("AGENT_SUITE_HOME").is_some_and(|value| value.to_str().is_none())
+    {
+        return Err(
+            "AGENT_SUITE_HOME is not valid UTF-8, so the unit cannot carry it; fix it, then retry"
+                .into(),
+        );
+    }
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let user_bin = absolute(home.join(".local/bin"))?;
@@ -260,6 +281,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Ps { json } => ps::run(&context, json),
         Command::Doctor { json } => doctor::run(&context, json),
         Command::Secrets { command } => secrets::run(context.store.home(), command),
+        Command::Service { command } => service::run(&context, command),
         Command::Help | Command::Version | Command::Structure { .. } => {
             unreachable!("handled before loading the store")
         }

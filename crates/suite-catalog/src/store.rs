@@ -417,10 +417,24 @@ pub(crate) fn read_manifest(root: &Path, binary: Option<&Path>) -> Result<Option
     };
     let binary = root.join(binary);
     let run = |args: &[&str]| {
-        std::process::Command::new(&binary)
-            .args(args)
-            .current_dir(root)
-            .output()
+        // The binary was just written; a child forked meanwhile by another
+        // thread can hold its write descriptor until it execs (ETXTBSY, #106).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::process::Command::new(&binary)
+                .args(args)
+                .current_dir(root)
+                .output()
+            {
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
     };
     let output = run(&["manifest", "--json"])?;
     if output.status.success()

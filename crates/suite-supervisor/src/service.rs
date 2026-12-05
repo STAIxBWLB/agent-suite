@@ -587,6 +587,52 @@ fn owned(current: &Image, record: &Receipt) -> Result<bool> {
     Ok(digest == pending.start || digest == pending.result)
 }
 
+/// Where enable records the identity of the install link it created.
+fn link_proof_path(unit: &Path) -> Result<PathBuf> {
+    Ok(unit
+        .parent()
+        .ok_or("unit path has no parent")?
+        .join(".agent-suite.link"))
+}
+
+fn link_identity_of(link: &Path) -> Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(link)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn read_link_proof(proof: &Path) -> Result<Option<(u64, u64)>> {
+    let text = match fs::read_to_string(proof) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(refuse(proof, &format!("cannot be read: {error}"))),
+    };
+    let mut parts = text.split_whitespace().map(str::parse::<u64>);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(dev)), Some(Ok(ino)), None) => Ok(Some((dev, ino))),
+        _ => Err(refuse(proof, "is not an asuite install-link record")),
+    }
+}
+
+fn write_link_proof(proof: &Path, identity: (u64, u64)) -> Result<()> {
+    if fs::symlink_metadata(proof).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+        return Err(refuse(proof, "is not a regular file"));
+    }
+    let temporary = proof.with_extension("link.tmp");
+    let _ = fs::remove_file(&temporary);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    io::Write::write_all(
+        &mut file,
+        format!("{} {}\n", identity.0, identity.1).as_bytes(),
+    )?;
+    file.sync_all()?;
+    fs::rename(&temporary, proof)?;
+    Ok(())
+}
+
 fn directory_identity(directory: &Path) -> Result<(u64, u64)> {
     let metadata = fs::symlink_metadata(directory)?;
     if !metadata.file_type().is_dir() {
@@ -792,6 +838,13 @@ fn activate(
             }
             let created = fs::symlink_metadata(&link).is_err();
             let wants = link.parent().ok_or("install link has no parent")?;
+            let proof = link_proof_path(unit)?;
+            if !created && read_link_proof(&proof)? != Some(link_identity_of(&link)?) {
+                return Err(refuse(
+                    &link,
+                    "was not created by asuite; remove it by hand, then retry",
+                ));
+            }
             if created {
                 fs::create_dir_all(wants)?;
                 check_install_directory(&link)?;
@@ -799,18 +852,19 @@ fn activate(
             // The identity of the directory this attempt writes into, taken
             // before the link is created and confirmed after it.
             let wants_identity = directory_identity(wants)?;
-            let mut link_identity = None;
             if created {
                 std::os::unix::fs::symlink(unit, &link)?;
-                let metadata = fs::symlink_metadata(&link)?;
-                link_identity = Some((metadata.dev(), metadata.ino()));
                 if directory_identity(wants)? != wants_identity {
                     return Err(refuse(
                         wants,
                         "was replaced while the install link was created; check it, then retry",
                     ));
                 }
+                // Proof of the link this enable created, kept in the locked
+                // unit directory for disable.
+                write_link_proof(&proof, link_identity_of(&link)?)?;
             }
+            let link_identity = Some(link_identity_of(&link)?);
             // A refusal before start removes the link this attempt created,
             // so a rejected enable leaves no startup dependency behind.
             let checked = (|| -> Result<()> {
@@ -826,7 +880,10 @@ fn activate(
                 check_drop_ins(unit)?;
                 recheck(unit, root, identity, expected)?;
                 check_install_directory(&link)?;
-                if !systemd::points_at(&link, unit, true) {
+                if !systemd::points_at(&link, unit, true)
+                    || directory_identity(wants)? != wants_identity
+                    || Some(link_identity_of(&link)?) != link_identity
+                {
                     return Err(refuse(
                         &link,
                         "changed during daemon-reload; restore it, then retry",
@@ -851,6 +908,10 @@ fn activate(
                     && systemd::points_at(&link, unit, true);
                 let cleanup = if ours {
                     fs::remove_file(&link)
+                        .and_then(|()| match fs::remove_file(&proof) {
+                            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                            _ => Ok(()),
+                        })
                         .map_err(|cause| format!("{}: {cause}", link.display()))
                         .and_then(|()| {
                             run_commands(std::slice::from_ref(first))
@@ -1297,9 +1358,12 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
                 if metadata.file_type().is_symlink()
                     && systemd::points_at(&link, &unit, true)
                     && install_before
-                        == Some((directory_identity(wants)?, (metadata.dev(), metadata.ino()))) =>
+                        == Some((directory_identity(wants)?, (metadata.dev(), metadata.ino())))
+                    && read_link_proof(&link_proof_path(&unit)?)?
+                        == Some((metadata.dev(), metadata.ino())) =>
             {
                 fs::remove_file(&link)?;
+                fs::remove_file(link_proof_path(&unit)?)?;
             }
             Ok(_) => {
                 return Err(refuse(
@@ -1353,9 +1417,17 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
     match receipt::read_receipt(&receipt_file, &target(&unit))?.1 {
         Some(existing) if existing.pending.is_some() => {
+            let undo = existing
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.kind == Operation::Undo);
             return Err(refuse(
                 &unit,
-                "has an unfinished enable; run asuite service enable --apply to finish it, then retry",
+                if undo {
+                    "has an unfinished disable; run asuite service disable --apply to finish it"
+                } else {
+                    "has an unfinished enable; run asuite service enable --apply to finish it, then retry"
+                },
             ));
         }
         Some(existing) if current == existing.after => {}

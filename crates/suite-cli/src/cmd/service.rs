@@ -79,9 +79,11 @@ fn show(plan: &Plan, json: bool) -> Result<()> {
 pub(super) fn run(context: &Context, command: Command) -> Result<()> {
     let manager = Manager::current();
     let user_home = user_home()?;
+    let search_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let paths = Paths {
         user_home: &user_home,
         suite_home: context.store.home(),
+        search_path: &search_path,
     };
     match command {
         Command::Enable(flags) => {
@@ -92,7 +94,9 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
         Command::Disable(flags) => {
             show(&service::disable(&paths, manager, flags.apply)?, flags.json)
         }
-        Command::Restart(flags) => show(&service::restart(manager, flags.apply)?, flags.json),
+        Command::Restart(flags) => {
+            show(&service::restart(&paths, manager, flags.apply)?, flags.json)
+        }
         Command::Status { json } => {
             let status = service::status(&paths, manager, &context.catalog)?;
             if json {

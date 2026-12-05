@@ -173,6 +173,7 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     assert_eq!(preview["applied"], false);
     assert_eq!(preview["change"], "add");
     let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("/usr/bin:/bin"), "{text}");
     assert!(
         text.contains(&home.suite().join("bin/asuite").display().to_string()),
         "{text}"
@@ -246,25 +247,21 @@ fn symlinked_or_foreign_units_are_refused() {
     assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "foreign");
     assert_eq!(home.calls(), "");
 
-    // A unit asuite did not write is not removed by disable.
+    // A unit asuite did not write is neither replaced nor removed.
     fs::remove_file(&unit).unwrap();
     fs::write(&unit, "foreign").unwrap();
-    let out = home.run(&["service", "disable", "--apply"]);
-    assert!(!out.status.success());
-    assert_eq!(fs::read_to_string(&unit).unwrap(), "foreign");
+    for action in ["enable", "disable", "restart"] {
+        let out = home.run(&["service", action, "--apply"]);
+        assert!(!out.status.success(), "{action}");
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "foreign");
+    }
+    assert_eq!(home.calls(), "");
 
-    // Enable replaces it, and disable restores the before image.
-    let replaced = home.ok(&["service", "enable", "--apply", "--json"]);
-    assert_eq!(replaced["change"], "replace");
-    let restored = home.ok(&["service", "disable", "--apply", "--json"]);
-    assert_eq!(restored["change"], "restore");
-    assert_eq!(fs::read_to_string(&unit).unwrap(), "foreign");
-
-    // A unit edited after enable is refused, not overwritten.
+    // A unit edited after enable is refused, not overwritten or restarted.
     fs::remove_file(&unit).unwrap();
     home.ok(&["service", "enable", "--apply", "--json"]);
     fs::write(&unit, "edited").unwrap();
-    for action in ["enable", "disable"] {
+    for action in ["enable", "disable", "restart"] {
         let out = home.run(&["service", action, "--apply"]);
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);

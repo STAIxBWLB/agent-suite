@@ -21,7 +21,8 @@ fn quote(text: &str) -> String {
 
 /// The unit that keeps `<launcher> service run` alive. The runner sets each
 /// child's working directory, so the unit names none.
-pub fn unit_text(launcher: &Path, suite_home: &Path) -> String {
+pub fn unit_text(launcher: &Path, suite_home: &Path, search_path: &str) -> String {
+    let search = quote(&format!("PATH={search_path}"));
     let launcher = quote(&launcher.display().to_string());
     let environment = quote(&format!("AGENT_SUITE_HOME={}", suite_home.display()));
     format!(
@@ -31,6 +32,7 @@ Description=agent-suite declared services
 [Service]
 ExecStart={launcher} service run
 Environment={environment}
+Environment={search}
 Restart=always
 RestartSec=1
 

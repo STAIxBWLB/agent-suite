@@ -63,7 +63,7 @@ An interrupted secrets write is completed under the store lock before the next l
 
 ## User service
 
-`asuite service enable|disable|restart` previews by default and changes files or the service manager only with `--apply`. It writes one LaunchAgent (`~/Library/LaunchAgents/ai.staix.agent-suite.plist`) or one `systemd --user` unit (`agent-suite.service`) that runs the stable launcher `<suite home>/bin/asuite service run`, records a receipt in `<suite home>/receipts`, and refuses a symlinked unit or one changed since asuite wrote it. `asuite service status` is read-only.
+`asuite service enable|disable|restart` previews by default and changes files or the service manager only with `--apply`. It writes one LaunchAgent (`~/Library/LaunchAgents/ai.staix.agent-suite.plist`) or one `systemd --user` unit (`agent-suite.service`) that runs the stable launcher `<suite home>/bin/asuite service run`, records a receipt in `<suite home>/receipts`, and refuses a symlinked unit, a unit it did not write, or one changed since it wrote it. The unit's `PATH` is the `PATH` of the shell that ran `enable`, so tool launchers find their runtimes; rerun `enable --apply` after changing it. `asuite service status` is read-only.
 
 Services are declared by hand in `<suite home>/config.toml`; asuite never writes it:
 
@@ -73,11 +73,11 @@ version = 1
 [[services]]
 name = "console"
 tool = "acon"
-args = ["serve", "--listen", "{address}"]
+args = ["serve", "--host", "{host}", "--port", "{port}"]
 address = "127.0.0.1:4317"
 ```
 
-The runner starts each service from the suite home, appends its output to `<suite home>/logs/service-<name>.log`, restarts it after an exit with a backoff from 1 s doubling to 60 s (reset after 60 s of uptime), and stops the services on SIGTERM.
+`{address}`, `{host}` and `{port}` in `args` are replaced from `address`. The runner starts each service from the suite home, appends its output to `<suite home>/logs/service-<name>.log`, restarts it after an exit with a backoff from 1 s doubling to 60 s (reset after 60 s of uptime), and stops the services on SIGTERM.
 
 ## Release dry run
 

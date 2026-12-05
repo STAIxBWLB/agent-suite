@@ -137,19 +137,32 @@ fn parse_config(
                 ));
             }
         }
-        let uses_address = service.args.iter().any(|arg| arg.contains("{address}"));
+        let placeholders = ["{address}", "{host}", "{port}"];
+        let uses_address = service
+            .args
+            .iter()
+            .any(|arg| placeholders.iter().any(|name| arg.contains(name)));
         if uses_address && service.address.is_none() {
             return Err(config_error(
                 file,
-                format!("{key}.args uses {{address}} but {key}.address is not set"),
+                format!(
+                    "{key}.args uses {{address}}, {{host}} or {{port}} but {key}.address is not set"
+                ),
             ));
         }
+        let parsed = service
+            .address
+            .as_deref()
+            .and_then(|address| address.parse::<SocketAddr>().ok());
         let args = service
             .args
             .iter()
-            .map(|arg| match &service.address {
-                Some(address) => arg.replace("{address}", address),
-                None => arg.clone(),
+            .map(|arg| match (&service.address, parsed) {
+                (Some(address), Some(parsed)) => arg
+                    .replace("{address}", address)
+                    .replace("{host}", &parsed.ip().to_string())
+                    .replace("{port}", &parsed.port().to_string()),
+                _ => arg.clone(),
             })
             .collect();
         services.push(Service {
@@ -188,11 +201,13 @@ impl Manager {
     }
 
     /// The unit runs the stable launcher, never a versioned path.
-    pub fn unit_text(self, suite_home: &Path) -> String {
+    /// `search_path` becomes the service's `PATH`, so tool launchers find
+    /// the runtimes they found in the shell that ran `enable`.
+    pub fn unit_text(self, suite_home: &Path, search_path: &str) -> String {
         let launcher = suite_home.join("bin/asuite");
         match self {
-            Self::Launchd => launchd::unit_text(&launcher, suite_home),
-            Self::Systemd => systemd::unit_text(&launcher, suite_home),
+            Self::Launchd => launchd::unit_text(&launcher, suite_home, search_path),
+            Self::Systemd => systemd::unit_text(&launcher, suite_home, search_path),
         }
     }
 
@@ -286,6 +301,10 @@ fn check_path(unit: &Path, user_home: &Path) -> Result<()> {
 
 fn read_unit(unit: &Path) -> Result<Image> {
     match fs::read(unit) {
+        Ok(bytes) if bytes.len() > receipt::CONFIG_LIMIT => Err(refuse(
+            unit,
+            "is larger than a receipt can restore; move it aside, then retry",
+        )),
         Ok(bytes) => Ok(Image::new(bytes, fs::metadata(unit)?.mode() & 0o7777)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Image::absent()),
         Err(error) => Err(refuse(unit, &format!("cannot be read: {error}"))),
@@ -353,6 +372,8 @@ fn run_commands(commands: &[Vec<String>]) -> Result<()> {
 pub struct Paths<'a> {
     pub user_home: &'a Path,
     pub suite_home: &'a Path,
+    /// The `PATH` written into the unit.
+    pub search_path: &'a str,
 }
 
 const CHANGED: &str = "changed since asuite wrote it; move it aside or restore it, then retry";
@@ -385,16 +406,23 @@ fn publish(unit: &Path, expected: &Image, image: &Image) -> Result<()> {
 pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, paths.user_home)?;
-    let text = manager.unit_text(paths.suite_home);
+    let text = manager.unit_text(paths.suite_home, paths.search_path);
     let after = Image::new(&text, 0o644);
     let current = read_unit(&unit)?;
     let receipts = paths.suite_home.join("receipts");
     let receipt_file = receipt::receipt_path(&receipts, &target(&unit))?;
     let (receipt_image, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
-    if let Some(existing) = &existing
-        && !owned(&current, existing)?
-    {
-        return Err(refuse(&unit, CHANGED));
+    match &existing {
+        Some(existing) if !owned(&current, existing)? => return Err(refuse(&unit, CHANGED)),
+        // The manager state of a unit asuite did not write (enablement
+        // links, aliases) cannot be restored from a file image.
+        None if current.bytes.is_some() => {
+            return Err(refuse(
+                &unit,
+                "exists and was not written by asuite service enable; disable and move it aside, then retry",
+            ));
+        }
+        _ => {}
     }
     let change = if current == after {
         "unchanged"
@@ -509,8 +537,23 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     Ok(plan)
 }
 
-/// Preview or apply `restart`.
-pub fn restart(manager: Manager, apply: bool) -> Result<Plan> {
+/// Preview or apply `restart`. Only a unit this suite home enabled, and
+/// that is unchanged since, is restarted.
+pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> {
+    let unit = manager.unit_path(paths.user_home);
+    check_path(&unit, paths.user_home)?;
+    let current = read_unit(&unit)?;
+    let receipt_file = receipt::receipt_path(&paths.suite_home.join("receipts"), &target(&unit))?;
+    match receipt::read_receipt(&receipt_file, &target(&unit))?.1 {
+        Some(existing) if current == existing.after => {}
+        Some(_) => return Err(refuse(&unit, CHANGED)),
+        None => {
+            return Err(refuse(
+                &unit,
+                "was not enabled from this suite home; run asuite service enable --apply first",
+            ));
+        }
+    }
     let command = manager.restart();
     if apply {
         run_commands(std::slice::from_ref(&command))?;
@@ -518,7 +561,7 @@ pub fn restart(manager: Manager, apply: bool) -> Result<Plan> {
     Ok(Plan {
         action: "restart",
         manager,
-        unit: PathBuf::new(),
+        unit,
         change: "restart",
         text: None,
         commands: vec![command],
@@ -543,7 +586,10 @@ pub struct Status {
 pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<Status> {
     let unit = manager.unit_path(paths.user_home);
     let current = read_unit(&unit)?;
-    let expected = Image::new(manager.unit_text(paths.suite_home), 0o644);
+    let expected = Image::new(
+        manager.unit_text(paths.suite_home, paths.search_path),
+        0o644,
+    );
     let loaded = manager.probe();
     Ok(Status {
         manager,
@@ -700,13 +746,24 @@ binaries = ["acon"]
 [[services]]
 name = "console"
 tool = "acon"
-args = ["serve", "--listen", "{address}"]
+args = ["serve", "--host", "{host}", "--port", "{port}", "--origin", "http://{address}"]
 address = "127.0.0.1:4317"
 "#,
         )
         .unwrap();
         assert_eq!(services[0].program, Path::new("/s/bin/acon"));
-        assert_eq!(services[0].args, ["serve", "--listen", "127.0.0.1:4317"]);
+        assert_eq!(
+            services[0].args,
+            [
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "4317",
+                "--origin",
+                "http://127.0.0.1:4317"
+            ]
+        );
         assert_eq!(services[0].address.as_deref(), Some("127.0.0.1:4317"));
     }
 
@@ -778,19 +835,24 @@ address = "127.0.0.1:4317"
     fn units_name_the_stable_launcher() {
         let suite = Path::new("/h/.agenthub/suite");
         for manager in [Manager::Launchd, Manager::Systemd] {
-            let text = manager.unit_text(suite);
+            let text = manager.unit_text(suite, "/opt/bun/bin:/usr/bin");
+            assert!(text.contains("/opt/bun/bin:/usr/bin"), "{text}");
             assert!(text.contains("/h/.agenthub/suite/bin/asuite"), "{text}");
             assert!(!text.contains("pkgs/"), "{text}");
         }
-        assert!(Manager::Systemd.unit_text(suite).contains("Restart=always"));
+        assert!(
+            Manager::Systemd
+                .unit_text(suite, "/usr/bin")
+                .contains("Restart=always")
+        );
         assert!(
             !Manager::Systemd
-                .unit_text(suite)
+                .unit_text(suite, "/usr/bin")
                 .contains("WorkingDirectory")
         );
         assert!(
             Manager::Launchd
-                .unit_text(suite)
+                .unit_text(suite, "/usr/bin")
                 .contains("<key>KeepAlive</key>")
         );
     }

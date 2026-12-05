@@ -18,7 +18,8 @@ fn escape(text: &str) -> String {
 }
 
 /// The plist that keeps `<launcher> service run` alive.
-pub fn unit_text(launcher: &Path, suite_home: &Path) -> String {
+pub fn unit_text(launcher: &Path, suite_home: &Path, search_path: &str) -> String {
+    let search_path = escape(search_path);
     let launcher = escape(&launcher.display().to_string());
     let suite = escape(&suite_home.display().to_string());
     format!(
@@ -38,6 +39,8 @@ pub fn unit_text(launcher: &Path, suite_home: &Path) -> String {
   <dict>
     <key>AGENT_SUITE_HOME</key>
     <string>{suite}</string>
+    <key>PATH</key>
+    <string>{search_path}</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>{suite}</string>

@@ -12,10 +12,37 @@ pub struct Manifest {
     pub console_plugin: Option<ConsolePlugin>,
     #[serde(alias = "console_api", rename = "consoleApi")]
     pub console_api: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_skill_paths")]
     pub skills: Option<Vec<String>>,
     #[serde(alias = "instruction_block", rename = "instructionBlock")]
     pub instruction_block: Option<String>,
     pub requires: Option<Vec<Requirement>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SkillPath {
+    Path(String),
+    Named {
+        #[serde(rename = "name")]
+        _name: String,
+        path: String,
+    },
+}
+
+fn deserialize_skill_paths<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Option::<Vec<SkillPath>>::deserialize(deserializer).map(|skills| {
+        skills.map(|skills| {
+            skills
+                .into_iter()
+                .map(|skill| match skill {
+                    SkillPath::Path(path) | SkillPath::Named { path, .. } => path,
+                })
+                .collect()
+        })
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -184,6 +211,44 @@ mod tests {
             br#"{"version":"1.0.0","mcp":{"server":"fixture","shared":"true","env":[1]}}"#;
         assert!(!schema().is_valid(&serde_json::from_slice(malformed).unwrap()));
         assert!(Manifest::parse(malformed).is_err());
+    }
+
+    #[test]
+    fn skill_entries_normalize_to_path_strings() {
+        use serde_json::json;
+        let expected = json!(["skills/one", "skills/two"]);
+        for skills in [
+            expected.clone(),
+            json!([{"name": "ignored", "path": "skills/one"}, {"name": "two", "path": "skills/two"}]),
+            json!(["skills/one", {"name": "two", "path": "skills/two"}]),
+        ] {
+            let input = json!({"version": "1.0.0", "skills": skills});
+            let manifest = Manifest::parse(&serde_json::to_vec(&input).unwrap()).unwrap();
+            assert_eq!(
+                manifest.skills.as_deref().unwrap(),
+                ["skills/one", "skills/two"]
+            );
+            assert_eq!(serde_json::to_value(manifest).unwrap()["skills"], expected);
+        }
+    }
+
+    #[test]
+    fn skill_object_paths_use_the_existing_metadata_validation() {
+        use serde_json::json;
+        for path in ["../outside", "/absolute", "skills//empty"] {
+            let error_for = |skill| {
+                let input = json!({"version": "1.0.0", "skills": [skill]});
+                Manifest::parse(&serde_json::to_vec(&input).unwrap())
+                    .unwrap_err()
+                    .to_string()
+            };
+            let string_error = error_for(json!(path));
+            assert!(string_error.contains("expected a relative package path"));
+            assert_eq!(
+                error_for(json!({"name": "skill", "path": path})),
+                string_error
+            );
+        }
     }
 
     #[test]

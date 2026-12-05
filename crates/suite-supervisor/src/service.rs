@@ -601,11 +601,26 @@ fn link_identity_of(link: &Path) -> Result<(u64, u64)> {
 }
 
 fn read_link_proof(proof: &Path) -> Result<Option<(u64, u64)>> {
-    let text = match fs::read_to_string(proof) {
-        Ok(text) => text,
+    // No link following, no blocking on a FIFO, a regular file only, and a
+    // bounded read.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(proof);
+    let file = match opened {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(refuse(proof, &format!("cannot be read: {error}"))),
     };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(refuse(
+            proof,
+            "is not a regular file; remove it by hand, then retry",
+        ));
+    }
+    let mut text = String::new();
+    io::Read::read_to_string(&mut io::Read::take(file, 64), &mut text)
+        .map_err(|error| refuse(proof, &format!("cannot be read: {error}")))?;
     let mut parts = text.split_whitespace().map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next()) {
         (Some(Ok(dev)), Some(Ok(ino)), None) => Ok(Some((dev, ino))),
@@ -614,22 +629,28 @@ fn read_link_proof(proof: &Path) -> Result<Option<(u64, u64)>> {
 }
 
 fn write_link_proof(proof: &Path, identity: (u64, u64)) -> Result<()> {
-    if fs::symlink_metadata(proof).is_ok_and(|metadata| !metadata.file_type().is_file()) {
-        return Err(refuse(proof, "is not a regular file"));
-    }
-    let temporary = proof.with_extension("link.tmp");
-    let _ = fs::remove_file(&temporary);
+    // An existing entry is replaced only when it is an asuite record;
+    // read_link_proof refuses anything else.
+    read_link_proof(proof)?;
+    let temporary = proof.with_extension(format!("link.{}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temporary)?;
-    io::Write::write_all(
-        &mut file,
-        format!("{} {}\n", identity.0, identity.1).as_bytes(),
-    )?;
-    file.sync_all()?;
-    fs::rename(&temporary, proof)?;
+        .open(&temporary)
+        .map_err(|error| refuse(&temporary, &format!("cannot be created: {error}")))?;
+    let written = (|| -> io::Result<()> {
+        io::Write::write_all(
+            &mut file,
+            format!("{} {}\n", identity.0, identity.1).as_bytes(),
+        )?;
+        file.sync_all()?;
+        fs::rename(&temporary, proof)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -853,16 +874,31 @@ fn activate(
             // before the link is created and confirmed after it.
             let wants_identity = directory_identity(wants)?;
             if created {
-                std::os::unix::fs::symlink(unit, &link)?;
-                if directory_identity(wants)? != wants_identity {
-                    return Err(refuse(
-                        wants,
-                        "was replaced while the install link was created; check it, then retry",
-                    ));
+                // Stage the link under a private name, record its identity,
+                // then rename it into place, so a published link always has
+                // its proof and a retry or disable can recognise it.
+                let staged = wants.join(format!(".agent-suite.service.{}.tmp", std::process::id()));
+                std::os::unix::fs::symlink(unit, &staged)?;
+                let staged_identity = link_identity_of(&staged)?;
+                let published = (|| -> Result<()> {
+                    write_link_proof(&proof, staged_identity)?;
+                    if directory_identity(wants)? != wants_identity
+                        || fs::symlink_metadata(&link).is_ok()
+                    {
+                        return Err(refuse(
+                            wants,
+                            "changed while the install link was staged; check it, then retry",
+                        ));
+                    }
+                    fs::rename(&staged, &link)?;
+                    Ok(())
+                })();
+                if let Err(error) = published {
+                    if link_identity_of(&staged).ok() == Some(staged_identity) {
+                        let _ = fs::remove_file(&staged);
+                    }
+                    return Err(error);
                 }
-                // Proof of the link this enable created, kept in the locked
-                // unit directory for disable.
-                write_link_proof(&proof, link_identity_of(&link)?)?;
             }
             let link_identity = Some(link_identity_of(&link)?);
             // A refusal before start removes the link this attempt created,
@@ -1319,7 +1355,18 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         let link = systemd::install_link(&unit);
         let wants = link.parent().ok_or("install link has no parent")?;
         match fs::symlink_metadata(&link) {
-            Ok(metadata) => Some((directory_identity(wants)?, (metadata.dev(), metadata.ino()))),
+            Ok(metadata) => {
+                // Ownership is proven before the stop, so a foreign link
+                // never costs the running service.
+                let identity = (metadata.dev(), metadata.ino());
+                if read_link_proof(&link_proof_path(&unit)?)? != Some(identity) {
+                    return Err(refuse(
+                        &link,
+                        "was not created by asuite; the service was left running and the unit and its receipt were kept, remove the link by hand, then retry",
+                    ));
+                }
+                Some((directory_identity(wants)?, identity))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(refuse(

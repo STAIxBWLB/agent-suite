@@ -506,7 +506,10 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
             .iter()
             .copied()
             .find(|option| *option == word.name);
-        if let Some(previous) = pending.take()
+        if !word.closed {
+            // An arbitrary argv string can end inside a quoted word.
+            output.push_str(REDACTED);
+        } else if let Some(previous) = pending.take()
             && option.is_none()
             && !word.raw.starts_with("--")
         {
@@ -526,13 +529,40 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
         {
             // The process display can include the quotes around an entire -c argument.
             output.push(quote);
-            write_embedded_hosts(output, inner, depth - 1);
+            if quote == '"' && inner.contains('\\') {
+                let decoded = decode_double_quoted(inner);
+                let mut redacted = String::with_capacity(decoded.len());
+                write_embedded_hosts(&mut redacted, &decoded, depth - 1);
+                for ch in redacted.chars() {
+                    if matches!(ch, '"' | '\\') {
+                        output.push('\\');
+                    }
+                    output.push(ch);
+                }
+            } else {
+                write_embedded_hosts(output, inner, depth - 1);
+            }
             output.push(quote);
         } else {
             output.push_str(word.raw);
         }
         rest = &token[word.raw.len()..];
     }
+}
+
+fn decode_double_quoted(word: &str) -> String {
+    let mut decoded = String::with_capacity(word.len());
+    let mut chars = word.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(escaped) = chars.next_if(|ch| matches!(ch, '"' | '\\'))
+        {
+            decoded.push(escaped);
+        } else {
+            decoded.push(ch);
+        }
+    }
+    decoded
 }
 
 fn redacted_host<'a>(option: &str, value: &'a str) -> &'a str {
@@ -547,6 +577,7 @@ struct ShellWord<'a> {
     raw: &'a str,
     name: String,
     value: Option<&'a str>,
+    closed: bool,
 }
 
 /// Decode an option name while retaining the exact span of its value.
@@ -587,6 +618,7 @@ fn shell_word(text: &str) -> ShellWord<'_> {
         raw,
         name,
         value: assignment.map(|start| &raw[start..]),
+        closed: quote.is_none(),
     }
 }
 
@@ -1732,6 +1764,20 @@ binaries = ['ahub']",
     }
 
     #[test]
+    fn embedded_hosts_fail_closed_on_unterminated_quotes() {
+        let redactor = super::Redactor::new(&[]);
+        for (command, expected) in [
+            (r#""unterminated --origin host.example"#, "<redacted>"),
+            (
+                "sh -c 'unterminated --origin host.example",
+                "sh -c <redacted>",
+            ),
+        ] {
+            assert_eq!(redactor.argv(&[command.to_owned()]), [expected]);
+        }
+    }
+
+    #[test]
     fn embedded_host_redaction_preserves_enclosing_shell_quotes() {
         let redactor = super::Redactor::new(&[]);
         for (command, expected) in [
@@ -1741,6 +1787,14 @@ binaries = ['ahub']",
             ),
             (
                 r#"sh -c "acon --origin x""#,
+                r#"sh -c "acon --origin <redacted>""#,
+            ),
+            (
+                r#"sh -c "acon --origin \"internal host\"""#,
+                r#"sh -c "acon --origin <redacted>""#,
+            ),
+            (
+                r#"sh -c "acon --origin first\\ second""#,
                 r#"sh -c "acon --origin <redacted>""#,
             ),
         ] {

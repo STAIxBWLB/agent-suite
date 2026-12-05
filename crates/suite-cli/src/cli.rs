@@ -8,6 +8,8 @@ mod mcp_shim;
 mod ps;
 #[path = "cmd/secrets.rs"]
 mod secrets;
+#[path = "cmd/service.rs"]
+mod service;
 #[path = "cmd/status.rs"]
 mod status;
 #[path = "cmd/sync.rs"]
@@ -115,6 +117,11 @@ enum Command {
     Secrets {
         #[command(subcommand)]
         command: secrets::Command,
+    },
+    /// Keep declared services running under the user service manager.
+    Service {
+        #[command(subcommand)]
+        command: service::Command,
     },
     /// Show command usage.
     Help,
@@ -251,6 +258,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Ps { json } => ps::run(&context, json),
         Command::Doctor { json } => doctor::run(&context, json),
         Command::Secrets { command } => secrets::run(context.store.home(), command),
+        Command::Service { command } => service::run(&context, command),
         Command::Help | Command::Version => unreachable!("handled before loading the store"),
     }
 }

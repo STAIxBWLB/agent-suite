@@ -1,0 +1,149 @@
+use super::{Context, print_report, report, write_json};
+use clap::{Args, Subcommand};
+use std::{path::PathBuf, time::Duration};
+use suite_catalog::Result;
+use suite_supervisor::service::{self, Manager, Paths, Plan};
+
+#[derive(Args, Clone, Copy)]
+pub(super) struct Flags {
+    /// Write, load or restart; without it, only print what would happen.
+    #[arg(long)]
+    apply: bool,
+    /// Emit machine-readable output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Command {
+    /// Print the unit, or with --apply write and load it.
+    Enable(Flags),
+    /// Print what would be removed, or with --apply unload and remove the unit.
+    Disable(Flags),
+    /// Print the restart command, or with --apply run it.
+    Restart(Flags),
+    /// Report the unit, whether it is loaded, and the declared services.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the declared services (what the unit starts).
+    #[command(hide = true)]
+    Run,
+}
+
+fn user_home() -> Result<PathBuf> {
+    super::sync::canonical_home(&super::sync::environment())
+}
+
+fn show(plan: &Plan, json: bool) -> Result<()> {
+    if json {
+        return write_json(plan);
+    }
+    let (mut human, color) = report();
+    let verb = if plan.applied { "applied" } else { "preview" };
+    human.section(
+        &format!("service {}", plan.action),
+        Some(&format!("{verb}, {}", plan.change)),
+    );
+    if !plan.unit.as_os_str().is_empty() {
+        human.note(&format!("unit {}", plan.unit.display()), "value");
+    }
+    if let Some(text) = &plan.text
+        && !plan.applied
+    {
+        for line in text.lines() {
+            human.line(&format!("    {line}"));
+        }
+    }
+    for command in &plan.commands {
+        let line = command.join(" ");
+        if plan.applied {
+            human.note(&format!("ran {line}"), "hint");
+        } else {
+            human.next(&line);
+        }
+    }
+    for warning in &plan.warnings {
+        human.bullet("warn", warning, false);
+    }
+    if !plan.applied && !plan.commands.is_empty() {
+        human.note(
+            &format!("Rerun with --apply to {} the service.", plan.action),
+            "hint",
+        );
+    }
+    print_report(&human, color)
+}
+
+pub(super) fn run(context: &Context, command: Command) -> Result<()> {
+    let manager = Manager::current();
+    let user_home = user_home()?;
+    let paths = Paths {
+        user_home: &user_home,
+        suite_home: context.store.home(),
+    };
+    match command {
+        Command::Enable(flags) => {
+            // Validate the declarations before writing a unit that runs them.
+            service::load_config(paths.suite_home, &context.catalog)?;
+            show(&service::enable(&paths, manager, flags.apply)?, flags.json)
+        }
+        Command::Disable(flags) => {
+            show(&service::disable(&paths, manager, flags.apply)?, flags.json)
+        }
+        Command::Restart(flags) => show(&service::restart(manager, flags.apply)?, flags.json),
+        Command::Status { json } => {
+            let status = service::status(&paths, manager, &context.catalog)?;
+            if json {
+                return write_json(&status);
+            }
+            let (mut human, color) = report();
+            human.section("service", None);
+            let loaded = match status.loaded {
+                Some(true) => "loaded",
+                Some(false) => "not loaded",
+                None => "unknown (the service manager could not be asked)",
+            };
+            let unit = match (status.present, status.matches) {
+                (false, _) => "absent",
+                (true, true) => "present",
+                (true, false) => "present, differs from what enable writes",
+            };
+            human.kv(
+                &[
+                    ("unit".into(), status.unit.display().to_string()),
+                    ("state".into(), unit.into()),
+                    ("manager".into(), loaded.into()),
+                ],
+                2,
+                true,
+                false,
+            );
+            human.section(
+                "declared services",
+                Some(&status.services.len().to_string()),
+            );
+            for declared in &status.services {
+                human.note(
+                    &format!(
+                        "{}  {} {}",
+                        declared.name,
+                        declared.program.display(),
+                        declared.args.join(" ")
+                    ),
+                    "value",
+                );
+            }
+            print_report(&human, color)
+        }
+        Command::Run => {
+            let services = service::load_config(paths.suite_home, &context.catalog)?;
+            let backoff = std::env::var("AGENT_SUITE_SERVICE_BACKOFF_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .map_or(Duration::from_secs(1), Duration::from_millis);
+            service::run(services, paths.suite_home, backoff)
+        }
+    }
+}

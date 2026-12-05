@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Hide known home paths in empty-host URLs and redact quoted or escaped host options in `asuite ps`.
+- Hide known home paths in empty-host URLs and redact quoted or escaped host options, including shell line continuations, in `asuite ps`.
 
 - Sync Kiro CLI MCP entries using the agent-hosts v0.7.0 contract.
 

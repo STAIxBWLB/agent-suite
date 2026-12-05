@@ -502,10 +502,11 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
             break;
         }
         let word = shell_word(token);
-        let option = HOST_OPTIONS
-            .iter()
-            .copied()
-            .find(|option| *option == word.name);
+        let name = word
+            .decoded
+            .split_once('=')
+            .map_or(word.decoded.as_str(), |(name, _)| name);
+        let option = HOST_OPTIONS.iter().copied().find(|option| *option == name);
         if !word.closed {
             // An arbitrary argv string can end inside a quoted word.
             output.push_str(REDACTED);
@@ -523,7 +524,7 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
                 pending = Some(option);
                 output.push_str(word.raw);
             }
-        } else if let Some(quote @ ('\'' | '"')) = word.raw.chars().next()
+        } else if let Some(quote) = word.enclosing_quote
             && let Some(inner) = word.raw[1..].strip_suffix(quote)
             && inner.contains(char::is_whitespace)
         {
@@ -543,6 +544,14 @@ fn write_embedded_hosts(output: &mut String, mut rest: &str, depth: usize) {
                 write_embedded_hosts(output, inner, depth - 1);
             }
             output.push(quote);
+        } else if word.raw.contains(['\'', '"', '\\'])
+            && HOST_OPTIONS
+                .iter()
+                .any(|option| word.decoded.contains(option))
+        {
+            // A mixed word can contain a command and trailing shell syntax.
+            // Keep none of it if there is no unambiguous option value span.
+            output.push_str(REDACTED);
         } else {
             output.push_str(word.raw);
         }
@@ -575,50 +584,55 @@ fn redacted_host<'a>(option: &str, value: &'a str) -> &'a str {
 
 struct ShellWord<'a> {
     raw: &'a str,
-    name: String,
+    decoded: String,
     value: Option<&'a str>,
     closed: bool,
+    enclosing_quote: Option<char>,
 }
 
-/// Decode an option name while retaining the exact span of its value.
+/// Decode a shell word while retaining its original spelling and assignment value.
 fn shell_word(text: &str) -> ShellWord<'_> {
     let mut quote = None;
     let mut escaped = false;
-    let mut name = String::new();
+    let mut decoded = String::new();
+    let mut enclosing = None;
     let mut assignment = None;
     let mut end = text.len();
     for (index, ch) in text.char_indices() {
         if escaped {
             escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
+        } else if ch == '\\' && !matches!(quote, Some(('\'', _))) {
             escaped = true;
             continue;
-        } else if let Some(open) = quote {
+        } else if let Some((open, start)) = quote {
             if ch == open {
                 quote = None;
+                if start == 0 {
+                    enclosing = Some((open, index + 1));
+                }
                 continue;
             }
         } else if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
+            quote = Some((ch, index));
             continue;
         } else if ch.is_whitespace() {
             end = index;
             break;
         }
-        if assignment.is_none() {
-            if ch == '=' {
-                assignment = Some(index + 1);
-            } else {
-                name.push(ch);
-            }
+        if ch == '=' && assignment.is_none() {
+            assignment = Some(index + 1);
         }
+        decoded.push(ch);
     }
     let raw = &text[..end];
     ShellWord {
         raw,
-        name,
+        decoded,
         value: assignment.map(|start| &raw[start..]),
         closed: quote.is_none(),
+        enclosing_quote: enclosing
+            .filter(|&(_, closing)| closing == end)
+            .map(|(quote, _)| quote),
     }
 }
 
@@ -1754,12 +1768,31 @@ binaries = ['ahub']",
             ),
             (r#"acon "--origin" x"#, r#"acon "--origin" <redacted>"#),
             (r#"acon --origin="a b""#, "acon --origin=<redacted>"),
+            (r"acon --origin\=host.example", "acon --origin=<redacted>"),
         ] {
             assert_eq!(
                 redactor.argv(&[command.to_owned()]),
                 [expected],
                 "{command}"
             );
+        }
+    }
+
+    #[test]
+    fn embedded_hosts_fail_closed_on_quoted_commands_with_suffixes() {
+        let redactor = super::Redactor::new(&[]);
+        for (command, expected) in [
+            (
+                "sh -c 'acon --origin host.example'; echo done",
+                "sh -c <redacted> echo done",
+            ),
+            (
+                r#"sh -c "acon --origin host.example"&&true"#,
+                "sh -c <redacted>",
+            ),
+            (r#"'a --origin x'"b""#, "<redacted>"),
+        ] {
+            assert_eq!(redactor.argv(&[command.to_owned()]), [expected]);
         }
     }
 

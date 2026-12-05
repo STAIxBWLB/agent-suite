@@ -1,4 +1,5 @@
 use super::{Context, doctor, print_report, report, sync, write_json};
+use staix_cli_output::Role;
 use std::path::{Path, PathBuf};
 use suite_catalog::Result;
 use suite_hosts::paths::{Environment, HostEnvironment};
@@ -70,12 +71,12 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                 super::version_text(tool.current.as_ref()),
                 super::version_text(tool.previous.as_ref())
             ),
-            "value",
+            Some(Role::Value),
         );
         for process in tool.running {
             human.note(
                 &format!("PID {}  version {}", process.pid, process.version),
-                "hint",
+                Some(Role::Hint),
             );
         }
         for alignment in tool.hosts.iter().chain(&tool.skills).chain(&tool.console) {
@@ -86,7 +87,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                     alignment.state,
                     Path::new(&alignment.file).display()
                 ),
-                "hint",
+                Some(Role::Hint),
             );
         }
     }
@@ -99,15 +100,15 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                     health.entries,
                     health.findings.len()
                 ),
-                "value",
+                Some(Role::Value),
             );
             if health.recovered {
-                human.note("Completed a pending secrets write.", "value");
+                human.note("Completed a pending secrets write.", Some(Role::Value));
             }
         }
         Err(error) => {
-            human.note(&format!("Secrets  unreadable: {error}"), "value");
-            human.note("asuite secrets doctor", "hint");
+            human.note(&format!("Secrets  unreadable: {error}"), Some(Role::Value));
+            human.note("asuite secrets doctor", Some(Role::Hint));
         }
     }
     print_report(&human, color)

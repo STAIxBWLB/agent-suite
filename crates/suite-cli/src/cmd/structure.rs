@@ -165,7 +165,7 @@ pub(super) fn run(command: Command) -> Result<()> {
     let Some(checked) = checked else {
         output.line(&format!(
             "Structure rules are not configured. Add to {CONFIG} (replace each | with a newline): {SNIPPET}"
-        ));
+        ))?;
         return print_report(&output, color);
     };
     if json {
@@ -179,14 +179,14 @@ pub(super) fn run(command: Command) -> Result<()> {
                 output.line(&format!(
                     "{severity} {} {}: {}. {}",
                     item.kind, item.path, item.detail, item.next
-                ));
+                ))?;
             }
         }
         if checked.findings.is_empty() && checked.warnings.is_empty() {
-            output.line("Structure check passed.");
+            output.line("Structure check passed.")?;
         }
         for kind in checked.skipped {
-            output.line(&format!("Skipped {kind}."));
+            output.line(&format!("Skipped {kind}."))?;
         }
         print_report(&output, color)?;
     }

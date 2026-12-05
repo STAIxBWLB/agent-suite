@@ -1,6 +1,7 @@
 use super::{Context, print_report, report, status::Paths, write_json};
+use staix_cli_output::Report;
+use staix_cli_output::Role;
 use suite_catalog::Result;
-use suite_cli::output::Report;
 use suite_supervisor::Finding;
 
 pub(super) fn run(context: &Context, json: bool) -> Result<()> {
@@ -31,7 +32,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                 .bytes
                 .map_or_else(|| "unknown".into(), |bytes| bytes.to_string())
         ),
-        "value",
+        Some(Role::Value),
     );
     for command in &result.hub_release_directory.prune {
         human.next(command);
@@ -43,7 +44,10 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
 
 pub(super) fn show_findings(report: &mut Report, findings: &[Finding]) {
     for finding in findings {
-        report.note(&format!("{}  {}", finding.code, finding.detail), "value");
-        report.note(&finding.repair, "hint");
+        report.note(
+            &format!("{}  {}", finding.code, finding.detail),
+            Some(Role::Value),
+        );
+        report.note(&finding.repair, Some(Role::Hint));
     }
 }

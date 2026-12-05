@@ -3,6 +3,7 @@
 
 use super::{print_report, report, write_json};
 use clap::Subcommand;
+use staix_cli_output::Role;
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
@@ -259,11 +260,11 @@ fn list(secrets: &Secrets, json: bool) -> Result<()> {
                 "{}  {}  {size}  updated {}{expires}",
                 row.id, row.kind, row.updated
             ),
-            "value",
+            Some(Role::Value),
         );
     }
     if listing.is_empty() {
-        human.note("no secrets", "hint");
+        human.note("no secrets", Some(Role::Hint));
     }
     print_report(&human, color)
 }
@@ -362,21 +363,24 @@ fn doctor(secrets: &Secrets, json: bool) -> Result<()> {
 }
 
 /// The summary line `status` and `doctor` print, then each finding and its repair.
-pub(super) fn show_health(report: &mut suite_cli::output::Report, health: &suite_secrets::Health) {
+pub(super) fn show_health(report: &mut staix_cli_output::Report, health: &suite_secrets::Health) {
     report.note(
         &format!(
             "Secrets  {} entries  {} findings",
             health.entries,
             health.findings.len()
         ),
-        "value",
+        Some(Role::Value),
     );
     if health.recovered {
-        report.note("Completed a pending secrets write.", "value");
+        report.note("Completed a pending secrets write.", Some(Role::Value));
     }
     for finding in &health.findings {
-        report.note(&format!("{}  {}", finding.code, finding.detail), "value");
-        report.note(&finding.repair, "hint");
+        report.note(
+            &format!("{}  {}", finding.code, finding.detail),
+            Some(Role::Value),
+        );
+        report.note(&finding.repair, Some(Role::Hint));
     }
 }
 

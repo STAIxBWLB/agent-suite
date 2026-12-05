@@ -41,7 +41,10 @@ fn rules(project: &Path, grow: &str) {
     fs::write(
         project.join(".agenthub/sdlc.toml"),
         format!(
-            r#"[structure]
+            r#"mode = "advise"
+required_checks = ["check (ubuntu-latest)", "check (macos-latest)"]
+
+[structure]
 roots = ["src"]
 max_lines = 600
 max_bytes = 65536

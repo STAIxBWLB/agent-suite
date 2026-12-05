@@ -479,3 +479,23 @@ fn invalid_config_is_refused_before_any_write() {
     assert!(stderr.contains("not a catalog tool"), "{stderr}");
     assert!(!home.unit().exists());
 }
+
+#[test]
+fn a_control_character_in_path_is_refused() {
+    let home = Home::new();
+    let out = home
+        .command()
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin:/odd\ndir",
+                home.root.join("fake-bin").display()
+            ),
+        )
+        .args(["service", "enable", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("control character"));
+    assert!(!home.unit().exists());
+}

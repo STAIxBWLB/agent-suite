@@ -544,6 +544,21 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     };
     let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &manager.unit_root(paths.user_home))?;
+    // A line break would end a unit directive early.
+    for (what, value) in [
+        (
+            "the suite home",
+            paths.suite_home.to_string_lossy().into_owned(),
+        ),
+        ("PATH", paths.search_path.to_owned()),
+    ] {
+        if value.chars().any(char::is_control) {
+            return Err(format!(
+                "{what} contains a control character, which a unit file cannot carry; remove it, then retry"
+            )
+            .into());
+        }
+    }
     let text = manager.unit_text(paths.suite_home, paths.search_path);
     let after = Image::new(&text, 0o644);
     let current = read_unit(&unit)?;
@@ -683,7 +698,16 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if !owned(&current, &existing)? {
         return Err(refuse(&unit, CHANGED));
     }
-    check_manager(&manager.probe(), &unit)?;
+    // The receipt proves the file; the manager must also confirm it loaded
+    // the label from that file, or that the label is absent.
+    let probe = manager.probe();
+    check_manager(&probe, &unit)?;
+    if probe == Probe::Unknown {
+        return Err(refuse(
+            &unit,
+            "the service manager could not confirm which file this label is loaded from; check that it runs, then retry",
+        ));
+    }
     if manager == Manager::Systemd {
         let foreign = systemd::foreign_links(&unit)?;
         if let Some(link) = foreign.first() {

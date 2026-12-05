@@ -30,38 +30,33 @@ fn points_at(link: &Path, unit: &Path) -> bool {
 }
 
 /// Links `systemctl disable` would remove besides the one `enable` creates
-/// from `[Install]`: any symlink in the unit directory, or one level below
-/// it, that is named after the unit or points at it.
+/// from `[Install]`: any symlink anywhere below the unit directory (without
+/// following directory links) that is named after the unit or points at it.
 pub fn foreign_links(unit: &Path) -> std::io::Result<Vec<PathBuf>> {
     let Some(directory) = unit.parent() else {
         return Ok(Vec::new());
     };
     let own = directory.join("default.target.wants").join(UNIT);
     let mut foreign = Vec::new();
-    let scan =
-        |dir: &Path, depth: u8, foreign: &mut Vec<PathBuf>| -> std::io::Result<Vec<PathBuf>> {
-            let mut subdirs = Vec::new();
-            let entries = match std::fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(subdirs),
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
-                if kind.is_symlink() {
-                    if path != own && (entry.file_name() == UNIT || points_at(&path, unit)) {
-                        foreign.push(path);
-                    }
-                } else if kind.is_dir() && depth == 0 {
-                    subdirs.push(path);
-                }
-            }
-            Ok(subdirs)
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
-    for subdir in scan(directory, 0, &mut foreign)? {
-        scan(&subdir, 1, &mut foreign)?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                if path != own && (entry.file_name() == UNIT || points_at(&path, unit)) {
+                    foreign.push(path);
+                }
+            } else if kind.is_dir() {
+                pending.push(path);
+            }
+        }
     }
     foreign.sort();
     Ok(foreign)
@@ -150,6 +145,13 @@ mod tests {
         assert_eq!(foreign_links(&unit).unwrap(), [other.join(UNIT)]);
         let alias = temp.path().join("suite-alias.service");
         std::os::unix::fs::symlink(&unit, &alias).unwrap();
-        assert_eq!(foreign_links(&unit).unwrap(), [alias, other.join(UNIT)]);
+        assert_eq!(
+            foreign_links(&unit).unwrap(),
+            [alias.clone(), other.join(UNIT)]
+        );
+        let deep = temp.path().join("a/b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::os::unix::fs::symlink(&unit, deep.join("backup.service")).unwrap();
+        assert_eq!(foreign_links(&unit).unwrap().len(), 3);
     }
 }

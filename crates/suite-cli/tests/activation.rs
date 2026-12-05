@@ -554,6 +554,32 @@ fn adopt_refuses_a_regular_file_and_installs_other_tools() {
         fs::write(&blocked, original).unwrap();
 
         let selection = if all { "--all" } else { "fixture" };
+        let preview = fixture.run(&["install", selection, "--adopt", "--dry-run", "--json"]);
+        assert!(!preview.status.success());
+        let error = String::from_utf8(preview.stderr).unwrap();
+        assert!(error.contains(blocked.to_str().unwrap()), "{error}");
+        assert!(error.contains("Move or remove it, then rerun"), "{error}");
+        let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        let expected = if all {
+            json!({"second": "1.0.0"})
+        } else {
+            json!({})
+        };
+        assert_eq!(plan["activate"], expected);
+        assert_eq!(pointer(&fixture.store, "second", "current").unwrap(), None);
+
+        if all {
+            let launcher = fixture.store.home().join("bin/.asuite-launcher");
+            fs::create_dir_all(&launcher).unwrap();
+            let failed = fixture.run(&["install", selection, "--adopt", "--json"]);
+            assert!(!failed.status.success());
+            let error = String::from_utf8(failed.stderr).unwrap();
+            assert!(error.contains(blocked.to_str().unwrap()), "{error}");
+            assert!(error.contains("Move or remove it, then rerun"), "{error}");
+            assert!(error.contains("unsafe launcher file"), "{error}");
+            fs::remove_dir(launcher).unwrap();
+        }
+
         let output = fixture.run(&["install", selection, "--adopt", "--json"]);
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(!output.status.success());

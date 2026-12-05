@@ -380,6 +380,26 @@ fn install(
     update: bool,
     options: Options,
 ) -> Result<()> {
+    let mut refused = Vec::new();
+    let result = install_selected(context, ids, version, adopt, update, options, &mut refused);
+    if refused.is_empty() {
+        return result;
+    }
+    if let Err(error) = result {
+        refused.push(error.to_string());
+    }
+    Err(refused.join("\n").into())
+}
+
+fn install_selected(
+    context: &Context,
+    ids: Vec<String>,
+    version: Option<&Version>,
+    adopt: bool,
+    update: bool,
+    options: Options,
+    refused: &mut Vec<String>,
+) -> Result<()> {
     let mut tools = ids
         .into_iter()
         .collect::<BTreeSet<_>>()
@@ -391,8 +411,7 @@ fn install(
                 .ok_or_else(|| format!("unknown tool {id}").into())
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut refused = Vec::new();
-    if adopt && !options.dry_run {
+    if adopt {
         tools.retain(|tool| match check_adopt_paths(context, tool) {
             Ok(()) => true,
             Err(error) => {
@@ -400,8 +419,8 @@ fn install(
                 false
             }
         });
-        if tools.is_empty() && !refused.is_empty() {
-            return Err(refused.join("\n").into());
+        if tools.is_empty() && !options.dry_run && !refused.is_empty() {
+            return Ok(());
         }
     }
     let mut targets = if version.is_none() {
@@ -505,9 +524,6 @@ fn install(
             }
         });
         notes.held.retain(|hold| selection.contains_key(&hold.id));
-        if selection.is_empty() && !refused.is_empty() {
-            return Err(refused.join("\n").into());
-        }
     }
     if selection.is_empty() {
         return show_no_activation(&notes, options.json);
@@ -536,11 +552,7 @@ fn install(
     let console_warnings = sync::refresh_console(context, &selection);
     drop(locked);
     mcp_shim::capture(context, &selection);
-    show_activation(&result, &console_warnings, &notes, adopt, options.json)?;
-    if !refused.is_empty() {
-        return Err(refused.join("\n").into());
-    }
-    Ok(())
+    show_activation(&result, &console_warnings, &notes, adopt, options.json)
 }
 
 fn check_candidates(

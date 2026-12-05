@@ -890,7 +890,31 @@ fn activate(
                             "changed while the install link was staged; check it, then retry",
                         ));
                     }
-                    fs::rename(&staged, &link)?;
+                    // Publish without replacing: a hard link of the staged
+                    // symlink fails if the destination is taken.
+                    use std::os::unix::ffi::OsStrExt;
+                    let from = std::ffi::CString::new(staged.as_os_str().as_bytes())
+                        .map_err(|_| "staged path contains NUL")?;
+                    let to = std::ffi::CString::new(link.as_os_str().as_bytes())
+                        .map_err(|_| "install link path contains NUL")?;
+                    // SAFETY: linkat with valid NUL-terminated paths; flags 0
+                    // links the symlink itself.
+                    if unsafe {
+                        libc::linkat(
+                            libc::AT_FDCWD,
+                            from.as_ptr(),
+                            libc::AT_FDCWD,
+                            to.as_ptr(),
+                            0,
+                        )
+                    } != 0
+                    {
+                        return Err(refuse(
+                            &link,
+                            &format!("could not be published: {}", io::Error::last_os_error()),
+                        ));
+                    }
+                    let _ = fs::remove_file(&staged);
                     Ok(())
                 })();
                 if let Err(error) = published {
@@ -941,7 +965,7 @@ fn activate(
                         metadata.file_type().is_symlink()
                             && Some((metadata.dev(), metadata.ino())) == link_identity
                     })
-                    && systemd::points_at(&link, unit, true);
+                    && fs::read_link(&link).is_ok_and(|target| target == unit);
                 let cleanup = if ours {
                     fs::remove_file(&link)
                         .and_then(|()| match fs::remove_file(&proof) {
@@ -1380,6 +1404,15 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     } else {
         None
     };
+    // The undo is recorded before anything changes, so an interruption at
+    // any later step leaves a pending disable that restart refuses and a
+    // retried disable completes (each step tolerates being done already).
+    existing.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: receipt::image_digest(&current)?,
+        result: receipt::image_digest(&existing.before)?,
+    });
+    let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
     // Unload first. A failed unload is accepted only when the manager then
     // reports the label absent; otherwise the unit and receipt stay.
     if let Err(error) = run_commands(&unload)
@@ -1429,12 +1462,6 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
             }
         }
     }
-    existing.pending = Some(Pending {
-        kind: Operation::Undo,
-        start: receipt::image_digest(&current)?,
-        result: receipt::image_digest(&existing.before)?,
-    });
-    let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&existing))?;
     publish(
         &unit,
         &root,

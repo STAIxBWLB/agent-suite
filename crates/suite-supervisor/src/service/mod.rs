@@ -118,7 +118,7 @@ pub fn enable(
     } else {
         None
     };
-    let unit = manager.unit_path(paths.user_home);
+    let unit = manager.unit_path(paths.user_home)?;
     check_path(&unit, &manager.unit_root(paths.user_home))?;
     // A line break would end a unit directive early.
     for (what, value) in [
@@ -278,7 +278,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     } else {
         None
     };
-    let unit = manager.unit_path(paths.user_home);
+    let unit = manager.unit_path(paths.user_home)?;
     check_path(&unit, &manager.unit_root(paths.user_home))?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt_file(paths, &unit)?;
@@ -305,6 +305,12 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     };
     let existing = match existing {
         None if current.bytes.is_none() => {
+            if apply && manager.probe() != Probe::Absent {
+                return Err(refuse(
+                    &unit,
+                    "this suite home has no receipt and the manager has not confirmed the label absent; check the manager and the suite home, then retry",
+                ));
+            }
             // Nothing to undo; an applied no-op is still applied.
             plan.applied = apply;
             return Ok(plan);
@@ -324,6 +330,12 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     // so a rerun after the unload goes on to restore the unit.
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
+    if apply && probe == Probe::Unknown {
+        return Err(refuse(
+            &unit,
+            "the service manager could not confirm the label's source; check that it runs, then retry disable",
+        ));
+    }
     let unload = if probe == Probe::Absent {
         Vec::new()
     } else {
@@ -359,17 +371,13 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     } else {
         None
     };
-    let unit = manager.unit_path(paths.user_home);
+    let unit = manager.unit_path(paths.user_home)?;
     check_path(&unit, &manager.unit_root(paths.user_home))?;
     let current = read_unit(&unit)?;
     let receipt_file = receipt_file(paths, &unit)?;
     let (_, existing) = receipt::read_receipt(&receipt_file, &target(&unit))?;
-    match unit_state(
-        &current,
-        existing.as_ref(),
-        read_applied(&receipt_file)?.as_deref(),
-        None,
-    ) {
+    let applied = read_applied(&receipt_file)?;
+    match unit_state(&current, existing.as_ref(), applied.as_deref(), None) {
         UnitState::Enabled => {}
         UnitState::Foreign => return Err(foreign(&unit, &receipt_file, existing.is_some())),
         _ => {
@@ -378,6 +386,12 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
                 "was not enabled from this suite home; run asuite service enable --apply first",
             ));
         }
+    }
+    if applied.as_deref() != Some(receipt::image_digest(&current)?.as_str()) {
+        return Err(refuse(
+            &unit,
+            "differs from the applied unit; run asuite service enable --apply first",
+        ));
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
@@ -465,7 +479,7 @@ fn environment_drift(current: &Image, expected: &Image) -> Vec<String> {
 
 /// Read-only service state.
 pub fn status(paths: &Paths<'_>, manager: Manager, catalog: &Catalog) -> Result<Status> {
-    let unit = manager.unit_path(paths.user_home);
+    let unit = manager.unit_path(paths.user_home)?;
     check_path(&unit, &manager.unit_root(paths.user_home))?;
     let current = read_unit(&unit)?;
     let expected = Image::new(

@@ -195,6 +195,86 @@ fn systemd_restarts_when_reverting_an_interrupted_change_to_the_applied_image() 
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn xdg_config_home_rejects_dot_components_before_path_resolution() {
+    let home = Home::new();
+    let outside = home.root.join("outside/inner");
+    fs::create_dir_all(&outside).unwrap();
+    let link = home.root.join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    for root in [link.join("../units"), home.root.join("direct/./units")] {
+        let out = home
+            .command()
+            .env("XDG_CONFIG_HOME", root)
+            .args(["service", "enable", "--apply"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("XDG_CONFIG_HOME") && error.contains("absolute directory path"),
+            "{error}"
+        );
+    }
+    assert!(!home.root.join("outside/units").exists());
+    assert!(!home.root.join("direct").exists());
+    assert!(home.calls().is_empty());
+}
+
+#[test]
+fn restart_refuses_a_unit_not_recorded_as_applied() {
+    let home = Home::new();
+    let apply = ["service", "enable", "--apply", "--json"];
+    home.ok(&apply);
+    let applied = receipt_path(&home).with_extension("applied");
+    let prior = fs::read(&applied).unwrap();
+    assert_ok(&change_path_and_run(&home, &apply));
+    fs::write(applied, prior).unwrap();
+
+    let before = home.calls().len();
+    let out = home.run(&["service", "restart", "--apply"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("run asuite service enable --apply first"),
+        "{error}"
+    );
+    assert!(home.mutations_since(before).is_empty());
+}
+
+#[test]
+fn disable_refuses_a_loaded_label_without_a_receipt() {
+    let home = Home::new();
+    fs::write(
+        home.root.join("state"),
+        home.unit().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let out = home.run(&["service", "disable", "--apply"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no receipt"));
+    assert!(home.mutations().is_empty());
+}
+
+#[test]
+fn disable_keeps_a_receipted_unit_when_the_manager_probe_fails() {
+    let home = Home::new();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    let manager = if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    };
+    let failure = format!("fake-bin/{manager}");
+    executable(&home.root.join(failure), "#!/bin/sh\nexit 5\n");
+    let out = home.run(&["service", "disable", "--apply"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not confirm the label's source"));
+    assert!(home.unit().exists());
+    assert!(receipt_path(&home).exists());
+}
+
 #[test]
 fn a_disable_interrupted_after_the_unload_is_completed_by_a_rerun() {
     let home = Home::new();

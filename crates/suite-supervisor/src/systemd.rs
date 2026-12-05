@@ -1,6 +1,10 @@
 //! Linux `systemd --user` unit rendering and `systemctl` command lines.
 
-use std::path::{Path, PathBuf};
+use std::{
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+use suite_catalog::Result;
 
 pub const UNIT: &str = "agent-suite.service";
 
@@ -24,8 +28,18 @@ pub fn config_home(user_home: &Path) -> PathBuf {
 }
 
 /// `$XDG_CONFIG_HOME/systemd/user/agent-suite.service`.
-pub fn unit_path(user_home: &Path) -> PathBuf {
-    config_home(user_home).join("systemd/user").join(UNIT)
+pub fn unit_path(user_home: &Path) -> Result<PathBuf> {
+    // Path::components normalizes interior "." away. Check the raw spelling
+    // before a parent segment can make the component-by-component guard skip a link.
+    if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|value| {
+        value
+            .as_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|part| matches!(part, b"." | b".."))
+    }) {
+        return Err("XDG_CONFIG_HOME contains a '.' or '..' component; set it to a direct absolute directory path, then retry".into());
+    }
+    Ok(config_home(user_home).join("systemd/user").join(UNIT))
 }
 
 /// Quote one word for a unit file: `%` doubles, `\` and `"` are escaped.

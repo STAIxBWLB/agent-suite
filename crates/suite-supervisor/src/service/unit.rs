@@ -41,9 +41,9 @@ impl Manager {
         }
     }
 
-    pub fn unit_path(self, user_home: &Path) -> PathBuf {
+    pub fn unit_path(self, user_home: &Path) -> Result<PathBuf> {
         match self {
-            Self::Launchd => launchd::unit_path(user_home),
+            Self::Launchd => Ok(launchd::unit_path(user_home)),
             Self::Systemd => systemd::unit_path(user_home),
         }
     }
@@ -199,8 +199,8 @@ pub(super) struct Lock(#[allow(dead_code)] fs::File);
 /// its applied `enable`, `disable` and `restart` on the same file.
 pub(super) fn lock(paths: &Paths<'_>, manager: Manager) -> Result<Lock> {
     use std::os::fd::AsRawFd;
+    let unit = manager.unit_path(paths.user_home)?;
     let root = manager.unit_root(paths.user_home);
-    let unit = manager.unit_path(paths.user_home);
     check_path(&unit, &root)?;
     fs::create_dir_all(unit.parent().ok_or("unit path has no parent")?)?;
     check_path(&unit, &root)?;

@@ -202,6 +202,20 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         }
         Some(command) => command,
     };
+    // The service unit carries the suite home as text: refuse an override it
+    // cannot carry before resolution silently falls back to another home.
+    if matches!(
+        command,
+        Command::Service {
+            command: service::Command::Enable(_) | service::Command::Status { .. }
+        }
+    ) && env::var_os("AGENT_SUITE_HOME").is_some_and(|value| value.to_str().is_none())
+    {
+        return Err(
+            "AGENT_SUITE_HOME is not valid UTF-8, so the unit cannot carry it; fix it, then retry"
+                .into(),
+        );
+    }
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let user_bin = absolute(home.join(".local/bin"))?;

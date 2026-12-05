@@ -738,11 +738,14 @@ fn activate(
                 ));
             }
             let created = fs::symlink_metadata(&link).is_err();
+            let wants = link.parent().ok_or("install link has no parent")?;
             if created {
-                fs::create_dir_all(link.parent().ok_or("install link has no parent")?)?;
+                fs::create_dir_all(wants)?;
                 check_install_directory(&link)?;
                 std::os::unix::fs::symlink(unit, &link)?;
             }
+            // Identities of the directories this attempt wrote into.
+            let wants_identity = directory_identity(wants)?;
             // A refusal before start removes the link this attempt created,
             // so a rejected enable leaves no startup dependency behind.
             let checked = (|| -> Result<()> {
@@ -767,15 +770,38 @@ fn activate(
                 Ok(())
             })();
             if let Err(error) = checked {
-                if created
+                if !created {
+                    return Err(error);
+                }
+                // Remove only the link this attempt created, and only while
+                // both directories are still the ones it wrote into.
+                let unit_identity = identity.ok_or("an applied enable holds the lock")?;
+                let ours = directory_identity(unit.parent().ok_or("unit path has no parent")?)
+                    .is_ok_and(|current| current == unit_identity)
+                    && directory_identity(wants).is_ok_and(|current| current == wants_identity)
                     && fs::symlink_metadata(&link)
                         .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                    && systemd::points_at(&link, unit, true)
-                {
-                    let _ = fs::remove_file(&link);
-                    let _ = run_commands(std::slice::from_ref(first));
-                }
-                return Err(error);
+                    && systemd::points_at(&link, unit, true);
+                let cleanup = if ours {
+                    fs::remove_file(&link)
+                        .map_err(|cause| format!("{}: {cause}", link.display()))
+                        .and_then(|()| {
+                            run_commands(std::slice::from_ref(first))
+                                .map_err(|cause| cause.to_string())
+                        })
+                } else {
+                    Err(format!(
+                        "{} could not be removed safely because its directory changed",
+                        link.display()
+                    ))
+                };
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cause) => format!(
+                        "{error}; removing the install link this enable created also failed ({cause}), remove it by hand"
+                    )
+                    .into(),
+                });
             }
             run_commands(rest)?;
             // `start` can exit zero after a failed start job.
@@ -1333,11 +1359,17 @@ struct Slot {
 fn spawn(service: &Service, suite_home: &Path) -> io::Result<Child> {
     let logs = suite_home.join("logs");
     fs::create_dir_all(&logs)?;
+    // No link following and no blocking on a FIFO; only a regular file is
+    // handed to the child.
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(logs.join(format!("service-{}.log", service.name)))?;
+    if !log.metadata()?.file_type().is_file() {
+        return Err(io::Error::other("the service log is not a regular file"));
+    }
     Command::new(&service.program)
         .args(&service.args)
         .current_dir(suite_home)

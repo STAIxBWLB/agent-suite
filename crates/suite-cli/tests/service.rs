@@ -252,6 +252,13 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
 
     let applied = home.ok(&["service", "enable", "--apply", "--json"]);
     assert_eq!(applied["applied"], true);
+    let install = home
+        .unit()
+        .with_file_name("default.target.wants")
+        .join("agent-suite.service");
+    if cfg!(target_os = "linux") {
+        assert_eq!(fs::read_link(&install).unwrap(), home.unit());
+    }
     assert_eq!(fs::read_to_string(home.unit()).unwrap(), text);
     assert!(fs::read_dir(home.suite().join("receipts")).unwrap().count() > 0);
     let calls = home.calls();
@@ -318,6 +325,7 @@ fn enable_previews_without_writing_then_apply_and_disable_round_trip() {
     let disabled = home.ok(&["service", "disable", "--apply", "--json"]);
     assert_eq!(disabled["change"], "remove");
     assert!(!home.unit().exists());
+    assert!(fs::symlink_metadata(&install).is_err());
     let calls = home.calls();
     if cfg!(target_os = "macos") {
         assert!(calls.contains("launchctl bootout gui/"), "{calls}");

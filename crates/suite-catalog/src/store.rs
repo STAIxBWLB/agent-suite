@@ -461,3 +461,28 @@ pub(crate) fn read_manifest(root: &Path, binary: Option<&Path>) -> Result<Option
     }
     Ok(None)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{io::Write, os::unix::fs::PermissionsExt, time::Duration};
+
+    #[test]
+    fn manifest_probe_waits_for_a_busy_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("tool");
+        let mut writer = File::create(&binary).unwrap();
+        writer
+            .write_all(b"#!/bin/sh\necho '{\"version\":\"1.0.0\"}'\n")
+            .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        // Linux refuses to exec a file open for writing (ETXTBSY) until it closes.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        let manifest = read_manifest(root.path(), Some(Path::new("tool"))).unwrap();
+        release.join().unwrap();
+        assert_eq!(manifest.unwrap().version, Version::new(1, 0, 0));
+    }
+}

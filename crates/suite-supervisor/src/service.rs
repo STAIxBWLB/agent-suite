@@ -147,6 +147,14 @@ fn parse_config(
             }
         }
         let placeholders = ["{address}", "{host}", "{port}"];
+        if service.args.iter().any(|arg| arg.contains('\0')) {
+            return Err(config_error(
+                file,
+                format!(
+                    "{key}.args contains a NUL character, which a program argument cannot carry"
+                ),
+            ));
+        }
         let uses_address = service
             .args
             .iter()
@@ -983,7 +991,11 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         unit,
         change: "restart",
         text: None,
-        commands: vec![command],
+        commands: if manager == Manager::Systemd {
+            vec![systemd::reload(), command]
+        } else {
+            vec![command]
+        },
         applied: apply,
         warnings: Vec::new(),
     })
@@ -1215,6 +1227,10 @@ address = "127.0.0.1:4317"
             (
                 "version = 1\n[[services]]\nname = \"a\"\ntool = \"acon\"\naddress = \"127.0.0.1:1\"\n[[services]]\nname = \"b\"\ntool = \"acon\"\naddress = \"127.0.0.1:1\"",
                 "already declared",
+            ),
+            (
+                "version = 1\n[[services]]\nname = \"a\"\ntool = \"acon\"\nargs = [\"a\\u0000b\"]",
+                "NUL character",
             ),
             (
                 "version = 1\n[[services]]\nname = \"a\"\ntool = \"acon\"\nargs = [\"{address}\"]",

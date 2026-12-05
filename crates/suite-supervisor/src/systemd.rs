@@ -44,7 +44,14 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
         if exact {
             return resolved;
         }
-        resolved || normalize(&target) == normalize(unit) || target.file_name() == unit.file_name()
+        // systemd also matches the basename of the fully chased destination.
+        let chased_name = std::fs::canonicalize(link)
+            .ok()
+            .is_some_and(|path| path.file_name() == unit.file_name());
+        resolved
+            || chased_name
+            || normalize(&target) == normalize(unit)
+            || target.file_name() == unit.file_name()
     })
 }
 
@@ -235,6 +242,15 @@ mod chain_tests {
         std::os::unix::fs::symlink(&unit, &outside).unwrap();
         let local = units.join("local.service");
         std::os::unix::fs::symlink(&outside, &local).unwrap();
-        assert_eq!(foreign_links(&unit).unwrap(), [local]);
+        assert_eq!(foreign_links(&unit).unwrap(), std::slice::from_ref(&local));
+        // A chain whose final destination only shares the unit's name.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(UNIT), "y").unwrap();
+        let middle = root.join("middle.service");
+        std::os::unix::fs::symlink(elsewhere.join(UNIT), &middle).unwrap();
+        let chased = units.join("chased.service");
+        std::os::unix::fs::symlink(&middle, &chased).unwrap();
+        assert_eq!(foreign_links(&unit).unwrap(), [chased, local]);
     }
 }

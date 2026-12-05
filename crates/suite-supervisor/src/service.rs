@@ -327,7 +327,13 @@ impl Manager {
                     .map(PathBuf::from);
                 match (field("LoadState=").as_deref(), fragment) {
                     (_, Some(path)) => Probe::Loaded(Some(path)),
-                    (Some("not-found"), None) => Probe::Absent,
+                    // A missing fragment is an absent job only while nothing
+                    // runs under the label.
+                    (Some("not-found"), None)
+                        if field("ActiveState=").as_deref() == Some("inactive") =>
+                    {
+                        Probe::Absent
+                    }
                     (Some("loaded"), None) => Probe::Loaded(None),
                     _ => Probe::Unknown,
                 }
@@ -1396,14 +1402,40 @@ struct Slot {
 /// Open `<suite home>/logs/<name>` for append without following a link or
 /// blocking on a FIFO, and accept only a regular file.
 fn open_log(suite_home: &Path, name: &str) -> io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
     let logs = suite_home.join("logs");
-    fs::create_dir_all(&logs)?;
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(logs.join(name))?;
+    match fs::create_dir(&logs) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    // Open the logs directory without following a link, then the file
+    // relative to that descriptor, so neither component can be redirected.
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&logs)?;
+    let file =
+        CString::new(name.as_bytes()).map_err(|_| io::Error::other("log name contains NUL"))?;
+    // SAFETY: openat on a valid directory descriptor and NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            std::os::fd::AsRawFd::as_raw_fd(&directory),
+            file.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_APPEND
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd was just returned by openat and is owned here.
+    let log = unsafe { fs::File::from_raw_fd(fd) };
     if !log.metadata()?.file_type().is_file() {
         return Err(io::Error::other(format!(
             "the log {name} is not a regular file"
@@ -1520,6 +1552,22 @@ pub fn run(services: Vec<Service>, suite_home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_open_refuses_a_symlinked_logs_directory() {
+        let root = std::env::temp_dir().join(format!("asuite-logs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let suite = root.join("suite");
+        let outside = root.join("outside");
+        fs::create_dir_all(&suite).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, suite.join("logs")).unwrap();
+        assert!(open_log(&suite, "service.log").is_err());
+        assert!(!outside.join("service.log").exists());
+        fs::remove_file(suite.join("logs")).unwrap();
+        assert!(open_log(&suite, "service.log").is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     fn catalog() -> Catalog {
         Catalog::parse(

@@ -69,9 +69,10 @@ case "$2" in
   start) printf '%s' '{unit}' > '{state}' ;;
   stop) {fail}; [ -e '{state}.stuck' ] && exit 0; rm -f '{state}' ;;
   restart) {fail} ;;
-  show) case "$3" in *ActiveState*) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
+  show) case "$3" in --property=ActiveState) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
     case "$3" in *DropInPaths*) echo "DropInPaths=$(cat '{state}.dropins' 2>/dev/null)"; exit 0 ;; esac
-    if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi ;;
+    if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; elif [ -e '{unit}' ]; then echo LoadState=loaded; echo 'FragmentPath={unit}'; else echo LoadState=not-found; echo FragmentPath=; fi
+    if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
 esac
 exit 0
 "#

@@ -46,6 +46,11 @@ impl Home {
         let state = self.root.join("state").display().to_string();
         let unit = self.unit().display().to_string();
         let home = self.home().display().to_string();
+        let wants = self
+            .unit()
+            .with_file_name("default.target.wants")
+            .display()
+            .to_string();
         let fail = if fail_unload { "exit 5" } else { ":" };
         executable(
             &self.root.join("fake-bin/launchctl"),
@@ -68,8 +73,9 @@ exit 0
 echo "systemctl $*" >> '{calls}'
 case "$2" in
   show-environment) echo "HOME={home}" ;;
-  enable) printf '%s' '{unit}' > '{state}' ;;
-  disable) {fail}; [ -e '{state}.stuck' ] && exit 0; rm -f '{state}' ;;
+  enable) printf '%s' '{unit}' > '{state}'; mkdir -p '{wants}'; ln -sfn '{unit}' '{wants}/agent-suite.service' ;;
+  disable) {fail}; [ -e '{state}.stuck' ] && exit 0; rm -f '{state}' '{wants}/agent-suite.service' ;;
+  is-enabled) if [ -L '{wants}/agent-suite.service' ]; then echo enabled; else echo disabled; exit 1; fi ;;
   restart) {fail} ;;
   show) case "$3" in *ActiveState*) if [ -e '{state}' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi; exit 0 ;; esac
     case "$3" in *DropInPaths*) echo "DropInPaths=$(cat '{state}.dropins' 2>/dev/null)"; exit 0 ;; esac

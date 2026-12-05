@@ -717,7 +717,24 @@ fn activate(
             check_drop_ins(unit)?;
             // The reload read the file; it must still be the published one.
             recheck(unit, root, identity, expected)?;
+            // `enable` writes the install link: its directory and any
+            // existing link are checked again right before it runs.
+            let link = systemd::install_link(unit);
+            check_install_directory(&link)?;
+            if fs::symlink_metadata(&link).is_ok() && !systemd::points_at(&link, unit, true) {
+                return Err(refuse(
+                    &link,
+                    "does not point at the asuite unit; remove it by hand, then retry",
+                ));
+            }
             run_commands(rest)?;
+            // Proof that the manager installed into the guarded tree.
+            if !systemd::points_at(&link, unit, true) {
+                return Err(refuse(
+                    &link,
+                    "was not created by systemctl enable; the user manager installs into another configuration tree",
+                ));
+            }
             // `enable --now` can exit zero after a failed start job.
             check_active(unit)
         }
@@ -733,6 +750,19 @@ fn activate(
             Ok(())
         }
     }
+}
+
+/// The manager reports the unit enabled but the guarded install link is
+/// absent.
+fn enabled_elsewhere(unit: &Path) -> bool {
+    let command = systemd::is_enabled();
+    let enabled = Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "enabled");
+    enabled && fs::symlink_metadata(systemd::install_link(unit)).is_err()
 }
 
 /// Confirm the job is stopped before the unit and receipt go.
@@ -1159,6 +1189,14 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         settle(&receipt_image)?;
         plan.applied = true;
         return Ok(plan);
+    }
+    // An enabled unit whose install link is not in the guarded tree means the
+    // manager installs elsewhere; disable would change links there.
+    if manager == Manager::Systemd && enabled_elsewhere(&unit) {
+        return Err(refuse(
+            &systemd::install_link(&unit),
+            "is missing although the user manager reports the unit enabled; it installs into another configuration tree, so disable it by hand",
+        ));
     }
     // The unit must still be the owned image when the unload reads it.
     recheck(&unit, &root, identity, &current)?;

@@ -1074,6 +1074,7 @@ fn doctor_reports_abandoned_generation_without_removing_it() {
         .iter()
         .find(|finding| finding["code"] == "secrets-generation-leftover")
         .unwrap();
+    let leftover = fs::canonicalize(leftover).unwrap();
     assert_eq!(row["subject"], leftover.to_str().unwrap());
     assert_eq!(row["repair"], format!("rm -r -- '{}'", leftover.display()));
     assert!(leftover.is_dir());

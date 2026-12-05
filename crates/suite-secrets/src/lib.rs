@@ -435,14 +435,14 @@ impl Secrets {
             }
         }
         if !findings.is_empty() {
-            findings.extend(self.generation_leftovers()?);
+            self.report_generation_leftovers(None, &mut findings)?;
             return Ok(Health {
                 entries: 0,
                 recovered: false,
                 findings,
             });
         }
-        let (_lock, recovered) = match self.read_lock_with_recovery() {
+        let (lock, recovered) = match self.read_lock_with_recovery() {
             Ok(lock) => lock,
             Err(error) if transaction::pending(self)? => {
                 let pending = self.root.join(transaction::PENDING);
@@ -456,7 +456,7 @@ impl Secrets {
                         shell_quote(&pending.join("intent.json"))
                     ),
                 });
-                findings.extend(self.generation_leftovers()?);
+                self.report_generation_leftovers(None, &mut findings)?;
                 return Ok(Health {
                     entries: 0,
                     recovered: false,
@@ -472,7 +472,7 @@ impl Secrets {
         }
         let indexes_safe = findings.is_empty();
         let inventory = (|| -> Result<_> {
-            findings.extend(self.generation_leftovers()?);
+            self.report_generation_leftovers(lock.as_ref(), &mut findings)?;
             if !indexes_safe {
                 return Ok(None);
             }
@@ -585,6 +585,56 @@ impl Secrets {
             recovered,
             findings,
         })
+    }
+
+    fn report_generation_leftovers(
+        &self,
+        lock: Option<&fs::File>,
+        findings: &mut Vec<Finding>,
+    ) -> Result<()> {
+        // On the paths that do not already hold the read lock, take the
+        // same lock as writers before looking at generation directories.
+        let acquired;
+        let _guard = if let Some(lock) = lock {
+            lock
+        } else {
+            match inspect_private(&self.root, true, self.quarantine_parent()) {
+                Ok(()) => {}
+                Err(finding) if finding.code == "missing" => return Ok(()),
+                Err(finding) => {
+                    findings.push(finding);
+                    return Ok(());
+                }
+            }
+            let path = self.root.join(".lock");
+            match self.open_lock_file().and_then(|file| {
+                file.lock_shared()
+                    .map_err(|error| path_error("lock", &path, error))?;
+                Ok(file)
+            }) {
+                Ok(file) => {
+                    acquired = file;
+                    &acquired
+                }
+                Err(error) => {
+                    findings.push(Finding {
+                        code: "secrets-leftover-scan-skipped",
+                        subject: path.display().to_string(),
+                        detail: format!("leftover staging scan skipped because the store lock is unavailable: {error}"),
+                        repair: "asuite secrets doctor".into(),
+                    });
+                    return Ok(());
+                }
+            }
+        };
+        #[cfg(test)]
+        BEFORE_GENERATION_SCAN.with(|hook| {
+            if let Some(check) = hook.take() {
+                check(&self.root.join(".lock"));
+            }
+        });
+        findings.extend(self.generation_leftovers()?);
+        Ok(())
     }
 
     fn generation_leftovers(&self) -> Result<Vec<Finding>> {
@@ -878,10 +928,19 @@ impl Secrets {
 
     fn lock_with_recovery(&self) -> Result<(fs::File, bool)> {
         ensure_private_dir(&self.root, &self.root)?;
+        let file = self.open_lock_file()?;
+        let path = self.root.join(".lock");
+        file.lock()
+            .map_err(|error| path_error("lock", &path, error))?;
+        let recovered = transaction::recover(self)?;
+        Ok((file, recovered))
+    }
+
+    fn open_lock_file(&self) -> Result<fs::File> {
         let path = self.root.join(".lock");
         // Writers refuse the same lock file readers refuse.
         self.check_tree(&path)?;
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -889,11 +948,7 @@ impl Secrets {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
-            .map_err(|error| path_error("open lock", &path, error))?;
-        file.lock()
-            .map_err(|error| path_error("lock", &path, error))?;
-        let recovered = transaction::recover(self)?;
-        Ok((file, recovered))
+            .map_err(|error| path_error("open lock", &path, error))
     }
 
     pub(crate) fn operation_lock(&self, apply: bool) -> Result<Option<fs::File>> {
@@ -1496,8 +1551,47 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 #[cfg(test)]
+thread_local! {
+    static BEFORE_GENERATION_SCAN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_blocks_a_first_writer_while_scanning_generations() {
+        let home = tempfile::tempdir().unwrap();
+        let secrets = Secrets::new(&home.path().canonicalize().unwrap()).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&secrets.root)
+            .unwrap();
+        let orphan = secrets.root.join(".generation-123-4");
+        fs::DirBuilder::new().mode(0o700).create(orphan).unwrap();
+        assert!(!secrets.root.join(".lock").exists());
+
+        BEFORE_GENERATION_SCAN.set(Some(|path| {
+            let writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+            assert!(matches!(
+                writer.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }));
+        let health = secrets.doctor().unwrap();
+        assert!(BEFORE_GENERATION_SCAN.take().is_none());
+        assert!(
+            health
+                .findings
+                .iter()
+                .any(|item| item.code == "secrets-generation-leftover")
+        );
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open(secrets.root.join(".lock"))
+            .unwrap();
+        writer.try_lock().unwrap();
+    }
 
     #[test]
     fn expiry_dates_must_exist() {

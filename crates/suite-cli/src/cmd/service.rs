@@ -1,5 +1,6 @@
 use super::{Context, print_report, report, write_json};
 use clap::{Args, Subcommand};
+use staix_cli_output::{KvOptions, MarkerName, Role};
 use std::path::PathBuf;
 use suite_catalog::Result;
 use suite_supervisor::service::{self, Manager, Paths, Plan};
@@ -60,13 +61,13 @@ fn show(plan: &Plan, json: bool) -> Result<()> {
         Some(&format!("{verb}, {}", plan.change)),
     );
     if !plan.unit.as_os_str().is_empty() {
-        human.note(&format!("unit {}", plan.unit.display()), "value");
+        human.note(&format!("unit {}", plan.unit.display()), Some(Role::Value));
     }
     if let Some(text) = &plan.text
         && !plan.applied
     {
         for line in text.lines() {
-            human.line(&format!("    {line}"));
+            human.line(&format!("    {line}"))?;
         }
     }
     for command in &plan.commands {
@@ -76,18 +77,18 @@ fn show(plan: &Plan, json: bool) -> Result<()> {
             .collect::<Vec<_>>()
             .join(" ");
         if plan.applied {
-            human.note(&format!("ran {line}"), "hint");
+            human.note(&format!("ran {line}"), Some(Role::Hint));
         } else {
             human.next(&line);
         }
     }
     for warning in &plan.warnings {
-        human.bullet("warn", warning, false);
+        human.bullet(MarkerName::Warn, warning, false);
     }
     if !plan.applied && !plan.commands.is_empty() {
         human.note(
             &format!("Rerun with --apply to {} the service.", plan.action),
-            "hint",
+            Some(Role::Hint),
         );
     }
     print_report(&human, color)
@@ -188,7 +189,7 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
                 (true, true) => "present",
                 (true, false) => "present, differs from what enable writes",
             };
-            human.kv(
+            human.kv::<String, String>(
                 &[
                     ("unit".into(), status.unit.display().to_string()),
                     ("state".into(), unit.into()),
@@ -220,8 +221,10 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
                     ),
                 ],
                 2,
-                true,
-                false,
+                &KvOptions {
+                    colon: Some(true),
+                    omit_empty: false,
+                },
             );
             human.section(
                 "declared services",
@@ -235,7 +238,7 @@ pub(super) fn run(context: &Context, command: Command) -> Result<()> {
                         declared.program.display(),
                         declared.args.join(" ")
                     ),
-                    "value",
+                    Some(Role::Value),
                 );
             }
             print_report(&human, color)

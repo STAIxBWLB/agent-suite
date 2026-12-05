@@ -216,13 +216,15 @@ mod tests {
     #[test]
     fn skill_entries_normalize_to_path_strings() {
         use serde_json::json;
+        let schema = schema();
         let expected = json!(["skills/one", "skills/two"]);
         for skills in [
             expected.clone(),
-            json!([{"name": "ignored", "path": "skills/one"}, {"name": "two", "path": "skills/two"}]),
+            json!([{"name": "ignored", "path": "skills/one", "extra": true}, {"name": "two", "path": "skills/two"}]),
             json!(["skills/one", {"name": "two", "path": "skills/two"}]),
         ] {
             let input = json!({"version": "1.0.0", "skills": skills});
+            schema.validate(&input).unwrap();
             let manifest = Manifest::parse(&serde_json::to_vec(&input).unwrap()).unwrap();
             assert_eq!(
                 manifest.skills.as_deref().unwrap(),
@@ -235,9 +237,11 @@ mod tests {
     #[test]
     fn skill_object_paths_use_the_existing_metadata_validation() {
         use serde_json::json;
+        let schema = schema();
         for path in ["../outside", "/absolute", "skills//empty"] {
             let error_for = |skill| {
                 let input = json!({"version": "1.0.0", "skills": [skill]});
+                assert!(!schema.is_valid(&input), "{input}");
                 Manifest::parse(&serde_json::to_vec(&input).unwrap())
                     .unwrap_err()
                     .to_string()

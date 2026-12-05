@@ -42,7 +42,19 @@
     "instruction_block": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] },
     "skills": {
       "type": ["array", "null"],
-      "items": { "$ref": "#/$defs/path" }
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/path" },
+          {
+            "type": "object",
+            "required": ["name", "path"],
+            "properties": {
+              "name": { "type": "string" },
+              "path": { "$ref": "#/$defs/path" }
+            }
+          }
+        ]
+      }
     },
     "requires": {
       "type": ["array", "null"],

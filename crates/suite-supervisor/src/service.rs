@@ -370,6 +370,21 @@ impl Probe {
 }
 
 /// Refuse to act on a label the manager has loaded from another file.
+/// Before a reload, the label must be confirmed loaded from the unit or
+/// confirmed absent; an unanswered query is refused.
+fn confirm_source(manager: Manager, unit: &Path) -> Result<()> {
+    let probe = manager.probe();
+    check_manager(&probe, unit)?;
+    if probe == Probe::Absent || probe.loaded_from(unit) {
+        Ok(())
+    } else {
+        Err(refuse(
+            unit,
+            "the service manager could not confirm which file this label is loaded from; check that it runs, then retry",
+        ))
+    }
+}
+
 fn check_manager(probe: &Probe, unit: &Path) -> Result<()> {
     match probe {
         Probe::Loaded(Some(path)) if path != unit => Err(refuse(
@@ -638,7 +653,11 @@ fn check_link_proof(unit: &Path) -> Result<()> {
             ))
         }
         Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        // A surviving proof with no link must still be an asuite record,
+        // so a later removal is refused here rather than after a stop.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            read_link_proof(&link_proof_path(unit)?).map(|_| ())
+        }
         Err(error) => Err(refuse(&link, &format!("could not be inspected: {error}"))),
     }
 }
@@ -923,11 +942,18 @@ fn activate(
             let created = fs::symlink_metadata(&link).is_err();
             let wants = link.parent().ok_or("install link has no parent")?;
             let proof = link_proof_path(unit)?;
-            if !created && read_link_proof(&proof)? != Some(link_identity_of(&link)?) {
-                return Err(refuse(
-                    &link,
-                    "was not created by asuite; remove it by hand, then retry",
-                ));
+            // The identity this enable trusts: the existing link's, once its
+            // proof matches, or the staged link's below.
+            let mut proven = None;
+            if !created {
+                let existing_identity = link_identity_of(&link)?;
+                if read_link_proof(&proof)? != Some(existing_identity) {
+                    return Err(refuse(
+                        &link,
+                        "was not created by asuite; remove it by hand, then retry",
+                    ));
+                }
+                proven = Some(existing_identity);
             }
             if created {
                 fs::create_dir_all(wants)?;
@@ -943,6 +969,7 @@ fn activate(
                 let staged = wants.join(format!(".agent-suite.service.{}.tmp", std::process::id()));
                 std::os::unix::fs::symlink(unit, &staged)?;
                 let staged_identity = link_identity_of(&staged)?;
+                proven = Some(staged_identity);
                 let published = (|| -> Result<()> {
                     write_link_proof(&proof, staged_identity)?;
                     if directory_identity(wants)? != wants_identity
@@ -992,8 +1019,11 @@ fn activate(
             }
             // The proven identity (staged, or recorded by an earlier enable)
             // is carried forward; the published destination must match it.
-            let link_identity = read_link_proof(&proof)?;
-            if link_identity.is_none() || link_identity != Some(link_identity_of(&link)?) {
+            let link_identity = proven;
+            if link_identity.is_none()
+                || read_link_proof(&proof)? != link_identity
+                || Some(link_identity_of(&link)?) != link_identity
+            {
                 return Err(refuse(
                     &link,
                     "is not the link this enable published; remove it by hand, then retry",
@@ -1385,7 +1415,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if apply && manager == Manager::Systemd {
         // A running job from a foreign fragment must be refused before a
         // reload could switch the label to the asuite file under it.
-        check_manager(&manager.probe(), &unit)?;
+        confirm_source(manager, &unit)?;
         run_commands(&[systemd::reload()])?;
         recheck(
             &unit,
@@ -1619,7 +1649,7 @@ pub fn restart(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     if apply && manager == Manager::Systemd {
         // A running job from a foreign fragment must be refused before a
         // reload could switch the label to the asuite file under it.
-        check_manager(&manager.probe(), &unit)?;
+        confirm_source(manager, &unit)?;
         run_commands(&[systemd::reload()])?;
         recheck(
             &unit,

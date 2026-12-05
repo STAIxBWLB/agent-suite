@@ -587,6 +587,52 @@ fn owned(current: &Image, record: &Receipt) -> Result<bool> {
     Ok(digest == pending.start || digest == pending.result)
 }
 
+/// A staging entry an interrupted enable left: asuite's private name and a
+/// raw target naming the unit.
+fn is_staged(path: &Path, unit: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".agent-suite.service.") && name.ends_with(".tmp"))
+        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && fs::read_link(path).is_ok_and(|target| target == unit)
+}
+
+/// Remove staging entries an interrupted enable left in the wants
+/// directory; only entries `is_staged` recognises are touched.
+fn recover_staged(unit: &Path) -> Result<()> {
+    let link = systemd::install_link(unit);
+    let wants = link.parent().ok_or("install link has no parent")?;
+    let entries = match fs::read_dir(wants) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(refuse(wants, &format!("cannot be read: {error}"))),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if is_staged(&path, unit) {
+            fs::remove_file(&path)
+                .map_err(|error| refuse(&path, &format!("cannot be removed: {error}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// An install link naming the unit must carry the proof enable recorded.
+fn check_link_proof(unit: &Path) -> Result<()> {
+    let link = systemd::install_link(unit);
+    match fs::symlink_metadata(&link) {
+        Ok(_) if read_link_proof(&link_proof_path(unit)?)? != Some(link_identity_of(&link)?) => {
+            Err(refuse(
+                &link,
+                "was not created by asuite; remove it by hand, then retry",
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(refuse(&link, &format!("could not be inspected: {error}"))),
+    }
+}
+
 /// Where enable records the identity of the install link it created.
 fn link_proof_path(unit: &Path) -> Result<PathBuf> {
     Ok(unit
@@ -914,7 +960,7 @@ fn activate(
                             &format!("could not be published: {}", io::Error::last_os_error()),
                         ));
                     }
-                    let _ = fs::remove_file(&staged);
+                    fs::remove_file(&staged)?;
                     Ok(())
                 })();
                 if let Err(error) = published {
@@ -1112,6 +1158,11 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
                 &own,
                 "does not point at the asuite unit; enable would replace it, so remove it by hand, then retry",
             ));
+        }
+        // Read-only, so a preview reports the same refusal as --apply.
+        check_link_proof(&unit)?;
+        if apply {
+            recover_staged(&unit)?;
         }
     }
     let probe = manager.probe();
@@ -1340,7 +1391,14 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
                 "does not point at the asuite unit; disable would remove it, so remove it by hand, then retry",
             ));
         }
-        let foreign = systemd::foreign_links(&unit)?;
+        check_link_proof(&unit)?;
+        if apply {
+            recover_staged(&unit)?;
+        }
+        let foreign: Vec<_> = systemd::foreign_links(&unit)?
+            .into_iter()
+            .filter(|link| !is_staged(link, &unit))
+            .collect();
         if let Some(link) = foreign.first() {
             return Err(refuse(
                 link,
@@ -1761,6 +1819,27 @@ pub fn run(services: Vec<Service>, suite_home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recover_staged_removes_only_asuite_staging_links() {
+        let root = std::env::temp_dir().join(format!("asuite-staged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let unit = root.join("systemd/user").join(systemd::UNIT);
+        let wants = systemd::install_link(&unit).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&wants).unwrap();
+        let staged = wants.join(".agent-suite.service.42.tmp");
+        let other = wants.join("other.tmp");
+        let elsewhere = wants.join(".agent-suite.service.43.tmp");
+        std::os::unix::fs::symlink(&unit, &staged).unwrap();
+        std::os::unix::fs::symlink(&unit, &other).unwrap();
+        std::os::unix::fs::symlink(root.join("x"), &elsewhere).unwrap();
+        assert!(is_staged(&staged, &unit));
+        recover_staged(&unit).unwrap();
+        assert!(fs::symlink_metadata(&staged).is_err());
+        assert!(fs::symlink_metadata(&other).is_ok());
+        assert!(fs::symlink_metadata(&elsewhere).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn log_open_refuses_a_symlinked_logs_directory() {

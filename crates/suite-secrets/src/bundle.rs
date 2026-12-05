@@ -329,7 +329,10 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
             .map_err(|_| reject("cannot read member contents"))?;
         if path == "index.toml" && index.is_none() {
             let text = String::from_utf8(bytes).map_err(|_| reject("index is not UTF-8"))?;
-            index = Some(parse_index(&text).map_err(|error| reject(&error.to_string()))?);
+            index = Some((
+                parse_index(&text).map_err(|error| reject(&error.to_string()))?,
+                ordinal,
+            ));
         } else if let Some(id) = path.strip_prefix("store/")
             && Id::parse(id).is_ok()
             && !files.contains_key(id)
@@ -351,7 +354,7 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
     if rest.len() < 1024 || rest.iter().any(|byte| *byte != 0) {
         return Err("the bundle archive has no end marker".into());
     }
-    let index = index.ok_or("the bundle has no index.toml")?;
+    let (index, index_member) = index.ok_or("the bundle has no index.toml")?;
     if !index.keys().eq(files.keys()) {
         return Err("the bundle index and its files name different ids".into());
     }
@@ -366,10 +369,13 @@ fn unpack(archive: &[u8]) -> Result<(Index, BTreeMap<String, Vec<u8>>)> {
         )
         .into());
     }
-    for (id, entry) in &index {
+    for (position, (id, entry)) in index.iter().enumerate() {
         let invalid = |error| format!("bundle member {}: {error}", ordinals[id]);
         if let Some(expires) = &entry.expires {
-            validate_date(expires).map_err(invalid)?;
+            validate_date(expires).map_err(|_| format!(
+                "bundle member {index_member} (index.toml), entry {}: invalid expires date; use YYYY-MM-DD",
+                position + 1
+            ))?;
         }
         validate_value(entry.kind, &files[id]).map_err(invalid)?;
     }
@@ -516,7 +522,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 error,
-                "bundle member 2: invalid --expires date: use YYYY-MM-DD"
+                "bundle member 1 (index.toml), entry 1: invalid expires date; use YYYY-MM-DD"
             );
             assert!(!secrets.root().exists());
         }

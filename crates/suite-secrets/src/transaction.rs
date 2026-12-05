@@ -41,6 +41,7 @@ pub(super) fn pending(secrets: &Secrets) -> Result<bool> {
 
 pub(super) fn publish(
     secrets: &Secrets,
+    command: &str,
     staged: Vec<Staged>,
     removals: &[PathBuf],
     receipt: Staged,
@@ -106,14 +107,22 @@ pub(super) fn publish(
     };
     // Once published, only finish may retire the generation. In particular,
     // a failed sync of the retirement must leave the staged bytes available.
-    sync_directory(&secrets.root)?;
-    sync_directory(secrets.quarantine_parent())?;
-    finish(secrets, &pending, &intent)
+    let result = (|| -> Result<()> {
+        sync_directory(&secrets.root)?;
+        sync_directory(secrets.quarantine_parent())?;
+        finish(secrets, &pending, &intent)
+    })();
+    match result {
+        Err(error) if self::pending(secrets).unwrap_or(true) => Err(format!(
+            "secrets {command} write is pending: {error}. Run asuite secrets doctor to complete it before retrying."
+        ).into()),
+        other => other,
+    }
 }
 
-pub(super) fn recover(secrets: &Secrets) -> Result<()> {
+pub(super) fn recover(secrets: &Secrets) -> Result<bool> {
     if !pending(secrets)? {
-        return Ok(());
+        return Ok(false);
     }
     let directory = secrets.root.join(PENDING);
     secrets.check_directories()?;
@@ -122,7 +131,8 @@ pub(super) fn recover(secrets: &Secrets) -> Result<()> {
     let intent = serde_json::from_slice(&read_private(&path)?).map_err(
         |_| "invalid secrets recovery intent; inspect the pending transaction directory",
     )?;
-    finish(secrets, &directory, &intent)
+    finish(secrets, &directory, &intent)?;
+    Ok(true)
 }
 
 fn finish(secrets: &Secrets, directory: &Path, intent: &Intent) -> Result<()> {
@@ -315,7 +325,12 @@ mod tests {
                 Some("2028-02-29".to_owned()),
                 true,
             );
-            assert!(result.is_err(), "step {step}");
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("secrets set write is pending"),
+                "step {step}"
+            );
+            assert!(error.contains("asuite secrets doctor"));
             let intent = fs::read(secrets.root.join(PENDING).join(INTENT)).unwrap();
             let intent = std::str::from_utf8(&intent).unwrap();
             assert!(intent.contains(id.as_str()));
@@ -351,13 +366,25 @@ mod tests {
         for step in 1..=5 {
             let (_temp, secrets, id) = fixture();
             INTERRUPT_AFTER.set(Some(step));
-            assert!(secrets.remove(&id, true).is_err());
+            assert!(
+                secrets
+                    .remove(&id, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("secrets rm write is pending")
+            );
             assert!(secrets.get(&id).is_err()); // recovery removes the entry
             assert!(!pending(&secrets).unwrap());
             assert!(secrets.read_index("index.toml").unwrap().is_empty());
 
             INTERRUPT_AFTER.set(Some(step));
-            assert!(secrets.undo(&id, true).is_err());
+            assert!(
+                secrets
+                    .undo(&id, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("secrets undo write is pending")
+            );
             let (kind, value) = secrets.get(&id).unwrap();
             assert_eq!(kind, Kind::Value);
             assert_eq!(value, OLD);

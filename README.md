@@ -43,7 +43,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 ## Diagnostics
 
-`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. These commands report diagnostics. While inspecting secrets, `status` and `doctor` also finish an interrupted secrets write under the store lock. Review any suggested repair command before running it.
+`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. These commands report diagnostics. While inspecting secrets, `status` and `doctor` also finish an interrupted secrets write under the store lock. Both commands report when they complete a pending secrets write. Review any suggested repair command before running it.
 
 ## Secrets
 

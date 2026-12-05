@@ -371,6 +371,9 @@ pub(super) fn show_health(report: &mut suite_cli::output::Report, health: &suite
         ),
         "value",
     );
+    if health.recovered {
+        report.note("Completed a pending secrets write.", "value");
+    }
     for finding in &health.findings {
         report.note(&format!("{}  {}", finding.code, finding.detail), "value");
         report.note(&finding.repair, "hint");

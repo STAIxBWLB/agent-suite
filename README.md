@@ -22,6 +22,7 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite secrets` | Store run-time credentials and pass them to commands. |
 | `asuite structure check` | Check Git-tracked file sizes and growth against the project budget. |
 | `asuite service` | Preview or apply the user service that keeps declared services running. |
+| `asuite adopt` | Preview migration from the dotfiles tool store. Use `--apply` to copy versions and repoint launchers. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 

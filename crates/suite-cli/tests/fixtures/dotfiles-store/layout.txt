@@ -1,0 +1,30 @@
+// Family tools (#319, #335, #318, #356, #477): ahub, amem, vmem, acon, ares and arev install side by side, one npm prefix per
+// version under ~/.local/share/dotfiles/tools/<id>/<version>/. The `current` link names the active
+// version and `previous` the one before it; ~/.local/bin/<bin> points through `current`. Switching
+// `current` is one rename: new sessions start the new version and running ones keep their files.
+	return filepath.Join(e.opts.HomeDir, ".local", "share", "dotfiles", "tools")
+}
+
+func (e *Engine) familyLink(t FamilyTool) string {
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	}
+	var pkg struct{ Name, Version string }
+	if err := json.Unmarshal(data, &pkg); err != nil || pkg.Name != t.Package || pkg.Version != version {
+		return fmt.Errorf("package.json does not name %s@%s", t.Package, version)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bin", t.Binary)); err != nil {
+		return fmt.Errorf("bin/%s missing", t.Binary)
+	}
+	return nil
+}
+
+func readVersionLink(link string) string {
+	v, err := os.Readlink(link)
+	if err != nil || !stableVersion.MatchString(v) {
+		return ""
+	}
+	return v
+}

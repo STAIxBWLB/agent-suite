@@ -3,6 +3,7 @@
 use serde::Serialize;
 pub use suite_catalog::Result;
 
+pub mod adopt;
 pub mod doctor;
 pub mod launchd;
 pub mod ps;

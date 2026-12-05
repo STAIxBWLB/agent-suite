@@ -12,6 +12,7 @@ scripts/check-vendor.sh
 scripts/check-vendor-tamper.sh
 scripts/check-transcripts.sh
 scripts/check-vendor-mcp-stdio.sh
+(cd crates/suite-cli/tests/fixtures/dotfiles-store && shasum -a 256 -c SHA256SUMS)
 (
   cd contracts/structure
   find upstream -type f | LC_ALL=C sort > "$scratch/structure-files"

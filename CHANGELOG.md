@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hide known home paths in empty-host URLs and redact quoted or escaped host options in `asuite ps`.
+
 - Sync Kiro CLI MCP entries using the agent-hosts v0.7.0 contract.
 
 - Use catalog pins as minimum versions. Implicit install and update follow registry releases, and list shows holds against the resolved target.

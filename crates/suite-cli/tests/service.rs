@@ -33,6 +33,7 @@ impl Home {
             include_str!("../../../catalog/v1.toml"),
         )
         .unwrap();
+        executable(&root.join("suite/bin/asuite"), "#!/bin/sh\nexit 0\n");
         let home = Self { _temp: temp, root };
         home.fakes(false);
         home
@@ -67,6 +68,7 @@ echo "systemctl $*" >> '{calls}'
 case "$2" in
   enable) printf '%s' '{unit}' > '{state}' ;;
   disable) {fail}; rm -f '{state}' ;;
+  restart) {fail} ;;
   show) if [ -e '{state}' ]; then echo LoadState=loaded; echo "FragmentPath=$(cat '{state}')"; else echo LoadState=not-found; echo FragmentPath=; fi ;;
 esac
 exit 0
@@ -359,6 +361,51 @@ fn disable_keeps_unit_and_receipt_when_unload_fails() {
     );
     assert!(home.unit().exists());
     assert!(fs::read_dir(home.suite().join("receipts")).unwrap().count() > 0);
+}
+
+#[test]
+fn a_failed_reload_stays_pending_and_a_retry_completes_it() {
+    let home = Home::new();
+    home.ok(&["service", "enable", "--apply", "--json"]);
+    home.fakes(true);
+    let changed = format!(
+        "{}:/opt/runtime/bin:/usr/bin:/bin",
+        home.root.join("fake-bin").display()
+    );
+    let enable = || {
+        home.command()
+            .env("PATH", &changed)
+            .args(["service", "enable", "--apply", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = enable();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("retry enable"));
+    home.fakes(false);
+    let before = home.calls().len();
+    let out = enable();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let retry = home.calls()[before..].to_owned();
+    if cfg!(target_os = "macos") {
+        assert!(retry.contains("launchctl bootout gui/"), "{retry}");
+    } else {
+        assert!(retry.contains("systemctl --user restart"), "{retry}");
+    }
+}
+
+#[test]
+fn enable_requires_the_stable_launcher() {
+    let home = Home::new();
+    fs::remove_file(home.suite().join("bin/asuite")).unwrap();
+    let out = home.run(&["service", "enable", "--apply"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stable launcher"));
+    assert!(!home.unit().exists());
 }
 
 #[test]

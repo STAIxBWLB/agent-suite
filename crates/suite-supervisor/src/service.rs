@@ -272,15 +272,19 @@ impl Manager {
             Self::Launchd if stderr.contains("Could not find service") => Probe::Absent,
             Self::Launchd => Probe::Unknown,
             Self::Systemd if !output.status.success() => Probe::Unknown,
-            Self::Systemd => match field("LoadState=").as_deref() {
-                Some("not-found") => Probe::Absent,
-                Some("loaded") => Probe::Loaded(
-                    field("FragmentPath=")
-                        .filter(|path| !path.is_empty())
-                        .map(PathBuf::from),
-                ),
-                _ => Probe::Unknown,
-            },
+            // Any named fragment counts, whatever its load state, so a
+            // foreign unit that failed to load is still recognised.
+            Self::Systemd => {
+                let fragment = field("FragmentPath=")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
+                match (field("LoadState=").as_deref(), fragment) {
+                    (_, Some(path)) => Probe::Loaded(Some(path)),
+                    (Some("not-found"), None) => Probe::Absent,
+                    (Some("loaded"), None) => Probe::Loaded(None),
+                    _ => Probe::Unknown,
+                }
+            }
         }
     }
 }
@@ -532,12 +536,17 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     } else {
         "replace"
     };
+    // A pending transition means an earlier enable did not finish reloading.
+    let stale = current != after
+        || existing
+            .as_ref()
+            .is_some_and(|record| record.pending.is_some());
     // A loaded job keeps its old definition until the manager reloads it.
     let commands = match (manager, loaded) {
         (_, false) => manager.load(&unit),
-        (Manager::Launchd, true) if current == after => Vec::new(),
+        (Manager::Launchd, true) if !stale => Vec::new(),
         (Manager::Launchd, true) => [manager.unload(), manager.load(&unit)].concat(),
-        (Manager::Systemd, true) if current == after => manager.load(&unit),
+        (Manager::Systemd, true) if !stale => manager.load(&unit),
         (Manager::Systemd, true) => [manager.load(&unit), vec![manager.restart()]].concat(),
     };
     let mut plan = Plan {
@@ -552,6 +561,16 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     };
     if !apply {
         return Ok(plan);
+    }
+    let launcher = paths.suite_home.join("bin/asuite");
+    if !fs::metadata(&launcher)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+    {
+        return Err(format!(
+            "{}: the stable launcher the unit runs is missing or not executable; install asuite into this suite home, then retry",
+            launcher.display()
+        )
+        .into());
     }
     // The receipt keeps the first before image across re-enables. It is
     // published with a pending transition first, so an interrupted write
@@ -572,10 +591,13 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     };
     let written = receipt::write_receipt(&receipt_file, &receipt_image, Some(&record))?;
     publish(&unit, &current, &after)?;
+    fs::create_dir_all(paths.suite_home.join("logs"))?;
+    // The transition stays pending until the manager has the new job, so a
+    // retry reloads it again.
+    run_commands(&plan.commands)
+        .map_err(|error| format!("{error}; the unit was written, retry enable to reload it"))?;
     record.pending = None;
     receipt::write_receipt(&receipt_file, &written, Some(&record))?;
-    fs::create_dir_all(paths.suite_home.join("logs"))?;
-    run_commands(&plan.commands)?;
     plan.applied = true;
     Ok(plan)
 }

@@ -1127,3 +1127,47 @@ fn status_and_doctor_show_when_they_complete_a_pending_write() {
         home.assert_no_leak();
     }
 }
+
+#[test]
+fn doctor_reports_leftovers_alongside_other_findings_only_under_a_safe_root() {
+    for (unsafe_path, expected) in [
+        ("store", "secrets-mode"),
+        ("prev.toml", "secrets-mode"),
+        (".pending-write", "secrets-recovery"),
+        ("", "secrets-mode"),
+    ] {
+        let mut home = Home::new();
+        seed(&mut home);
+        let leftover = home.secrets().join(".generation-123-4");
+        fs::create_dir(&leftover).unwrap();
+        fs::set_permissions(&leftover, fs::Permissions::from_mode(0o700)).unwrap();
+        let problem = home.secrets().join(unsafe_path);
+        match unsafe_path {
+            "prev.toml" => {
+                fs::write(&problem, "").unwrap();
+                fs::set_permissions(&problem, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            ".pending-write" => {
+                fs::create_dir(&problem).unwrap();
+                fs::set_permissions(&problem, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            _ => fs::set_permissions(&problem, fs::Permissions::from_mode(0o755)).unwrap(),
+        }
+        let report: serde_json::Value =
+            serde_json::from_str(&home.ok(&["doctor", "--json"], b"")).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|row| row["code"] == expected),
+            "{unsafe_path}: {report}"
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .any(|row| row["code"] == "secrets-generation-leftover"),
+            !unsafe_path.is_empty(),
+            "{unsafe_path}: {report}"
+        );
+        assert!(leftover.is_dir());
+        home.assert_no_leak();
+    }
+}

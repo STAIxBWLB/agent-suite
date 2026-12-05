@@ -416,24 +416,26 @@ impl Secrets {
     /// Modes, symlinks, index drift, expiry and unclassifiable files.
     pub fn doctor(&self) -> Result<Health> {
         let mut findings = Vec::new();
-        // Children of a refused root are never inspected: that would traverse it.
-        for directory in [
-            self.root.clone(),
-            self.root.join("store"),
-            self.root.join("prev"),
-        ] {
-            match inspect_private(&directory, true, self.quarantine_parent()) {
-                Err(finding) if finding.code != "missing" => {
-                    findings.push(finding);
-                    if directory == self.root {
-                        break;
-                    }
-                }
-                _ => {}
+        // A refused root must never be traversed, including for leftovers.
+        if let Err(finding) = inspect_private(&self.root, true, self.quarantine_parent())
+            && finding.code != "missing"
+        {
+            return Ok(Health {
+                entries: 0,
+                recovered: false,
+                findings: vec![finding],
+            });
+        }
+        for name in ["store", "prev"] {
+            if let Err(finding) =
+                inspect_private(&self.root.join(name), true, self.quarantine_parent())
+                && finding.code != "missing"
+            {
+                findings.push(finding);
             }
         }
         if !findings.is_empty() {
-            // Nothing below a refused directory is read.
+            findings.extend(self.generation_leftovers()?);
             return Ok(Health {
                 entries: 0,
                 recovered: false,
@@ -454,6 +456,7 @@ impl Secrets {
                         shell_quote(&pending.join("intent.json"))
                     ),
                 });
+                findings.extend(self.generation_leftovers()?);
                 return Ok(Health {
                     entries: 0,
                     recovered: false,
@@ -467,14 +470,15 @@ impl Secrets {
                 findings.push(finding);
             }
         }
-        if !findings.is_empty() {
+        let indexes_safe = findings.is_empty();
+        findings.extend(self.generation_leftovers()?);
+        if !indexes_safe {
             return Ok(Health {
                 entries: 0,
                 recovered,
                 findings,
             });
         }
-        findings.extend(self.generation_leftovers()?);
         let index = self.read_index("index.toml")?;
         let (files, unsafe_entries) = self.walk_store()?;
         // An entry below a directory that was not read is not known to be missing.

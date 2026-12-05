@@ -4,6 +4,15 @@ use std::path::{Path, PathBuf};
 
 pub const UNIT: &str = "agent-suite.service";
 
+/// The root of the symlink guard: an absolute `XDG_CONFIG_HOME`, or the
+/// user home when it is unset (so `~/.config` itself is checked).
+pub fn guard_root(user_home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| user_home.to_path_buf())
+}
+
 /// `$XDG_CONFIG_HOME`, defaulting to `~/.config` as the user manager does.
 pub fn config_home(user_home: &Path) -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -28,7 +37,15 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
                 .map_or(target.clone(), |parent| parent.join(&target))
         };
         let target = normalize(&target);
-        target == normalize(unit) || (!exact && target.file_name() == unit.file_name())
+        if target == normalize(unit) || (!exact && target.file_name() == unit.file_name()) {
+            return true;
+        }
+        // Follow the whole chain, as systemd does.
+        !exact
+            && std::fs::canonicalize(link)
+                .ok()
+                .zip(std::fs::canonicalize(unit).ok())
+                .is_some_and(|(left, right)| left == right)
     })
 }
 
@@ -184,5 +201,25 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::os::unix::fs::symlink(&unit, deep.join("backup.service")).unwrap();
         assert_eq!(foreign_links(&unit).unwrap().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    #[test]
+    fn an_alias_chain_through_another_directory_is_foreign() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let units = root.join("units");
+        std::fs::create_dir(&units).unwrap();
+        let unit = units.join(UNIT);
+        std::fs::write(&unit, "x").unwrap();
+        let outside = root.join("outside.service");
+        std::os::unix::fs::symlink(&unit, &outside).unwrap();
+        let local = units.join("local.service");
+        std::os::unix::fs::symlink(&outside, &local).unwrap();
+        assert_eq!(foreign_links(&unit).unwrap(), [local]);
     }
 }

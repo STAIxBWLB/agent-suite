@@ -207,7 +207,7 @@ impl Manager {
     pub fn unit_root(self, user_home: &Path) -> PathBuf {
         match self {
             Self::Launchd => user_home.to_path_buf(),
-            Self::Systemd => systemd::config_home(user_home),
+            Self::Systemd => systemd::guard_root(user_home),
         }
     }
 
@@ -571,6 +571,21 @@ fn publish(unit: &Path, root: &Path, expected: &Image, image: &Image) -> Result<
     written
 }
 
+/// `default.target.wants` must be a real directory or absent, or systemctl
+/// would create the install link elsewhere.
+fn check_install_directory(link: &Path) -> Result<()> {
+    let Some(directory) = link.parent() else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if !metadata.file_type().is_dir() => Err(refuse(
+            directory,
+            "is not a real directory; replace it with a plain directory, then retry",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Run the manager commands of an enable. On systemd, the label's source is
 /// confirmed after `daemon-reload` and before any command that starts or
 /// restarts the job.
@@ -632,6 +647,11 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
                 &unit,
                 "exists and was not written by asuite service enable; disable and move it aside, then retry",
             ));
+        }
+        None if manager == Manager::Systemd
+            && check_install_directory(&systemd::install_link(&unit)).is_err() =>
+        {
+            check_install_directory(&systemd::install_link(&unit))?;
         }
         // An install link that predates the first enable is not asuite's,
         // and disable would remove it.
@@ -778,6 +798,7 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
     }
     if manager == Manager::Systemd {
         let own = systemd::install_link(&unit);
+        check_install_directory(&own)?;
         if fs::symlink_metadata(&own).is_ok() && !systemd::points_at(&own, &unit, true) {
             return Err(refuse(
                 &own,

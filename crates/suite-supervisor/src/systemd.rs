@@ -46,7 +46,8 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
         }
         // systemd also matches the basename of the fully chased destination,
         // even when that destination does not exist.
-        let chased_name = chase(link).is_some_and(|path| path.file_name() == unit.file_name());
+        // A chain that cannot be followed is treated as reaching the unit.
+        let chased_name = chase(link).is_none_or(|path| path.file_name() == unit.file_name());
         resolved
             || chased_name
             || normalize(&target) == normalize(unit)
@@ -55,18 +56,25 @@ pub fn points_at(link: &Path, unit: &Path, exact: bool) -> bool {
 }
 
 /// Follow a link chain hop by hop, like systemd's `CHASE_NONEXISTENT`: the
-/// result is the last path reached, which need not exist.
+/// result is the last path reached, which need not exist. Each hop resolves
+/// its directory physically (symlinks before `..`). `None` when a hop's
+/// directory cannot be resolved or the chain is too long.
 fn chase(link: &Path) -> Option<PathBuf> {
     let mut path = link.to_path_buf();
     for _ in 0..32 {
         let Ok(target) = std::fs::read_link(&path) else {
             return Some(path);
         };
-        path = normalize(&if target.is_absolute() {
+        let joined = if target.is_absolute() {
             target
         } else {
             path.parent()?.join(target)
-        });
+        };
+        path = match joined.file_name() {
+            Some(name) => std::fs::canonicalize(joined.parent()?).ok()?.join(name),
+            // Ends in `..` or `.`: the whole path is a directory.
+            None => std::fs::canonicalize(&joined).ok()?,
+        };
     }
     None
 }
@@ -280,6 +288,17 @@ mod chain_tests {
         let hop = root.join("hop.service");
         std::os::unix::fs::symlink(root.join("gone").join(UNIT), &hop).unwrap();
         std::os::unix::fs::symlink(&hop, &dangling).unwrap();
-        assert_eq!(foreign_links(&unit).unwrap(), [chased, dangling, local]);
+        assert_eq!(
+            foreign_links(&unit).unwrap(),
+            [chased.clone(), dangling.clone(), local.clone()]
+        );
+        // A directory symlink followed by `..` is resolved physically.
+        let deep = root.join("deep/inner");
+        std::fs::create_dir_all(&deep).unwrap();
+        let jump = units.join("jump");
+        std::os::unix::fs::symlink(&deep, &jump).unwrap();
+        let physical = units.join("physical.service");
+        std::os::unix::fs::symlink(format!("jump/../{UNIT}"), &physical).unwrap();
+        assert!(foreign_links(&unit).unwrap().contains(&physical));
     }
 }

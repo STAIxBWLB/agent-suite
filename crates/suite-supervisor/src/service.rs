@@ -613,7 +613,7 @@ fn check_active(unit: &Path) -> Result<()> {
         .map_err(|error| format!("{} could not start: {error}; check PATH", command[0]))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let state = text.trim().trim_start_matches("ActiveState=");
-    if output.status.success() && matches!(state, "active" | "reloading" | "activating") {
+    if output.status.success() && matches!(state, "active" | "reloading") {
         return Ok(());
     }
     Err(refuse(
@@ -767,7 +767,7 @@ pub fn enable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan> 
     }
     let probe = manager.probe();
     check_manager(&probe, &unit)?;
-    if existing.is_none() && probe == Probe::Unknown && apply {
+    if probe == Probe::Unknown && apply {
         return Err(refuse(
             &unit,
             "the service manager could not be asked whether this label is loaded; check that it runs, then retry",
@@ -943,10 +943,12 @@ pub fn disable(paths: &Paths<'_>, manager: Manager, apply: bool) -> Result<Plan>
         .is_some_and(|pending| pending.kind == Operation::Undo)
         && current == existing.before
     {
-        run_commands(reload).map_err(|error| {
+        let reload = reload.to_vec();
+        run_commands(&reload).map_err(|error| {
             format!("{error}; the unit was removed and its receipt kept, retry disable")
         })?;
         receipt::write_receipt(&receipt_file, &receipt_image, None)?;
+        plan.commands = reload;
         plan.applied = true;
         return Ok(plan);
     }

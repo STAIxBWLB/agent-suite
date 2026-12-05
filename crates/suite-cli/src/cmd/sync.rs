@@ -3,6 +3,7 @@ use clap::Args;
 use semver::Version;
 use serde::Serialize;
 use serde_json::Value;
+use staix_cli_output::Role;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -948,7 +949,7 @@ fn print_actions(
             // Nothing to list: one line for the host.
             let mut line = vec![host.to_owned()];
             line.extend(detail);
-            report.line(&line.join("  "));
+            report.line(&line.join("  "))?;
             continue;
         }
         report.section(host, Some(&detail.join(", ")));
@@ -961,11 +962,11 @@ fn print_actions(
                 text.push_str(&format!(" {}", tilde(file, home)));
             }
             let role = if action.change == "unchanged" {
-                "hint"
+                Role::Hint
             } else {
-                "value"
+                Role::Value
             };
-            report.note(&text, role);
+            report.note(&text, Some(role));
         }
     }
 
@@ -1024,7 +1025,7 @@ fn print_actions(
                     }
                     _ => group.text.to_owned(),
                 };
-                report.note(&reason, "hint");
+                report.note(&reason, Some(Role::Hint));
             }
             for (action, path) in group.members {
                 let path = action
@@ -1036,7 +1037,7 @@ fn print_actions(
                 if let Some(path) = path {
                     line.push_str(&format!("  {path}"));
                 }
-                report.note(&line, "value");
+                report.note(&line, Some(Role::Value));
             }
         }
     }
@@ -1093,7 +1094,7 @@ fn print_actions(
         summary.push_str(" Rerun with --apply to write.");
     }
     report.section("Summary", None);
-    report.note(&summary, "value");
+    report.note(&summary, Some(Role::Value));
     print_report(&report, color)
 }
 

@@ -62,7 +62,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         let (mut report, color) = report();
         for block in blocks {
             report.section(&block.tool, None);
-            report.line(&block.text);
+            report.line(&block.text)?;
         }
         print_report(&report, color)?;
     }

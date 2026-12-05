@@ -18,6 +18,7 @@ mod sync;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use semver::Version;
 use serde::Serialize;
+use staix_cli_output::{MarkerName, Report, ReportOptions, Role};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -35,7 +36,7 @@ use suite_catalog::{
     release,
     store::Store,
 };
-use suite_cli::output::{self, Report, ReportOptions};
+use suite_cli::output;
 
 #[derive(Parser)]
 #[command(
@@ -736,7 +737,7 @@ fn list(context: &Context, json: bool) -> Result<()> {
                 latest,
                 disposition
             ),
-            "value",
+            Some(Role::Value),
         );
         if let (Some(cause), Some(minimum)) = (&tool.registry_fallback_cause, &tool.pin) {
             show_registry_fallback(&mut report, &tool.id, minimum, cause);
@@ -793,11 +794,11 @@ fn show_plan(
     }
     let (mut report, color) = report();
     if selection.is_empty() {
-        report.line("No activation changes.");
+        report.line("No activation changes.")?;
     } else {
         report.section("Planned activation", None);
         for (id, version) in selection {
-            report.note(&format!("{id} {version}"), "value");
+            report.note(&format!("{id} {version}"), Some(Role::Value));
         }
     }
     show_holds(&mut report, &held, adopt, true);
@@ -834,7 +835,7 @@ fn show_activation(
     }
     let (mut report, color) = report();
     if result.changes.is_empty() {
-        report.line("No activation changes.");
+        report.line("No activation changes.")?;
     } else {
         report.section("Active versions", None);
     }
@@ -846,7 +847,7 @@ fn show_activation(
                 change.current,
                 version_text(change.previous.as_ref())
             ),
-            "value",
+            Some(Role::Value),
         );
     }
     if !result.live_older.is_empty() {
@@ -854,11 +855,15 @@ fn show_activation(
         show_processes(&mut report, &result.live_older);
     }
     for path in &result.preserved_links {
-        report.bullet("warn", &format!("kept existing {}", path.display()), false);
+        report.bullet(
+            MarkerName::Warn,
+            &format!("kept existing {}", path.display()),
+            false,
+        );
     }
     show_compatibility(&mut report, &result.compatibility);
     for warning in console_warnings {
-        report.bullet("warn", warning, false);
+        report.bullet(MarkerName::Warn, warning, false);
     }
     show_inspection_warning(&mut report, result.inspection_warning.as_deref());
     show_holds(&mut report, &held, adopt, false);
@@ -875,7 +880,7 @@ fn show_holds(report: &mut Report, held: &[&Hold], adopt: bool, dry_run: bool) {
                 "{} held at {}: target {} would downgrade",
                 hold.id, hold.current, hold.candidate
             ),
-            "value",
+            Some(Role::Value),
         );
         if adopt && dry_run {
             report.next(&format!(
@@ -894,7 +899,7 @@ fn show_holds(report: &mut Report, held: &[&Hold], adopt: bool, dry_run: bool) {
 fn show_registry_fallback(report: &mut Report, id: &str, minimum: &Version, cause: &str) {
     report.note(
         &format!("{id}: registry lookup failed ({cause}); using catalog minimum {minimum}"),
-        "hint",
+        Some(Role::Hint),
     );
 }
 
@@ -904,10 +909,13 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
         return write_json(&result);
     }
     let (mut report, color) = report();
-    report.note(&format!("Inspected UID {}", result.inspected_uid), "hint");
+    report.note(
+        &format!("Inspected UID {}", result.inspected_uid),
+        Some(Role::Hint),
+    );
     for pid in &result.permission_denied_pids {
         report.bullet(
-            "warn",
+            MarkerName::Warn,
             &format!("Skipped PID {pid}: permission denied"),
             false,
         );
@@ -919,7 +927,10 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
     };
     report.section(label, Some(&versions.len().to_string()));
     for version in versions {
-        report.note(&format!("{} {}", version.id, version.version), "value");
+        report.note(
+            &format!("{} {}", version.id, version.version),
+            Some(Role::Value),
+        );
     }
     if !result.kept.is_empty() {
         report.section("Kept", Some(&result.kept.len().to_string()));
@@ -941,7 +952,7 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
                     entry.version.version,
                     reasons.join(", ")
                 ),
-                "hint",
+                Some(Role::Hint),
             );
         }
     }
@@ -951,7 +962,7 @@ fn gc_command(context: &Context, options: Options) -> Result<()> {
 fn show_inspection_warning(report: &mut Report, warning: Option<&str>) {
     if let Some(warning) = warning {
         report.bullet(
-            "warn",
+            MarkerName::Warn,
             &format!("Process inspection incomplete: {warning}"),
             false,
         );
@@ -962,7 +973,7 @@ fn show_processes(report: &mut Report, processes: &[LiveProcess]) {
     for process in processes {
         report.note(
             &format!("{} {} PID {}", process.id, process.version, process.pid),
-            "hint",
+            Some(Role::Hint),
         );
     }
 }
@@ -974,9 +985,9 @@ fn show_compatibility(report: &mut Report, entries: &[Compatibility]) {
     report.section("Compatibility", None);
     for rule in entries {
         let (marker, label) = match rule.state {
-            State::Compatible => ("ok", "compatible"),
-            State::Incompatible => ("fail", "incompatible"),
-            State::Unknown => ("unknown", "unknown"),
+            State::Compatible => (MarkerName::Ok, "compatible"),
+            State::Incompatible => (MarkerName::Fail, "incompatible"),
+            State::Unknown => (MarkerName::Unknown, "unknown"),
         };
         report.bullet(marker, &format!("{label}: {}", rule.detail), false);
     }
@@ -990,25 +1001,13 @@ pub(crate) fn write_json(value: &impl Serialize) -> Result<()> {
 }
 
 pub(crate) fn report() -> (Report, bool) {
-    let tty = io::stdout().is_terminal();
-    let variables = |key: &str| env::var(key).ok();
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .into_iter()
-        .filter_map(variables)
-        .find(|value| !value.is_empty())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let ascii = !locale.contains("utf-8") && !locale.contains("utf8");
-    let width = variables("COLUMNS")
-        .and_then(|value| value.parse().ok())
-        .filter(|value| *value > 0);
-    let color = output::resolve_color(None, "asuite", tty, variables).unwrap_or(false);
+    let (width, ascii, color) = output::stream_format(io::stdout().is_terminal());
     (Report::new(width, ascii, ReportOptions::default()), color)
 }
 
 pub(crate) fn print_report(report: &Report, color: bool) -> Result<()> {
     let mut output = io::stdout().lock();
-    for line in report.render(color) {
+    for line in report.render(color)? {
         writeln!(output, "{line}")?;
     }
     Ok(())

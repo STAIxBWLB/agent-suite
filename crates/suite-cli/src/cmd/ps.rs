@@ -1,4 +1,5 @@
 use super::{Context, print_report, report, status::Paths, write_json};
+use staix_cli_output::Role;
 use suite_catalog::Result;
 
 pub(super) fn run(context: &Context, json: bool) -> Result<()> {
@@ -25,12 +26,12 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                     process.command,
                     process.sockets_or_ports.join(", ")
                 ),
-                "value",
+                Some(Role::Value),
             );
         }
     }
     for warning in result.warnings {
-        human.note(&warning, "hint");
+        human.note(&warning, Some(Role::Hint));
     }
     print_report(&human, color)
 }

@@ -20,6 +20,11 @@ for package in packages.values():
         continue
     for dependency in package["dependencies"]:
         target = dependency["name"]
+        if target == "staix-cli-output" and (
+            source != "suite-cli"
+            or dependency.get("source") != "git+https://github.com/STAIxBWLB/cli-output.git?tag=v0.1.5"
+        ):
+            sys.exit("Only suite-cli may use staix-cli-output, pinned to git tag v0.1.5")
         if source == "suite-shim" and target not in {"libc", "serde", "serde_json", "tempfile"}:
             sys.exit(f"Forbidden shim dependency: {target}")
         if (target in allowed or dependency.get("path") is not None) and target not in allowed[source]:

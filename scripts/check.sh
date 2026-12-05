@@ -13,12 +13,6 @@ scripts/check-vendor-tamper.sh
 scripts/check-transcripts.sh
 scripts/check-vendor-mcp-stdio.sh
 (
-  cd contracts/cli-output
-  find fixtures tokens -type f | LC_ALL=C sort > "$scratch/files"
-  cut -d ' ' -f 3- SHA256SUMS | LC_ALL=C sort | diff - "$scratch/files"
-  shasum -a 256 -c SHA256SUMS
-)
-(
   cd contracts/structure
   find upstream -type f | LC_ALL=C sort > "$scratch/structure-files"
   cut -d ' ' -f 3- SHA256SUMS | LC_ALL=C sort | diff - "$scratch/structure-files"

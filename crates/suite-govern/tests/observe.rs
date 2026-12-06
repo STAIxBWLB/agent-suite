@@ -168,7 +168,7 @@ fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
     append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
     append(
         &wire,
-        json!({"type":"usage.record","time":at,"usageScope":"turn","usage":{
+        json!({"type":"usage.record","agentId":"fixture-agent","time":at,"usageScope":"turn","usage":{
             "inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20
         }}),
     );

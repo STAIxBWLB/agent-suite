@@ -219,10 +219,7 @@ pub(super) fn line(
             .insert(
                 db,
                 source,
-                &digest(&[
-                    source.path.as_os_str().as_encoded_bytes(),
-                    &offset.to_le_bytes(),
-                ]),
+                &digest(&[text(&row["agentId"])?.as_bytes(), &offset.to_le_bytes()]),
                 source.session.as_deref().unwrap_or(&source.label),
             )?
         }

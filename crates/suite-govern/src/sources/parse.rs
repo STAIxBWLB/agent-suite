@@ -131,7 +131,13 @@ pub(super) fn line(
                 };
             }
             let message = &row["message"];
-            if message["model"] == "<synthetic>" {
+            // The transcript can contain several streaming rows for one message.
+            if message["model"] == "<synthetic>"
+                || message["stop_reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+            {
                 return Ok(0);
             }
             let usage = &message["usage"];
@@ -271,10 +277,8 @@ pub(super) fn snapshot(db: &Connection, source: &Source, bytes: &[u8]) -> ReadRe
                 .map_err(|_| WRITE)?;
             match source.kind {
                 Kind::ClaudeQuota => {
-                    let limits = row["rate_limits"]
-                        .as_object()
-                        .filter(|values| !values.is_empty())
-                        .ok_or(SHAPE)?;
+                    let at = integer(&row["at"])?;
+                    let limits = row["rate_limits"].as_object().ok_or(SHAPE)?;
                     for (key, value) in limits {
                         let (id, hours) = match key.as_str() {
                             "five_hour" => ("5h", 5),
@@ -285,8 +289,8 @@ pub(super) fn snapshot(db: &Connection, source: &Source, bytes: &[u8]) -> ReadRe
                             db,
                             source,
                             id,
-                            integer(&row["at"])?,
-                            integer(&value["resets_at"])?
+                            at,
+                            optional_count(value, "resets_at")?
                                 .checked_mul(1000)
                                 .ok_or(SHAPE)?,
                             hours * 3_600_000,

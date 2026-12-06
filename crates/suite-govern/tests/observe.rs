@@ -14,7 +14,7 @@ fn claude(id: usize, context: u32, cost: f64, private: &str) -> Value {
         "type": "assistant", "sessionId": "private@example.invalid",
         "cwd": private, "timestamp": format!("2026-12-06T00:{:02}:{:02}Z", id / 60,id % 60),
         "costUSD": cost, "message": {
-            "id": format!("id-{id}"), "content": "private message", "usage": {
+            "id": format!("id-{id}"), "stop_reason": "end_turn", "content": "private message", "usage": {
                 "input_tokens": context, "output_tokens": 10, "cache_read_input_tokens": 0
             }
         }
@@ -107,6 +107,62 @@ fn headline_shares_are_incremental_and_private() {
             home.to_str().unwrap(),
         ] {
             assert!(!output.contains(private));
+        }
+    }
+}
+
+#[test]
+fn claude_counts_completed_usage_after_a_partial_collection() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let transcript = home.join("transcript.jsonl");
+    let sources = Sources::parse(&source("claude-transcript", "study", &transcript)).unwrap();
+    let mut partial = claude(0, 1, 1.0, "fixture");
+    partial["message"]["stop_reason"] = Value::Null;
+    partial["message"]["usage"]["output_tokens"] = json!(2);
+    append(&transcript, partial);
+    let first = collect(home, &sources).unwrap();
+    assert_eq!(first.sources[0].state, "ok");
+    assert_eq!(first.added_calls, 0);
+
+    append(&transcript, claude(0, 100, 5.0, "fixture"));
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 0);
+    let ledger = Ledger::open(home).unwrap();
+    let report = serde_json::to_value(report(&ledger, None).unwrap()).unwrap();
+    assert_eq!(report["tools"]["claude"]["input"], 100);
+    assert_eq!(report["tools"]["claude"]["output"], 10);
+}
+
+#[test]
+fn claude_quota_accepts_omitted_windows_and_resets() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let tee = home.join("quota.json");
+    let sources = Sources::parse(&source("claude-quota", "claude-tee", &tee)).unwrap();
+    let now = parse_date("2026-12-06").unwrap();
+    let ledger = Ledger::open(home).unwrap();
+    for limits in [json!({"seven_day": {"used_percentage": 25}}), json!({})] {
+        fs::write(
+            &tee,
+            json!({"at": 1796515200000_i64, "rate_limits": limits}).to_string(),
+        )
+        .unwrap();
+        let collected = collect(home, &sources).unwrap();
+        assert_eq!(collected.sources[0].state, "ok");
+        let snapshot = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+        let quota = snapshot["quota"].as_array().unwrap();
+        if limits.as_object().unwrap().is_empty() {
+            assert!(quota.is_empty());
+        } else {
+            assert_eq!(
+                quota.as_slice(),
+                &[json!({
+                    "tool": "claude", "account": "default", "source": "claude-tee",
+                    "window": "week", "used": 0.25, "reset_ms": null, "pace": null,
+                    "exhaustion_ms": null
+                })]
+            );
         }
     }
 }

@@ -37,7 +37,7 @@ fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
     fs::write(
         &transcript,
         concat!(
-            r#"{"type":"assistant","sessionId":"fixture@example.invalid","timestamp":"2026-12-06T00:00:00Z","message":{"id":"one","usage":{"input_tokens":42,"output_tokens":1}}}"#,
+            r#"{"type":"assistant","sessionId":"fixture@example.invalid","timestamp":"2026-12-06T00:00:00Z","message":{"id":"one","stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":1}}}"#,
             "\n"
         ),
     ).unwrap();

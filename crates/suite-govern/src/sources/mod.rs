@@ -87,6 +87,8 @@ struct Source {
     model_usd_per_million: BTreeMap<String, [f64; 4]>,
     #[serde(skip)]
     session: Option<String>,
+    #[serde(skip)]
+    wire_stream: Option<String>,
 }
 
 impl Source {

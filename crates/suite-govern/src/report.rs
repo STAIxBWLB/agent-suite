@@ -10,7 +10,7 @@ struct Quota {
     source: String,
     window: String,
     used: f64,
-    reset_ms: i64,
+    reset_ms: Option<i64>,
     pace: Option<f64>,
     exhaustion_ms: Option<i64>,
 }
@@ -68,21 +68,21 @@ pub fn status(ledger: &Ledger, now: SystemTime) -> Result<Status, GovernError> {
     let db = &ledger.0;
     let quota = query(
         db,
-        "SELECT tool,account,key,window,used,reset,duration,at FROM quota
-         JOIN source USING(key) WHERE state='ok' AND reset>?1 ORDER BY tool,account,window,key",
+        "SELECT tool,account,key,window,used,NULLIF(reset,0),duration,at FROM quota
+         JOIN source USING(key) WHERE state='ok' AND (reset=0 OR reset>?1) ORDER BY tool,account,window,key",
         [now],
         |r| {
             let used: f64 = r.get(4)?;
-            let reset: i64 = r.get(5)?;
+            let reset: Option<i64> = r.get(5)?;
             let duration: i64 = r.get(6)?;
             let observed: i64 = r.get(7)?;
-            let start = reset - duration;
-            let elapsed = observed - start;
-            let pace = (elapsed > 0 && observed <= now && observed <= reset)
-                .then(|| used * duration as f64 / elapsed as f64);
-            let exhaustion = pace
-                .filter(|pace| *pace >= 1.0)
-                .map(|pace| start + (duration as f64 / pace) as i64);
+            let pace = reset.and_then(|reset| {
+                let elapsed = observed - (reset - duration);
+                (elapsed > 0 && observed <= now && observed <= reset)
+                    .then(|| used * duration as f64 / elapsed as f64)
+            });
+            let exhaustion = reset.zip(pace.filter(|pace| *pace >= 1.0))
+                .map(|(reset, pace)| reset - duration + (duration as f64 / pace) as i64);
             Ok(Quota {
                 tool: r.get(0)?,
                 account: r.get(1)?,
@@ -144,7 +144,7 @@ impl Status {
                 q.window,
                 q.used * 100.0,
                 display(q.pace),
-                q.reset_ms,
+                display(q.reset_ms),
                 display(q.exhaustion_ms)
             );
         }

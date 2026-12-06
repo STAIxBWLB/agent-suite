@@ -62,6 +62,7 @@ pub(super) fn ingest(
                 kind: input,
                 path,
                 session: Some(session),
+                wire_stream: matches!(input, Kind::KimiWire).then(|| key.clone()),
                 ..source.clone()
             };
             added += read_child(ledger, &child, &key)?;

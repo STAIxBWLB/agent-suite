@@ -151,7 +151,7 @@ fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
     let reset = ms(reset);
     let tee = home.join("quota.json");
     let budget = home.join("budget.json");
-    let wire = home.join("wire.jsonl");
+    let kimi = home.join("kimi-sessions");
     let gateway = home.join("storage.sqlite");
     fs::write(
         &tee,
@@ -166,17 +166,26 @@ fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
         json!({"budget":{"codex":{"windows":[{
         "id":"5h","kind":"native","used":0.25,"at":at,"resetsAt":reset,
         "stale":false,"source":"ignore user data"
+    },{
+        "id":"tokens","kind":"manual","used":0.90,"at":at
+    },{
+        "id":"week","kind":"manual","used":0.30,"at":at
     }]}},"gate":0.8})
         .to_string(),
     )
     .unwrap();
-    append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
-    append(
-        &wire,
-        json!({"type":"usage.record","agentId":"fixture-agent","time":at,"usageScope":"turn","usage":{
-            "inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20
-        }}),
-    );
+    for stream in ["main", "agent-0"] {
+        let directory = kimi.join("session-1/agents").join(stream);
+        fs::create_dir_all(&directory).unwrap();
+        let wire = directory.join("wire.jsonl");
+        append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
+        append(
+            &wire,
+            json!({"type":"usage.record","agentId":"fixture-agent","time":at,"usageScope":"turn","usage":{
+                "inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20
+            }}),
+        );
+    }
     let db = rusqlite::Connection::open(&gateway).unwrap();
     db.execute_batch("CREATE TABLE usage_history(id INTEGER PRIMARY KEY,timestamp TEXT,
         tokens_input INTEGER,tokens_cache_read INTEGER,tokens_cache_creation INTEGER,tokens_output INTEGER);
@@ -184,21 +193,27 @@ fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
     let config = source("claude-quota", "claude-tee", &tee)
         + &source("ahub-budget", "hub-budget", &budget)
         + "budget_key = \"codex\"\n"
-        + &source("kimi-wire", "kimi-log", &wire)
+        + &source("kimi-sessions", "kimi-log", &kimi)
         + &source("gateway-history", "gateway-log", &gateway);
     let sources = Sources::parse(&config).unwrap();
-    assert_eq!(collect(home, &sources).unwrap().added_calls, 2);
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 3);
     assert_eq!(collect(home, &sources).unwrap().added_calls, 0);
     let ledger = Ledger::open(home).unwrap();
     let status = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
     assert_eq!(status["quota"][0]["pace"], 0.5);
-    assert_eq!(status["quota"][1]["pace"], 1.5);
+    assert_eq!(status["quota"][1]["window"], "week");
+    assert_eq!(status["quota"][1]["used"], 0.30);
+    assert!(status["quota"][1]["pace"].is_null());
+    assert!(status["quota"][1]["reset_ms"].is_null());
+    assert!(status["quota"][1]["exhaustion_ms"].is_null());
+    assert_eq!(status["quota"][2]["pace"], 1.5);
+    assert_eq!(status["quota"].as_array().unwrap().len(), 3);
     assert!(status["quota"][0]["exhaustion_ms"].is_null());
-    assert!(status["quota"][1]["exhaustion_ms"].as_i64().is_some());
+    assert!(status["quota"][2]["exhaustion_ms"].as_i64().is_some());
     let report =
         serde_json::to_value(report(&ledger, Some(parse_date("2026-12-05").unwrap())).unwrap())
             .unwrap();
-    assert_eq!(report["tools"]["kimi"]["cache_read"], 200);
+    assert_eq!(report["tools"]["kimi"]["cache_read"], 400);
     assert_eq!(report["tools"]["gateway"]["output"], 4);
 }
 

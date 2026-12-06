@@ -206,6 +206,12 @@ pub(super) fn line(
             if at == 0 || !matches!(row["usageScope"].as_str(), Some("turn" | "session")) {
                 return Err(SHAPE);
             }
+            let agent = text(&row["agentId"])?;
+            let position = offset.to_le_bytes();
+            let event = match &source.wire_stream {
+                Some(stream) => digest(&[stream.as_bytes(), agent.as_bytes(), &position]),
+                None => digest(&[agent.as_bytes(), &position]),
+            };
             Call {
                 at,
                 tokens: [
@@ -219,7 +225,7 @@ pub(super) fn line(
             .insert(
                 db,
                 source,
-                &digest(&[text(&row["agentId"])?.as_bytes(), &offset.to_le_bytes()]),
+                &event,
                 source.session.as_deref().unwrap_or(&source.label),
             )?
         }
@@ -298,6 +304,7 @@ pub(super) fn snapshot(db: &Connection, source: &Source, bytes: &[u8]) -> ReadRe
                         let (id, minutes) = match text(&value["id"])? {
                             "5h" => ("5h", 300),
                             "week" => ("week", 10_080),
+                            "tokens" => continue,
                             _ => return Err(SHAPE),
                         };
                         window(
@@ -305,7 +312,8 @@ pub(super) fn snapshot(db: &Connection, source: &Source, bytes: &[u8]) -> ReadRe
                             source,
                             id,
                             integer(&value["at"])?,
-                            integer(&value["resetsAt"])?,
+                            // Zero represents an unknown reset in the ledger.
+                            value.get("resetsAt").map(integer).transpose()?.unwrap_or(0),
                             value
                                 .get("windowMins")
                                 .map(integer)

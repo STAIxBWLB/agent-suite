@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `asuite adopt` reports each tool as adopted, already adopted or in conflict, and a conflict no longer stops the other tools. A tool already active in the suite with PATH links at the suite launchers counts as adopted.
+
+- Pin adec (`@staix/agent-decide`) to at least 0.3.0.
+
 - Add `asuite adopt` to preview, then with `--apply` copy the current and previous versions from the dotfiles tool store and repoint launchers. It leaves the dotfiles store intact and lists hand-written service units with the command to unload each.
 
 - Add `asuite service` to preview, enable, disable and restart one user launchd or systemd unit that keeps declared services running. Writes need `--apply` and keep a receipt that restores the before image.

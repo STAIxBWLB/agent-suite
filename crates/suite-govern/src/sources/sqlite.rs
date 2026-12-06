@@ -22,8 +22,14 @@ pub(super) fn ingest(
     if !previous.is_empty() && previous != fingerprint {
         return Err("source database replaced");
     }
+    let parent = source.path.parent().ok_or("unreadable database")?;
+    let file_name = source.path.file_name().ok_or("unreadable database")?;
+    let path = parent
+        .canonicalize()
+        .map_err(|_| "unreadable database")?
+        .join(file_name);
     let db = Connection::open_with_flags(
-        &source.path,
+        path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "unreadable database")?;

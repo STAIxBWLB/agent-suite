@@ -45,7 +45,12 @@ fn append(path: &Path, row: Value) {
 #[test]
 fn headline_shares_are_incremental_and_private() {
     let sandbox = tempfile::tempdir().unwrap();
-    let home = sandbox.path();
+    // SQLite NOFOLLOW also rejects symlinked ancestors, such as macOS /var.
+    let actual_home = sandbox.path().join("actual-home");
+    fs::create_dir(&actual_home).unwrap();
+    let alias = sandbox.path().join("home-alias");
+    std::os::unix::fs::symlink(&actual_home, &alias).unwrap();
+    let home = alias.as_path();
     let transcript = home.join("transcript.jsonl");
     let rollout = home.join("rollout.jsonl");
     let threads = home.join("state_5.sqlite");
@@ -195,4 +200,21 @@ fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
             .unwrap();
     assert_eq!(report["tools"]["kimi"]["cache_read"], 200);
     assert_eq!(report["tools"]["gateway"]["output"], 4);
+}
+
+#[test]
+fn ledger_refuses_database_symlink_without_disclosing_its_target() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    fs::create_dir(home.join("govern")).unwrap();
+    let target = home.join("private@example.invalid");
+    fs::write(&target, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&target, home.join("govern/ledger.db")).unwrap();
+
+    let error = Ledger::open(home).err().expect("refuse symlink");
+    assert_eq!(
+        error.to_string(),
+        "govern ledger open failed: check directory permissions and database symlinks"
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), "unchanged");
 }

@@ -11,12 +11,21 @@ impl Ledger {
             .recursive(true)
             .mode(0o700)
             .create(&dir)
-            .map_err(|_| GovernError("cannot create govern directory"))?;
+            .map_err(|_| {
+                GovernError("govern ledger open failed: check suite home directory permissions")
+            })?;
         if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(GovernError("invalid govern directory"));
+            return Err(GovernError(
+                "govern ledger open failed: check that govern is a real directory",
+            ));
         }
+        // Resolve ancestor aliases such as macOS /var while keeping NOFOLLOW
+        // on the database file itself.
+        let home = home.canonicalize().map_err(|_| {
+            GovernError("govern ledger open failed: check suite home directory permissions")
+        })?;
         let connection = Connection::open_with_flags(
-            dir.join("ledger.db"),
+            home.join("govern/ledger.db"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -55,7 +64,8 @@ impl Ledger {
                  answers INTEGER, PRIMARY KEY(key, alias)
              );
              COMMIT;",
-        )?;
+        )
+        .map_err(|error| GovernError::sqlite(error, "govern ledger schema failed: check database integrity"))?;
         Ok(Self(connection))
     }
 }

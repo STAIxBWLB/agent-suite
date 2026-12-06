@@ -18,8 +18,33 @@ impl std::fmt::Display for GovernError {
 impl std::error::Error for GovernError {}
 
 impl From<rusqlite::Error> for GovernError {
-    fn from(_: rusqlite::Error) -> Self {
-        Self("govern ledger operation failed")
+    fn from(error: rusqlite::Error) -> Self {
+        Self::sqlite(
+            error,
+            "govern ledger operation failed: check database integrity",
+        )
+    }
+}
+
+impl GovernError {
+    fn sqlite(error: rusqlite::Error, fallback: &'static str) -> Self {
+        use rusqlite::ErrorCode;
+
+        Self(match error.sqlite_error_code() {
+            Some(ErrorCode::CannotOpen | ErrorCode::PermissionDenied | ErrorCode::ReadOnly) => {
+                "govern ledger open failed: check directory permissions and database symlinks"
+            }
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                "govern ledger busy: check for another ledger writer and retry"
+            }
+            Some(ErrorCode::ConstraintViolation) => {
+                "govern ledger constraint failed: check the configured source labels and retry"
+            }
+            Some(
+                ErrorCode::SchemaChanged | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase,
+            ) => "govern ledger schema failed: check database integrity",
+            _ => fallback,
+        })
     }
 }
 

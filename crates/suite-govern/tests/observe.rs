@@ -325,3 +325,122 @@ fn invalid_sources_file_marks_stored_sources_unknown() {
     let cause = after["sources"][0]["cause"].as_str().unwrap();
     assert!(!cause.contains(home.to_str().unwrap()), "{cause}");
 }
+
+fn write_sources(home: &Path, text: &str) {
+    fs::create_dir_all(home.join("govern")).unwrap();
+    fs::write(home.join("govern/sources.toml"), text).unwrap();
+}
+
+#[test]
+fn removed_declaration_or_file_marks_source_undeclared() {
+    for delete_file in [false, true] {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path();
+        let tee = home.join("tee.json");
+        fs::write(
+            &tee,
+            json!({"at": 1796515200000_i64, "rate_limits":{"seven_day":{"used_percentage":25.0}}})
+                .to_string(),
+        )
+        .unwrap();
+        let transcript = home.join("transcript");
+        append(&transcript, claude(0, 100, 1.0, "fixture"));
+        let kept = source("claude-transcript", "kept", &transcript);
+        write_sources(
+            home,
+            &format!("{kept}{}", source("claude-quota", "claude-tee", &tee)),
+        );
+        load_and_collect(home).unwrap();
+        let now = parse_date("2026-12-06").unwrap();
+        if delete_file {
+            fs::remove_file(home.join("govern/sources.toml")).unwrap();
+        } else {
+            write_sources(home, &kept);
+        }
+        load_and_collect(home).unwrap();
+        let ledger = Ledger::open(home).unwrap();
+        let after = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+        assert_eq!(after["quota"], json!([]));
+        for row in after["sources"].as_array().unwrap() {
+            let undeclared = delete_file || row["label"] == "claude-tee";
+            if undeclared {
+                assert_eq!(row["state"], "unknown");
+                assert_eq!(row["cause"], "source no longer declared");
+            } else {
+                assert_eq!(row["state"], "ok");
+            }
+        }
+        drop(ledger);
+        let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+        let calls: i64 = outside
+            .query_row("SELECT count(*) FROM calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(calls, 1, "stored calls stay");
+    }
+    // Declaring again resumes collection.
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let transcript = home.join("transcript");
+    append(&transcript, claude(0, 100, 1.0, "fixture"));
+    let declared = source("claude-transcript", "study", &transcript);
+    write_sources(home, &declared);
+    load_and_collect(home).unwrap();
+    write_sources(home, "");
+    load_and_collect(home).unwrap();
+    append(&transcript, claude(1, 100, 1.0, "fixture"));
+    write_sources(home, &declared);
+    let resumed = load_and_collect(home).unwrap();
+    assert_eq!(resumed.sources[0].state, "ok");
+    assert_eq!(resumed.added_calls, 1);
+}
+
+#[test]
+fn settings_change_applies_to_new_rows_only() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let transcript = home.join("transcript");
+    let unpriced = |id| {
+        let mut row = claude(id, 1_000_000, 0.0, "fixture");
+        row.as_object_mut().unwrap().remove("costUSD");
+        row
+    };
+    append(&transcript, unpriced(0));
+    let base = source("claude-transcript", "study", &transcript);
+    write_sources(
+        home,
+        &format!("{base}usd_per_million = [1.0, 0.0, 0.0, 0.0]\n"),
+    );
+    assert_eq!(load_and_collect(home).unwrap().added_calls, 1);
+    append(&transcript, unpriced(1));
+    write_sources(
+        home,
+        &format!("{base}usd_per_million = [2.0, 0.0, 0.0, 0.0]\n"),
+    );
+    let second = load_and_collect(home).unwrap();
+    assert_eq!(second.sources[0].state, "ok");
+    assert_eq!(second.added_calls, 1);
+    append(&transcript, unpriced(2));
+    write_sources(
+        home,
+        &format!("{base}account = \"other\"\nusd_per_million = [2.0, 0.0, 0.0, 0.0]\n"),
+    );
+    let third = load_and_collect(home).unwrap();
+    assert_eq!(third.sources[0].state, "ok");
+    assert_eq!(third.added_calls, 1);
+    let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+    let rows: Vec<(f64, String)> = outside
+        .prepare("SELECT cost, account FROM calls ORDER BY at")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1.0, "default".to_owned()),
+            (2.0, "default".to_owned()),
+            (2.0, "other".to_owned())
+        ]
+    );
+}

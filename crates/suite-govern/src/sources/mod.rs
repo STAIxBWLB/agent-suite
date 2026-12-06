@@ -91,13 +91,6 @@ struct Source {
     wire_stream: Option<String>,
 }
 
-impl Source {
-    fn pricing_fingerprint(&self) -> Vec<u8> {
-        serde_json::to_vec(&(self.usd_per_million, &self.model_usd_per_million))
-            .expect("validated rates serialize")
-    }
-}
-
 fn default_label() -> String {
     "default".to_owned()
 }
@@ -262,8 +255,26 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
             cause: cause.map(str::to_owned),
         });
     }
+    let declared: std::collections::HashSet<&str> =
+        sources.source.iter().map(|s| s.label.as_str()).collect();
+    let stored = {
+        let mut statement = ledger
+            .0
+            .prepare("SELECT key FROM source WHERE state!='unknown' OR cause IS NOT ?1")?;
+        statement
+            .query_map([UNDECLARED], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for key in stored.iter().filter(|key| !declared.contains(key.as_str())) {
+        ledger.0.execute(
+            "UPDATE source SET state='unknown',cause=?2 WHERE key=?1",
+            params![key, UNDECLARED],
+        )?;
+    }
     Ok(report)
 }
+
+const UNDECLARED: &str = "source no longer declared";
 
 fn digest(parts: &[&[u8]]) -> String {
     let mut hasher = Sha256::new();
@@ -286,9 +297,6 @@ fn fingerprint(file: &mut File, offset: u64, source: &Source) -> ReadResult<Stri
         &metadata.dev().to_le_bytes(),
         &metadata.ino().to_le_bytes(),
         source.kind.name().as_bytes(),
-        source.account.as_bytes(),
-        source.repo.as_bytes(),
-        &source.pricing_fingerprint(),
         &tail[..size as usize],
     ]))
 }

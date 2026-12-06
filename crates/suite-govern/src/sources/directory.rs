@@ -15,8 +15,6 @@ pub(super) fn ingest(
         &metadata.dev().to_le_bytes(),
         &metadata.ino().to_le_bytes(),
         source.kind.name().as_bytes(),
-        source.account.as_bytes(),
-        source.repo.as_bytes(),
     ]);
     if !previous.is_empty() && previous != fingerprint {
         return Err("source directory replaced");

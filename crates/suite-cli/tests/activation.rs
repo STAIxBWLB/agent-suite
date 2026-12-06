@@ -2384,7 +2384,7 @@ fn vmem_skill_fixture() -> Fixture {
     let catalog = Catalog::parse(include_str!("../../../catalog/v1.toml")).unwrap();
     let tool = catalog.get("vmem").unwrap();
     assert!(tool.skills.is_empty());
-    for id in ["ahub", "amem", "arev"] {
+    for id in ["ahub", "arev"] {
         assert!(catalog.get(id).unwrap().skill_handover.is_none());
     }
     let template = tool.skill_handover.as_ref().unwrap();
@@ -2549,6 +2549,59 @@ fn vmem_skill_handover_names_the_owner_command_and_undo_preserves_copies() {
         "owner copy"
     );
     assert!(foreign.join(".amem-skill.json").is_file());
+}
+
+#[test]
+fn amem_skill_handover_names_the_skills_only_command() {
+    let catalog = Catalog::parse(include_str!("../../../catalog/v1.toml")).unwrap();
+    let template = catalog
+        .get("amem")
+        .unwrap()
+        .skill_handover
+        .as_ref()
+        .unwrap();
+    let fixture = Fixture::new(&format!(
+        "{}skill_handover = {template:?}\n",
+        tool_catalog("1.1.0").replace("fixture", "amem")
+    ));
+    fixture.stage("amem", "1.0.0", "exit 0", None);
+    fixture.stage_with(
+        "amem",
+        "1.1.0",
+        "exit 0",
+        Some(json!({"version": "1.1.0", "skills": ["skills/amem-ops"]})),
+        |root| {
+            let directory = root.join("skills/amem-ops");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), "fixture skill").unwrap();
+        },
+    );
+    fixture.checked(&["install", "amem", "--json"]);
+    let copy = fixture.home.join(".claude/skills/amem-ops");
+    fs::create_dir_all(&copy).unwrap();
+    fs::write(copy.join(".amem-skill.json"), "{}").unwrap();
+    fs::write(copy.join("SKILL.md"), "0.45.0 copy").unwrap();
+    let sync = ["sync", "--hosts", "claude", "--tools", "amem", "--json"];
+    for apply in [false, true] {
+        let args = if apply {
+            [sync.as_slice(), &["--apply"]].concat()
+        } else {
+            sync.to_vec()
+        };
+        let output = fixture.checked(&args);
+        let row = find(&output, "skill:claude", "amem-ops");
+        assert_eq!(row["change"], "skipped");
+        assert_eq!(row["code"], "skill-tool-marker");
+        let reason = row["reason"].as_str().unwrap();
+        assert!(reason.contains("amem skills remove claude --apply"));
+        assert!(reason.contains("asuite sync --tools amem --apply"));
+    }
+    assert!(!copy.is_symlink());
+    // Simulate the owner command.
+    fs::remove_dir_all(&copy).unwrap();
+    let applied = fixture.checked(&[sync.as_slice(), &["--apply"]].concat());
+    assert_eq!(find(&applied, "skill:claude", "amem-ops")["change"], "add");
+    assert!(copy.is_symlink());
 }
 
 #[test]

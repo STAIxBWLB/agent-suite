@@ -1,0 +1,185 @@
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const AGENTS: [&str; 5] = ["claude", "codex", "kimi", "qwen", "pi"];
+
+struct Fixture {
+    root: tempfile::TempDir,
+    home: PathBuf,
+    original: PathBuf,
+    user_bin: PathBuf,
+    suite: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let physical = root.path().canonicalize().unwrap();
+        let home = physical.join("home");
+        let user_bin = home.join(".local/bin");
+        let original = physical.join("original");
+        let suite = physical.join("suite");
+        for directory in [&user_bin, &original] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        for tool in AGENTS {
+            script(
+                &original.join(tool),
+                r#"printf '%s\n' "$0" "${TEST_MARKER-unset}" "${CLAUDE_CONFIG_DIR-unset}" "${CODEX_HOME-unset}" "$@""#,
+            );
+        }
+        Self {
+            root,
+            home,
+            original,
+            user_bin,
+            suite,
+        }
+    }
+
+    fn run(&self, program: impl AsRef<Path>, args: &[&str]) -> Output {
+        Command::new(program.as_ref())
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("AGENT_SUITE_HOME", &self.suite)
+            .env("AGENTHUB_HOME", self.home.join(".agent-hub"))
+            .env("TEST_MARKER", "marker")
+            .env(
+                "PATH",
+                std::env::join_paths([&self.user_bin, &self.original]).unwrap(),
+            )
+            .current_dir(self.root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn asuite(&self, args: &[&str]) -> Output {
+        self.run(env!("CARGO_BIN_EXE_asuite"), args)
+    }
+
+    fn sync(&self, mut flags: Vec<&str>) -> Output {
+        let mut args = vec!["sync", "--hosts", "launchers", "--json"];
+        args.append(&mut flags);
+        self.asuite(&args)
+    }
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn success(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn sync_previews_and_undo_restores_all_agent_command_resolution() {
+    let fixture = Fixture::new();
+    let preview = success(fixture.sync(vec![]));
+    assert!(String::from_utf8_lossy(&preview).contains("\"add\""));
+    assert!(!fixture.suite.exists());
+    for tool in AGENTS {
+        assert!(!fixture.user_bin.join(tool).exists());
+    }
+    success(fixture.sync(vec!["--apply"]));
+    success(fixture.asuite(&["govern", "off"]));
+    for tool in AGENTS {
+        assert!(fixture.user_bin.join(tool).is_symlink());
+        let args = ["--model=literal", "hello world", "--", "--user-argument"];
+        let direct = success(fixture.run(fixture.original.join(tool), &args));
+        let wrapped = success(fixture.run(tool, &args));
+        assert_eq!(direct, wrapped, "{tool}");
+    }
+    success(fixture.asuite(&["sync", "--undo", "--json"]));
+    for tool in AGENTS {
+        assert!(!fixture.user_bin.join(tool).is_symlink());
+        assert_eq!(
+            success(fixture.run(tool, &["restored"])),
+            success(fixture.run(fixture.original.join(tool), &["restored"]))
+        );
+    }
+}
+
+#[test]
+fn a_bad_or_unavailable_planner_preserves_the_direct_launch() {
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
+    let planner = fixture.suite.join("bin/asuite");
+    fs::remove_file(&planner).unwrap();
+    let args = ["--model", "literal", "a prompt"];
+    let ordinary = success(fixture.run(fixture.original.join("claude"), &args));
+    assert_eq!(success(fixture.run("claude", &args)), ordinary);
+
+    for program in [
+        "printf '%s' '{bad json'; exit 0",
+        "printf '%s' '{\"env\":{},\"args\":[]}'; exit 1",
+        "exec /bin/sleep 20",
+    ] {
+        script(&planner, program);
+        let start = std::time::Instant::now();
+        assert_eq!(success(fixture.run("claude", &args)), ordinary);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn foreign_launcher_links_are_refused_without_taking_ownership() {
+    let fixture = Fixture::new();
+    let target = fixture.user_bin.join("claude");
+    let original = fixture.original.join("claude");
+    symlink(&original, &target).unwrap();
+    let preview = success(fixture.sync(vec!["--tools", "claude"]));
+    assert!(String::from_utf8_lossy(&preview).contains("managed-entry-changed"));
+    assert!(
+        !fixture
+            .sync(vec!["--tools", "claude", "--apply"])
+            .status
+            .success()
+    );
+    success(fixture.sync(vec!["--tools", "claude", "--undo"]));
+    assert_eq!(fs::read_link(&target).unwrap(), original);
+}
+
+#[test]
+fn real_planner_logs_shadow_and_applies_only_enforced_settings() {
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
+    success(fixture.asuite(&["govern", "status", "--json"]));
+    let govern = fixture.suite.join("govern");
+    let config = govern.join("policy.toml");
+    let settings = "[tool.claude]\nmodel = \"sonnet\"\neffort = \"high\"\n";
+    fs::write(&config, settings).unwrap();
+    let args = ["prompt text"];
+    assert_eq!(
+        success(fixture.run("claude", &args)),
+        success(fixture.run(fixture.original.join("claude"), &args)),
+    );
+    let log = fs::read_to_string(govern.join("shadow.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(row["model"], "sonnet");
+    assert!(!log.contains(args[0]));
+
+    fs::write(&config, format!("model_mode = \"enforce\"\n{settings}")).unwrap();
+    let output = success(fixture.run("claude", &args));
+    assert!(
+        String::from_utf8_lossy(&output)
+            .ends_with("--model\nsonnet\n--effort\nhigh\nprompt text\n")
+    );
+    let output = success(fixture.run("claude", &["--model=opus", "--effort=low", args[0]]));
+    assert!(
+        String::from_utf8_lossy(&output).ends_with("--model=opus\n--effort=low\nprompt text\n")
+    );
+    assert!(!String::from_utf8_lossy(&output).contains("sonnet"));
+}

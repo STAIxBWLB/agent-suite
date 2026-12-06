@@ -20,6 +20,9 @@ use suite_hosts::{
 };
 use suite_supervisor::status::{host_entry, mcp_binary};
 
+#[path = "sync_launchers.rs"]
+mod launchers;
+
 const OWNER: &str = "asuite";
 
 #[derive(Args)]
@@ -132,7 +135,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         .transpose()?;
     let workspace = &options.workspace;
     let explicit_hosts = options.hosts != "all";
-    let hosts = select(
+    let mut hosts = select(
         &options.hosts,
         TABLE
             .hosts
@@ -141,10 +144,12 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             .chain(["console"])
             .filter(|id| *id != "agy" || workspace.is_some()),
     )?;
-    if let Some(host) = hosts
-        .iter()
-        .find(|host| **host != "console" && !TABLE.hosts.contains_key(**host))
-    {
+    if options.undo && !explicit_hosts && context.store.home().join("govern/launchers").exists() {
+        hosts.insert("launchers");
+    }
+    if let Some(host) = hosts.iter().find(|host| {
+        !matches!(**host, "console" | "launchers") && !TABLE.hosts.contains_key(**host)
+    }) {
         return Err(format!(
             "unsupported host {host}; choose a supported host with --hosts or use --hosts all"
         )
@@ -153,19 +158,37 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     if hosts.contains("agy") && workspace.is_none() {
         return Err("agy uses a project config; pass --workspace <dir>".into());
     }
-    let store_lock = if (options.apply || options.undo) && context.store.home().exists() {
+    let store_lock = if (options.apply || options.undo)
+        && (context.store.home().exists() || (options.apply && hosts.contains("launchers")))
+    {
         Some(context.store.lock()?)
     } else {
         None
     };
     let current = activate::current_versions(&context.store)?;
-    let tools = select(
+    let mut tools = select(
         &options.tools,
         current
             .keys()
             .map(String::as_str)
             .filter(|id| context.catalog.get(id).is_some()),
     )?;
+    let launcher_tools = hosts.contains("launchers").then(|| {
+        if options.tools == "all" {
+            suite_shim::launch::TOOLS.into_iter().collect()
+        } else {
+            tools
+                .iter()
+                .copied()
+                .filter(|id| hosts.len() == 1 || suite_shim::launch::TOOLS.contains(id))
+                .collect()
+        }
+    });
+    if hosts.len() == 1 && hosts.contains("launchers") {
+        tools.clear();
+    } else if hosts.contains("launchers") {
+        tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
+    }
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
     for &id in &tools {
@@ -197,7 +220,11 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             );
         }
     }
-    let capture = if options.apply && hosts.iter().any(|host| *host != "console") {
+    let capture = if options.apply
+        && hosts
+            .iter()
+            .any(|host| !matches!(*host, "console" | "launchers"))
+    {
         let selected: BTreeMap<_, _> = placements
             .iter()
             .filter(|(_, (_, _, use_shim))| *use_shim)
@@ -218,6 +245,15 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     }
     let mut owned: Option<OwnedReceipts> = None;
     for host in hosts {
+        if host == "launchers" {
+            if let Some(tools) = &launcher_tools {
+                match launchers::actions(context, &options, tools) {
+                    Ok(results) => actions.extend(results),
+                    Err(error) => actions.push(Action::new(host, "*").refused(error.as_ref())),
+                }
+            }
+            continue;
+        }
         if host == "console" {
             if !explicit_hosts && let Ok(hub) = hub_home(&home, &variables) {
                 // The console's own directory, not the hub home: the default

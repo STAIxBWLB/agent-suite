@@ -1,8 +1,14 @@
+mod launch;
 mod ledger;
+mod plan;
+mod policy;
 mod report;
 mod sources;
 
+pub use launch::LaunchOverrides;
 pub use ledger::Ledger;
+pub use plan::{LaunchPlan, plan, plan_with_route};
+pub use policy::{Mode, Policy, ToolKind};
 pub use report::{parse_date, report, status};
 pub use sources::{CollectReport, Sources, collect, load_and_collect};
 

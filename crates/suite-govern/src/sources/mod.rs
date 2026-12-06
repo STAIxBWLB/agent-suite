@@ -95,7 +95,7 @@ fn default_label() -> String {
     "default".to_owned()
 }
 
-fn label(text: &str) -> bool {
+pub(crate) fn label(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 48
         && text.as_bytes()[0].is_ascii_alphabetic()

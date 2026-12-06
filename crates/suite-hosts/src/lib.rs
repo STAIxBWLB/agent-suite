@@ -5,6 +5,7 @@ pub mod entry;
 mod fs_safe;
 pub mod hosts;
 mod json;
+pub mod launcher;
 pub mod paths;
 pub mod receipt;
 mod receipt_legacy;

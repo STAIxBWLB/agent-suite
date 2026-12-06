@@ -2203,6 +2203,7 @@ dependencies = [
 name = "suite-shim"
 version = "0.1.18"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

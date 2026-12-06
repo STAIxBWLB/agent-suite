@@ -60,7 +60,7 @@ pub fn check_arev_takeover(hub: &Path) -> Result<()> {
         Ok(_) => Err(refuse(
             "arev-setup-receipt",
             &manifest,
-            "run arev setup console --undo before asuite sync --hosts console --tools arev --apply",
+            "the console slot still has an arev setup receipt",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),

@@ -67,6 +67,7 @@ source = "@staix/agent-review"
 pin = "0.16.0"
 binaries = ["arev"]
 mcp = { server = "arev" }
+console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 skills = [
   "skills/arev-review",
 ]

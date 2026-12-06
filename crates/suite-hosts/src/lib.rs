@@ -41,6 +41,9 @@ pub fn refusal_next_step(code: &str) -> &'static str {
 
 fn next_step(code: &str) -> Option<&'static str> {
     Some(match code {
+        "arev-setup-receipt" => {
+            "Run arev setup console --undo before asuite sync --hosts console --tools arev --apply."
+        }
         "changed-since-preview" | "file-changed" => {
             "Rerun asuite sync to preview the current state before retrying."
         }

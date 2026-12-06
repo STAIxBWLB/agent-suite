@@ -1280,6 +1280,10 @@ fn console_actions(
                     as Box<dyn std::error::Error + Send + Sync>)
             } else {
                 plugin(context, tool, &current[id], metadata).and_then(|plugin| {
+                    if id == "arev" && name == "arev" {
+                        let home = Path::new(variables.get("HOME").ok_or("HOME is not set")?);
+                        console::check_arev_takeover(&hub_home(home, variables)?)?;
+                    }
                     let plan = console::plan(&root, &directory, &plugin, true).map_err(|error| {
                         match error.downcast_ref::<Refusal>() {
                             // Name the exact command that finishes this slot only.

@@ -50,6 +50,9 @@ mcp = { server = "fixture" }
             .unwrap();
             let executable = package.join("bin/fixture");
             let backend = r#"
+if [ "$1" = manifest ] && [ -n "$FIXTURE_REPOINT_LEGACY_CURRENT" ]; then
+  ln -sfn 1.0.0 "$FIXTURE_REPOINT_LEGACY_CURRENT"
+fi
 if [ "$1" = mcp ]; then
   exec /usr/bin/python3 -u -c '
 import json, sys
@@ -310,7 +313,7 @@ fn adoption_and_gc_refuse_a_suite_store_inside_hub_releases() {
     assert!(!release.join("pkgs").exists());
 }
 
-fn stage_newer_suite_current(fixture: &Fixture) -> PathBuf {
+fn stage_suite_version(fixture: &Fixture, version: semver::Version) -> PathBuf {
     use std::collections::BTreeMap;
     use suite_catalog::{
         catalog::Catalog,
@@ -320,7 +323,6 @@ fn stage_newer_suite_current(fixture: &Fixture) -> PathBuf {
     let store = Store::new(&fixture.suite);
     let catalog = Catalog::load(&fixture.suite).unwrap();
     let tool = catalog.get("fixture").unwrap();
-    let version = semver::Version::new(3, 0, 0);
     store
         .install_staged(tool, &version, |root| {
             let executable = root.join("fixture");
@@ -332,9 +334,14 @@ fn stage_newer_suite_current(fixture: &Fixture) -> PathBuf {
             })
         })
         .unwrap();
-    let pointer = store.package_dir("fixture").join("current");
+    store.package_dir("fixture")
+}
+
+fn stage_newer_suite_current(fixture: &Fixture) -> PathBuf {
+    let package = stage_suite_version(fixture, semver::Version::new(3, 0, 0));
+    let pointer = package.join("current");
     symlink("3.0.0", &pointer).unwrap();
-    assert!(!store.package_dir("fixture").join("2.0.0").exists());
+    assert!(!package.join("2.0.0").exists());
     pointer
 }
 
@@ -368,6 +375,9 @@ fn adoption_skips_a_newer_active_tool_whose_path_is_already_in_the_suite() {
 fn adoption_reports_pointer_conflicts_and_migrates_the_other_tools() {
     let fixture = Fixture::new();
     let current = stage_newer_suite_current(&fixture);
+    let package = stage_suite_version(&fixture, semver::Version::new(4, 0, 0));
+    let previous = package.join("previous");
+    symlink("4.0.0", &previous).unwrap();
     let fixture_link = fixture.home.join(".local/bin/fixture");
     let original = fs::read_link(&fixture_link).unwrap();
     let catalog = fixture.suite.join("catalog.toml");
@@ -411,7 +421,20 @@ binaries = ["second"]
         reason.contains("suite current is 3.0.0, legacy current is 2.0.0"),
         "{reason}"
     );
-    assert!(reason.contains("reconcile its pointers"), "{reason}");
+    assert!(
+        reason.contains("suite previous is 4.0.0, legacy previous is 1.0.0"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(&format!(
+            "{} points to {}",
+            fixture_link.display(),
+            original.display()
+        )),
+        "{reason}"
+    );
+    let repair = "asuite install fixture --adopt --version 3.0.0";
+    assert!(reason.contains(repair), "{reason}");
     let human = fixture.run(&["adopt"]);
     assert!(human.status.success());
     let human = String::from_utf8(human.stdout).unwrap();
@@ -430,4 +453,111 @@ binaries = ["second"]
     assert_eq!(fs::read_link(&fixture_link).unwrap(), original);
     assert_eq!(fs::read_link(current).unwrap(), Path::new("3.0.0"));
     assert!(!fixture.suite.join("pkgs/fixture/2.0.0").exists());
+    let args: Vec<_> = repair.split_whitespace().skip(1).collect();
+    let output = fixture.run(&args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_link(&fixture_link).unwrap(),
+        fixture.suite.join("bin/fixture")
+    );
+    assert_eq!(fs::read_link(previous).unwrap(), Path::new("4.0.0"));
+}
+
+#[test]
+fn adoption_reports_a_previous_only_conflict_without_claiming_no_work_exists() {
+    let fixture = Fixture::new();
+    let package = stage_suite_version(&fixture, semver::Version::new(3, 0, 0));
+    let previous = package.join("previous");
+    symlink("3.0.0", &previous).unwrap();
+    for args in [&["adopt"][..], &["adopt", "--apply"][..]] {
+        let output = fixture.run(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("No tools adopted. 1 conflict needs attention."),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("No legacy tool versions to adopt"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("suite previous is 3.0.0, legacy previous is 1.0.0"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("suite current is"), "{stdout}");
+    }
+    assert!(!package.join("current").exists());
+    assert_eq!(fs::read_link(previous).unwrap(), Path::new("3.0.0"));
+}
+
+#[test]
+fn adoption_refuses_to_promote_if_the_legacy_plan_changes_during_preparation() {
+    let fixture = Fixture::new();
+    let legacy_current = fixture.legacy.join("current");
+    let user_bin = fixture.home.join(".local/bin/fixture");
+    let original_link = fs::read_link(&user_bin).unwrap();
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env("FIXTURE_REPOINT_LEGACY_CURRENT", &legacy_current)
+        .args(["adopt", "--apply"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("The adoption plan changed before activation"),
+        "{error}"
+    );
+    assert_eq!(fs::read_link(legacy_current).unwrap(), Path::new("1.0.0"));
+    assert_eq!(fs::read_link(user_bin).unwrap(), original_link);
+    assert!(!fixture.suite.join("bin/fixture").exists());
+    for name in ["current", "previous", "1.0.0", "2.0.0"] {
+        assert!(!fixture.suite.join("pkgs/fixture").join(name).exists());
+    }
+}
+
+#[test]
+fn gc_names_the_invalid_environment_before_inspecting_the_hub_boundary() {
+    let fixture = Fixture::new();
+    let binary = env!("CARGO_BIN_EXE_asuite");
+    let output = fixture
+        .command(binary)
+        .env_remove("HOME")
+        .arg("gc")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("HOME is not set")
+            && error.contains("Set HOME to your absolute home directory"),
+        "{error}"
+    );
+    let output = fixture
+        .command(binary)
+        .env("AGENTHUB_HOME", "relative/hub")
+        .arg("gc")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("AGENTHUB_HOME must be absolute") && error.contains("use an absolute path"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("Cannot verify the hub release directory boundary"),
+        "{error}"
+    );
+    assert!(!fixture.suite.join("pkgs").exists());
 }

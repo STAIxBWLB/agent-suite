@@ -239,16 +239,54 @@ struct PlannedTools {
     conflicts: Vec<Conflict>,
 }
 
+fn link_points_to_suite(link: &Path, stable: &Path) -> bool {
+    fs::symlink_metadata(link).is_ok_and(|metadata| metadata.is_symlink())
+        && link
+            .canonicalize()
+            .ok()
+            .zip(stable.canonicalize().ok())
+            .is_some_and(|(actual, expected)| actual == expected)
+}
+
 fn links_point_to_suite(paths: &Paths<'_>, store: &Store, tool: &Tool) -> bool {
     tool.binaries.iter().all(|binary| {
-        let link = paths.user_bin.join(binary);
-        fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.is_symlink())
-            && link
-                .canonicalize()
-                .ok()
-                .zip(store.home().join("bin").join(binary).canonicalize().ok())
-                .is_some_and(|(actual, expected)| actual == expected)
+        link_points_to_suite(
+            &paths.user_bin.join(binary),
+            &store.home().join("bin").join(binary),
+        )
     })
+}
+
+fn conflict_reason(
+    paths: &Paths<'_>,
+    store: &Store,
+    tool: &Tool,
+    differences: &[String],
+    repair_version: &Version,
+) -> String {
+    let mut details = vec![format!("{}.", differences.join("; "))];
+    for binary in &tool.binaries {
+        let link = paths.user_bin.join(binary);
+        let stable = store.home().join("bin").join(binary);
+        if link_points_to_suite(&link, &stable) {
+            continue;
+        }
+        let state = match fs::symlink_metadata(&link) {
+            Ok(metadata) if metadata.is_symlink() => match fs::read_link(&link) {
+                Ok(target) => format!("points to {}", target.display()),
+                Err(error) => format!("cannot be read ({error}); fix it before continuing"),
+            },
+            Ok(_) => "is not a symlink; move it aside before continuing".into(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => "is missing".into(),
+            Err(error) => format!("cannot be inspected ({error}); fix it before continuing"),
+        };
+        details.push(format!("{} {state}.", link.display()));
+    }
+    details.push(format!(
+        "To use the suite version and repoint its PATH links, run asuite install {} --adopt --version {repair_version}.",
+        tool.id
+    ));
+    details.join(" ")
 }
 
 fn plan_tools(
@@ -282,6 +320,7 @@ fn plan_tools(
         let previous = version_link(&root, "previous")?.filter(|version| version != &current);
         plain_directory(&store.package_dir(&tool.id))?;
         let suite_current = activate::pointer(store, &tool.id, "current")?;
+        // Doctor checks suite tree integrity; this branch only classifies launcher ownership.
         if suite_current.is_some() && links_point_to_suite(paths, store, tool) {
             planned.already_adopted.push(tool.id.clone());
             continue;
@@ -309,9 +348,15 @@ fn plan_tools(
         if !differences.is_empty() {
             planned.conflicts.push(Conflict {
                 id: tool.id.clone(),
-                reason: format!(
-                    "{}. Keep the suite installation or reconcile its pointers before retrying adoption.",
-                    differences.join("; ")
+                reason: conflict_reason(
+                    paths,
+                    store,
+                    tool,
+                    &differences,
+                    suite_current
+                        .as_ref()
+                        .or(suite_previous.as_ref())
+                        .unwrap_or(&current),
                 ),
             });
             continue;

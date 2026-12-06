@@ -235,7 +235,22 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+    let home = PathBuf::from(
+        env::var_os("HOME")
+            .ok_or("HOME is not set. Set HOME to your absolute home directory and retry.")?,
+    );
+    if matches!(&command, Command::Gc(_)) {
+        if home.to_str().is_none() || !home.is_absolute() || !home.is_dir() {
+            return Err("HOME must be an existing absolute UTF-8 directory. Set HOME to your home directory and retry gc.".into());
+        }
+        if env::var_os("AGENTHUB_HOME").is_some_and(|value| value.to_str().is_none()) {
+            return Err(
+                "AGENTHUB_HOME is not valid UTF-8. Set it to an absolute UTF-8 path and retry gc."
+                    .into(),
+            );
+        }
+        sync::hub_home(&home, &sync::environment())?;
+    }
     let user_bin = absolute(home.join(".local/bin"))?;
     let home = if let Some(home) = launcher_home {
         home

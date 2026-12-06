@@ -31,17 +31,24 @@ pub struct Migration {
     pub previous: Option<Version>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct HandUnit {
     pub path: PathBuf,
     pub unload: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Conflict {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct AdoptPlan {
     pub legacy_store: PathBuf,
     pub tools: Vec<Migration>,
     pub already_adopted: Vec<String>,
+    pub conflicts: Vec<Conflict>,
     pub hand_written_units: Vec<HandUnit>,
     pub applied: bool,
 }
@@ -229,6 +236,19 @@ fn check_links(
 struct PlannedTools {
     migrate: Vec<Migration>,
     already_adopted: Vec<String>,
+    conflicts: Vec<Conflict>,
+}
+
+fn links_point_to_suite(paths: &Paths<'_>, store: &Store, tool: &Tool) -> bool {
+    tool.binaries.iter().all(|binary| {
+        let link = paths.user_bin.join(binary);
+        fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.is_symlink())
+            && link
+                .canonicalize()
+                .ok()
+                .zip(store.home().join("bin").join(binary).canonicalize().ok())
+                .is_some_and(|(actual, expected)| actual == expected)
+    })
 }
 
 fn plan_tools(
@@ -262,6 +282,10 @@ fn plan_tools(
         let previous = version_link(&root, "previous")?.filter(|version| version != &current);
         plain_directory(&store.package_dir(&tool.id))?;
         let suite_current = activate::pointer(store, &tool.id, "current")?;
+        if suite_current.is_some() && links_point_to_suite(paths, store, tool) {
+            planned.already_adopted.push(tool.id.clone());
+            continue;
+        }
         let installed = store.version_dir(&tool.id, &current);
         if suite_current.is_some() && plain_directory(&installed)? {
             let receipt = store.read_receipt(&tool.id, &current)?;
@@ -272,15 +296,25 @@ fn plan_tools(
             }
         }
         let suite_previous = activate::pointer(store, &tool.id, "previous")?;
-        if suite_current
-            .as_ref()
-            .is_some_and(|active| active != &current)
-            || suite_previous
-                .as_ref()
-                .zip(previous.as_ref())
-                .is_some_and(|(a, b)| a != b)
-        {
-            return Err(format!("{} already has different suite version pointers. Keep that installation or reconcile it before adoption.", tool.id).into());
+        let differences: Vec<_> = [
+            ("current", suite_current.as_ref(), Some(&current)),
+            ("previous", suite_previous.as_ref(), previous.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, suite, legacy)| {
+            let (suite, legacy) = suite.zip(legacy)?;
+            (suite != legacy).then(|| format!("suite {name} is {suite}, legacy {name} is {legacy}"))
+        })
+        .collect();
+        if !differences.is_empty() {
+            planned.conflicts.push(Conflict {
+                id: tool.id.clone(),
+                reason: format!(
+                    "{}. Keep the suite installation or reconcile its pointers before retrying adoption.",
+                    differences.join("; ")
+                ),
+            });
+            continue;
         }
         for version in [&current].into_iter().chain(previous.as_ref()) {
             verify_version(tool, &root.join(version.to_string()), version)?;
@@ -304,6 +338,7 @@ pub fn plan(paths: &Paths<'_>, store: &Store, catalog: &Catalog) -> Result<Adopt
         legacy_store,
         tools: tools.migrate,
         already_adopted: tools.already_adopted,
+        conflicts: tools.conflicts,
         hand_written_units,
         applied: false,
     })
@@ -403,8 +438,8 @@ pub fn apply(
         None
     } else {
         let locked = store.lock()?;
-        if plan_tools(paths, store, catalog, &plan.legacy_store)?.migrate != plan.tools {
-            return Err("The legacy version links changed during adoption. Stop writes to the legacy store, then rerun asuite adopt.".into());
+        if self::plan(paths, store, catalog)? != plan {
+            return Err("The adoption plan changed before activation. Review asuite adopt, then retry with --apply.".into());
         }
         for package in prepared {
             locked.promote(package)?;

@@ -80,6 +80,15 @@ pub(super) fn run(context: &Context, apply: bool, json: bool) -> Result<()> {
             output.note(&id, Some(Role::Value));
         }
     }
+    if !outcome.conflicts.is_empty() {
+        output.section("Conflicts", None);
+        for conflict in outcome.conflicts {
+            output.note(
+                &format!("{}: {}", conflict.id, conflict.reason),
+                Some(Role::Value),
+            );
+        }
+    }
     if !outcome.hand_written_units.is_empty() {
         output.section("Existing hand-written service units", None);
         for unit in outcome.hand_written_units {

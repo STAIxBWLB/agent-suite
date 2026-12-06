@@ -543,3 +543,27 @@ fn redeclaring_label_with_another_kind_is_refused() {
     assert_eq!(status["quota"], json!([]));
     assert_eq!(status["sources"][0]["cause"], "source kind changed");
 }
+
+#[test]
+fn label_that_never_collected_takes_corrected_kind() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let tee = home.join("tee.json");
+    fs::write(
+        &tee,
+        json!({"at": 1796515200000_i64, "rate_limits":{"seven_day":{"used_percentage":25.0}}})
+            .to_string(),
+    )
+    .unwrap();
+    // Wrong kind first: a quota snapshot declared as a transcript fails.
+    write_sources(home, &source("claude-transcript", "shared", &tee));
+    assert_eq!(load_and_collect(home).unwrap().sources[0].state, "unknown");
+    write_sources(home, &source("claude-quota", "shared", &tee));
+    let pass = load_and_collect(home).unwrap();
+    assert_eq!(pass.sources[0].state, "ok");
+    let ledger = Ledger::open(home).unwrap();
+    let now = parse_date("2026-12-06").unwrap();
+    let status = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(status["quota"].as_array().unwrap().len(), 1);
+    assert_eq!(status["sources"][0]["kind"], "claude-quota");
+}

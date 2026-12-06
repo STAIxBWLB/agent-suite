@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `asuite govern report` keeps counting stored calls of sources that are not `ok` and marks those rows. The append-only cursor fingerprint now also covers the first line, and redeclaring a collected label with another kind is refused. A govern ledger written by a pre-release `main` build must be recreated: delete `govern/ledger.db` in the suite home.
+
 - Pin amem (`@staix/agent-mem`) to 0.49.0 and hand its skills over with `amem skills remove <host> --apply`, the skills-only command that leaves amem hooks in place.
 
 - Accept the `mcp.skills` field in tool manifests, which amem sets when it serves skills over MCP.

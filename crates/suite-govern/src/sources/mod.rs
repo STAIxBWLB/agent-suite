@@ -217,7 +217,11 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
             )
             .optional()?
             .unwrap_or_default();
-        let kind_changed = stored_kind.is_some_and(|kind| kind != source.kind.name());
+        // A label that never collected (no pass reached ok, so its fingerprint
+        // is still empty) takes the newly declared kind. Once it collected, a
+        // kind change is refused until the label is renamed.
+        let kind_changed =
+            !fingerprint.is_empty() && stored_kind.is_some_and(|kind| kind != source.kind.name());
         let (state, cause, added) = if kind_changed {
             ("unknown", Some("source kind changed"), 0)
         } else {
@@ -231,8 +235,8 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
                 Ok((offset, fingerprint, added)) => {
                     savepoint.execute(
                         "INSERT INTO source VALUES (?1,?2,?1,'ok',NULL,?3,?4)
-                         ON CONFLICT(key) DO UPDATE SET state='ok',cause=NULL,position=?3,fingerprint=?4
-                         WHERE state!='ok' OR position!=?3 OR fingerprint!=?4",
+                         ON CONFLICT(key) DO UPDATE SET kind=?2,state='ok',cause=NULL,position=?3,fingerprint=?4
+                         WHERE kind!=?2 OR state!='ok' OR position!=?3 OR fingerprint!=?4",
                         params![key, source.kind.name(), i64::try_from(offset).map_err(|_| GovernError("source offset too large"))?, fingerprint],
                     )?;
                     savepoint.commit()?;
@@ -244,8 +248,9 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
         if let Some(error) = cause {
             transaction.execute(
                 "INSERT INTO source VALUES (?1,?2,?1,'unknown',?3,0,'')
-                 ON CONFLICT(key) DO UPDATE SET state='unknown',cause=?3
-                 WHERE state!='unknown' OR cause!=?3",
+                 ON CONFLICT(key) DO UPDATE SET state='unknown',cause=?3,
+                     kind=CASE WHEN fingerprint='' THEN ?2 ELSE kind END
+                 WHERE state!='unknown' OR cause!=?3 OR (fingerprint='' AND kind!=?2)",
                 params![key, source.kind.name(), error],
             )?;
         }
@@ -297,8 +302,10 @@ fn fingerprint(file: &mut File, offset: u64, source: &Source) -> ReadResult<Stri
     file.read_exact(&mut tail[..size as usize])
         .map_err(|_| "source truncated")?;
     // The first record (a header line such as Kimi wire metadata) is hashed as
-    // well, so an in-place edit before the tail is detected. Only one line is
-    // read per pass.
+    // well, so an in-place edit before the tail is detected. fingerprint() runs
+    // before and after ingest, so each append-only file (every file of a
+    // directory source) reads its first line twice per pass, bounded by
+    // MAX_LINE.
     file.seek(SeekFrom::Start(0)).map_err(|_| "unreadable")?;
     let mut first = Vec::new();
     BufReader::new((&mut *file).take(offset.min(MAX_LINE)))

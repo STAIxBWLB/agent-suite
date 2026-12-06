@@ -5,7 +5,7 @@ registry = "https://registry.npmjs.org"
 id = "ahub"
 kind = "npm"
 source = "@staix/agent-hub"
-pin = "0.51.0"
+pin = "0.54.0"
 binaries = ["ahub", "agent-hub"]
 mcp_undo_server = "ahub"
 skill_hosts_skip = ["claude"]
@@ -74,7 +74,7 @@ skills = [
 id = "adec"
 kind = "npm"
 source = "@staix/agent-decide"
-pin = "0.3.0"
+pin = "0.3.1"
 binaries = ["adec"]
 mcp = { server = "adec" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }

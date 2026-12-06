@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};
-use suite_govern::{Ledger, Sources, collect, parse_date, report, status};
+use suite_govern::{Ledger, Sources, collect, load_and_collect, parse_date, report, status};
 
 fn source(kind: &str, label: &str, path: &Path) -> String {
     format!(
@@ -288,4 +288,40 @@ fn ledger_refuses_database_symlink_without_disclosing_its_target() {
         "govern ledger open failed: check directory permissions and database symlinks"
     );
     assert_eq!(fs::read_to_string(target).unwrap(), "unchanged");
+}
+
+#[test]
+fn invalid_sources_file_marks_stored_sources_unknown() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let tee = home.join("tee.json");
+    fs::write(
+        &tee,
+        json!({"at": 1796515200000_i64, "rate_limits":{"seven_day":{"used_percentage":25.0}}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("govern")).unwrap();
+    fs::write(
+        home.join("govern/sources.toml"),
+        source("claude-quota", "claude-tee", &tee),
+    )
+    .unwrap();
+    let first = load_and_collect(home).unwrap();
+    assert_eq!(first.sources[0].state, "ok");
+    let now = parse_date("2026-12-06").unwrap();
+    let ledger = Ledger::open(home).unwrap();
+    let before = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(before["quota"].as_array().unwrap().len(), 1);
+    drop(ledger);
+    let mut invalid = source("claude-quota", "claude-tee", &tee);
+    invalid.push_str(&source("claude-quota", "claude-tee", &tee));
+    fs::write(home.join("govern/sources.toml"), invalid).unwrap();
+    assert!(load_and_collect(home).is_err());
+    let ledger = Ledger::open(home).unwrap();
+    let after = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(after["quota"], json!([]));
+    assert_eq!(after["sources"][0]["state"], "unknown");
+    let cause = after["sources"][0]["cause"].as_str().unwrap();
+    assert!(!cause.contains(home.to_str().unwrap()), "{cause}");
 }

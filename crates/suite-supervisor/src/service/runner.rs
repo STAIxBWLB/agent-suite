@@ -125,8 +125,7 @@ pub fn run(services: Vec<Service>, suite_home: &Path) -> Result<()> {
         .name("suite-govern".to_owned())
         .spawn(move || {
             while !STOP.load(Ordering::SeqCst) {
-                let result = suite_govern::Sources::load(&governor_home)
-                    .and_then(|sources| suite_govern::collect(&governor_home, &sources));
+                let result = suite_govern::load_and_collect(&governor_home);
                 if let Err(error) = result {
                     eprintln!("asuite service: {error}");
                 }

@@ -4,7 +4,7 @@ mod sources;
 
 pub use ledger::Ledger;
 pub use report::{parse_date, report, status};
-pub use sources::{CollectReport, Sources, collect};
+pub use sources::{CollectReport, Sources, collect, load_and_collect};
 
 #[derive(Debug, Clone, Copy)]
 pub struct GovernError(&'static str);

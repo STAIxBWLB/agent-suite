@@ -190,6 +190,24 @@ pub struct CollectReport {
     pub sources: Vec<SourceState>,
 }
 
+/// Load `govern/sources.toml` and collect it. When the file fails to load or
+/// validate, every stored source is marked unknown with the load error as its
+/// cause, so status and report stop showing its last readings as current.
+pub fn load_and_collect(home: &Path) -> Result<CollectReport, GovernError> {
+    match Sources::load(home) {
+        Ok(sources) => collect(home, &sources),
+        Err(error) => {
+            let ledger = Ledger::open(home)?;
+            ledger.0.execute(
+                "UPDATE source SET state='unknown',cause=?1
+                 WHERE state!='unknown' OR cause IS NOT ?1",
+                [error.0],
+            )?;
+            Err(error)
+        }
+    }
+}
+
 pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernError> {
     let mut ledger = Ledger::open(home)?;
     let mut report = CollectReport::default();

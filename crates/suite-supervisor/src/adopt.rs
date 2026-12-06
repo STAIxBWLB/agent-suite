@@ -325,15 +325,6 @@ fn plan_tools(
             planned.already_adopted.push(tool.id.clone());
             continue;
         }
-        let installed = store.version_dir(&tool.id, &current);
-        if suite_current.is_some() && plain_directory(&installed)? {
-            let receipt = store.read_receipt(&tool.id, &current)?;
-            if receipt.source == tool.source {
-                suite_catalog::store::verify_tree(&installed, &receipt)?;
-                planned.already_adopted.push(tool.id.clone());
-                continue;
-            }
-        }
         let suite_previous = activate::pointer(store, &tool.id, "previous")?;
         let differences: Vec<_> = [
             ("current", suite_current.as_ref(), Some(&current)),

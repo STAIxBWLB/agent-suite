@@ -372,6 +372,38 @@ fn adoption_skips_a_newer_active_tool_whose_path_is_already_in_the_suite() {
 }
 
 #[test]
+fn adoption_repoints_a_legacy_link_even_when_the_current_version_is_installed() {
+    let fixture = Fixture::new();
+    let package = stage_suite_version(&fixture, semver::Version::new(2, 0, 0));
+    symlink("2.0.0", package.join("current")).unwrap();
+    let link = fixture.home.join(".local/bin/fixture");
+    let old_link = fs::read_link(&link).unwrap();
+
+    let preview = fixture.checked(&["adopt", "--json"]);
+    assert_eq!(preview["already_adopted"], serde_json::json!([]));
+    assert_eq!(preview["conflicts"], serde_json::json!([]));
+    assert_eq!(preview["tools"][0]["current"], "2.0.0");
+    assert_eq!(fs::read_link(&link).unwrap(), old_link);
+
+    fixture.checked(&["adopt", "--apply", "--json"]);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        fixture.suite.join("bin/fixture")
+    );
+    assert_eq!(
+        fs::read_link(package.join("current")).unwrap(),
+        Path::new("2.0.0")
+    );
+    assert_eq!(
+        fs::read_link(package.join("previous")).unwrap(),
+        Path::new("1.0.0")
+    );
+    let rerun = fixture.checked(&["adopt", "--json"]);
+    assert_eq!(rerun["already_adopted"], serde_json::json!(["fixture"]));
+    assert_eq!(rerun["tools"], serde_json::json!([]));
+}
+
+#[test]
 fn adoption_reports_pointer_conflicts_and_migrates_the_other_tools() {
     let fixture = Fixture::new();
     let current = stage_newer_suite_current(&fixture);

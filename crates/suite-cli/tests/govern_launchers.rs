@@ -180,12 +180,9 @@ fn real_planner_logs_shadow_and_applies_only_enforced_settings() {
     assert!(!String::from_utf8_lossy(&output).contains("sonnet"));
 }
 
-#[test]
-fn valid_adec_abstention_does_not_select_the_local_account() {
+fn claude_account_policy(fixture: &Fixture, settings: &str) -> (PathBuf, PathBuf) {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    let fixture = Fixture::new();
-    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
     let root = fixture.root.path().canonicalize().unwrap();
     let home = root.join("account");
     fs::create_dir(&home).unwrap();
@@ -206,12 +203,44 @@ fn valid_adec_abstention_does_not_select_the_local_account() {
     fs::write(
         fixture.suite.join("govern/policy.toml"),
         format!(
-            "adec = true\n[tool.claude]\nmodel = \"sonnet\"\neffort = \"high\"\n\
-        [[account]]\nlabel = \"work\"\ntool = \"claude\"\nhome = {home:?}\nallow = [\"repo\"]\n\
-        [[repo]]\nid = \"repo\"\npaths = [{root:?}]\n"
+            "{settings}\n[tool.claude]\nmodel = \"sonnet\"\neffort = \"high\"\n\
+            [[account]]\nlabel = \"work\"\ntool = \"claude\"\nhome = {home:?}\nallow = [\"repo\"]\n\
+            [[repo]]\nid = \"repo\"\npaths = [{root:?}]\n"
         ),
     )
     .unwrap();
+    (root, home)
+}
+
+#[test]
+fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
+    let (_, account) = claude_account_policy(
+        &fixture,
+        "account_mode = \"enforce\"\nmodel_mode = \"enforce\"",
+    );
+    let id = "6fa465cf-88cd-4d8c-9822-966d99770880";
+    for args in [&["-p", "prompt"][..], &["--session-id", id, "prompt"][..]] {
+        let output = success(fixture.run("claude", args));
+        let stdout = String::from_utf8(output).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines[2], account.to_str().unwrap());
+        assert_eq!(&lines[4..8], ["--model", "sonnet", "--effort", "high"]);
+        assert_eq!(&lines[8..], args);
+    }
+    let resume = ["--resume", id];
+    assert_eq!(
+        success(fixture.run("claude", &resume)),
+        success(fixture.run(fixture.original.join("claude"), &resume)),
+    );
+}
+
+#[test]
+fn valid_adec_abstention_does_not_select_the_local_account() {
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
+    let (root, _) = claude_account_policy(&fixture, "adec = true");
     let cwd = root.to_str().unwrap();
     let args = ["govern", "plan", "claude", "--cwd", cwd, "--json"];
     let local: serde_json::Value = serde_json::from_slice(&success(fixture.asuite(&args))).unwrap();

@@ -10,17 +10,37 @@ pub struct LaunchOverrides {
 
 impl LaunchPlan {
     pub fn existing_session(&self, args: &[OsString]) -> bool {
-        let resume_flag = has_option(
-            args,
-            &["--resume", "--continue", "--session", "--session-id", "-r"],
-        );
-        let continue_flag = self.tool == ToolKind::Claude && has_option(args, &["-c"]);
-        let codex_command = self.tool == ToolKind::Codex
-            && args
+        match self.tool {
+            ToolKind::Claude => has_option(args, &["--resume", "-r", "--continue", "-c"]),
+            ToolKind::Codex => args
                 .iter()
                 .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "resume" || arg == "fork");
-        resume_flag || continue_flag || codex_command
+                .any(|arg| arg == "resume" || arg == "fork"),
+            ToolKind::Kimi => has_option(args, &["--session", "-S", "--continue", "-c"]),
+            ToolKind::Qwen => has_option(
+                args,
+                &[
+                    "--resume",
+                    "-r",
+                    "--continue",
+                    "-c",
+                    "--session",
+                    "--session-id",
+                ],
+            ),
+            ToolKind::Pi => has_option(
+                args,
+                &[
+                    "--resume",
+                    "-r",
+                    "--continue",
+                    "-c",
+                    "--session",
+                    "--session-id",
+                    "--fork",
+                ],
+            ),
+        }
     }
 
     pub fn mcp_config<'a>(&self, policy: &'a Policy, args: &[OsString]) -> Option<&'a toml::Table> {
@@ -54,17 +74,21 @@ impl LaunchPlan {
             ToolKind::Qwen => "QWEN_HOME",
             ToolKind::Pi => "PI_CODING_AGENT_DIR",
         };
-        if preset(home)
-            || (self.tool == ToolKind::Kimi && preset("KIMI_HOME"))
-            || has(&[
-                "--home",
-                "--profile",
-                "-p",
-                "--settings",
-                "--config",
-                "--config-file",
-            ])
-        {
+        let user_config = match self.tool {
+            ToolKind::Claude => has(&["--settings", "--mcp-config"]),
+            // Inline TOML overrides can set any key, including in an inline table.
+            ToolKind::Codex => {
+                has(&["--config", "--profile"])
+                    || options.clone().any(|arg| {
+                        let arg = arg.to_string_lossy();
+                        arg.starts_with("-c") || arg.starts_with("-p")
+                    })
+            }
+            ToolKind::Kimi => has(&["--config", "--config-file"]),
+            ToolKind::Qwen => has(&["--mcp-config"]),
+            ToolKind::Pi => has(&["--session-dir"]),
+        };
+        if preset(home) || (self.tool == ToolKind::Kimi && preset("KIMI_HOME")) || user_config {
             if policy.account_mode != Mode::Off {
                 self.reason = format!("home preset; {}", self.reason);
             }
@@ -78,12 +102,6 @@ impl LaunchPlan {
             launch.env.insert(home, value.to_owned());
         }
 
-        // A Codex override may use any TOML key, including a quoted key or
-        // an inline table. Preserve the person's whole config in that case.
-        let user_config = has(&["-c", "--config", "--profile", "-p", "--settings"])
-            || options
-                .clone()
-                .any(|arg| self.tool == ToolKind::Codex && arg.to_string_lossy().starts_with("-c"));
         if policy.model_mode == Mode::Enforce && !user_config {
             match self.tool {
                 ToolKind::Claude => {

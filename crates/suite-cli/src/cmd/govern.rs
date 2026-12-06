@@ -141,12 +141,20 @@ fn launch_plan(
         let mut command = std::process::Command::new(home.join("bin/adec"));
         command.args(["route", "placement", "--request", "-", "--json"]);
         let request = serde_json::to_vec(request).ok()?;
-        let response = suite_shim::launch::bounded_output(
+        let (status, response) = suite_shim::launch::bounded_output(
             &mut command,
             Some(&request),
             Duration::from_millis(140),
         )?;
-        serde_json::from_slice(&response).ok()
+        let response: serde_json::Value = serde_json::from_slice(&response).ok()?;
+        // The pinned adec placement CLI emits a valid proposal with exit 3
+        // when it abstains. An abstention must not trigger local placement.
+        let abstained = response["abstain"].as_bool()?;
+        match status.code() {
+            Some(0) if !abstained => Some(response),
+            Some(3) if abstained => Some(response),
+            _ => None,
+        }
     })?;
     if launcher {
         let mut overrides =

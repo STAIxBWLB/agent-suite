@@ -187,3 +187,51 @@ fn real_planner_logs_shadow_and_applies_only_enforced_settings() {
     );
     assert!(!String::from_utf8_lossy(&output).contains("sonnet"));
 }
+
+#[test]
+fn valid_adec_abstention_does_not_select_the_local_account() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
+    let root = fixture.root.path().canonicalize().unwrap();
+    let home = root.join("account");
+    fs::create_dir(&home).unwrap();
+    let tee = root.join("quota.json");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    fs::write(
+        &tee,
+        serde_json::json!({"at":now.as_millis(), "rate_limits":{"five_hour":{
+            "used_percentage":10, "resets_at": (now + Duration::from_secs(9000)).as_secs()
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let sources = suite_govern::Sources::parse(&format!(
+        "[[source]]\nkind = \"claude-quota\"\nlabel = \"quota\"\naccount = \"work\"\npath = {tee:?}\n"
+    )).unwrap();
+    suite_govern::collect(&fixture.suite, &sources).unwrap();
+    fs::write(
+        fixture.suite.join("govern/policy.toml"),
+        format!(
+            "adec = true\n[tool.claude]\nmodel = \"sonnet\"\neffort = \"high\"\n\
+        [[account]]\nlabel = \"work\"\ntool = \"claude\"\nhome = {home:?}\nallow = [\"repo\"]\n\
+        [[repo]]\nid = \"repo\"\npaths = [{root:?}]\n"
+        ),
+    )
+    .unwrap();
+    let cwd = root.to_str().unwrap();
+    let args = ["govern", "plan", "claude", "--cwd", cwd, "--json"];
+    let local: serde_json::Value = serde_json::from_slice(&success(fixture.asuite(&args))).unwrap();
+    assert_eq!(local["account"], "work");
+    script(
+        &fixture.suite.join("bin/adec"),
+        r#"/bin/cat >/dev/null
+printf '%s' '{"tool":"claude","repoId":"repo","account":null,"abstain":true}'
+exit 3"#,
+    );
+    let abstained: serde_json::Value =
+        serde_json::from_slice(&success(fixture.asuite(&args))).unwrap();
+    assert!(abstained["account"].is_null());
+    assert_eq!(abstained["reason"], "adec placement abstained");
+}

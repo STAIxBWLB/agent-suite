@@ -12,7 +12,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -140,7 +140,10 @@ fn launch_options(
         .arg(cwd)
         .args(["--json", "--launcher", "--"])
         .args(args);
-    let bytes = read_command(&mut command, None, DEADLINE, true)?;
+    let (status, bytes) = read_command(&mut command, None, DEADLINE, true)?;
+    if !status.success() {
+        return None;
+    }
     serde_json::from_slice::<LaunchOptions>(&bytes)
         .ok()
         .filter(LaunchOptions::valid)
@@ -158,7 +161,7 @@ pub fn bounded_output(
     command: &mut Command,
     input: Option<&[u8]>,
     timeout: Duration,
-) -> Option<Vec<u8>> {
+) -> Option<(ExitStatus, Vec<u8>)> {
     read_command(command, input, timeout, false)
 }
 
@@ -167,7 +170,7 @@ fn read_command(
     mut input: Option<&[u8]>,
     timeout: Duration,
     isolated: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(ExitStatus, Vec<u8>)> {
     let deadline = Instant::now() + timeout;
     if isolated {
         command.process_group(0);
@@ -222,7 +225,7 @@ fn read_command(
             // outlive the deadline after its parent is reaped.
             if eof && let Some(status) = child.try_wait().ok()? {
                 reaped = true;
-                return (status.success() && stdin.is_none()).then_some(bytes);
+                return stdin.is_none().then_some((status, bytes));
             }
             thread::sleep(Duration::from_millis(2));
         }

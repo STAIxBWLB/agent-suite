@@ -8,6 +8,19 @@ use suite_catalog::{Result, activate};
 use suite_hosts::{launcher, receipt::Image};
 use suite_shim::launch::{self, INSTALLED, LauncherReceipt, TOOLS};
 
+pub(super) fn check_state_paths(context: &Context) -> Result<()> {
+    let home = context.store.home();
+    let policy = suite_govern::Policy::load(home)
+        .map_err(|error| format!("{error}; check govern/policy.toml before retrying"))?;
+    policy.check_state_path(home).map_err(|error| {
+        format!("{error}; set AGENT_SUITE_HOME to a directory outside the account homes")
+    })?;
+    policy
+        .check_state_path(&context.user_bin)
+        .map_err(|error| format!("{error}; use a launcher user bin outside the account homes"))?;
+    Ok(())
+}
+
 pub(super) fn actions(
     context: &Context,
     options: &Options,

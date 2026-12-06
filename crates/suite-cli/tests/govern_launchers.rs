@@ -183,7 +183,7 @@ fn real_planner_logs_shadow_and_applies_only_enforced_settings() {
     assert!(!String::from_utf8_lossy(&output).contains("sonnet"));
 }
 
-fn claude_account_policy(fixture: &Fixture, settings: &str) -> (PathBuf, PathBuf) {
+fn account_policy(fixture: &Fixture, tool: &str, settings: &str) -> (PathBuf, PathBuf) {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let root = fixture.root.path().canonicalize().unwrap();
@@ -203,11 +203,20 @@ fn claude_account_policy(fixture: &Fixture, settings: &str) -> (PathBuf, PathBuf
         "[[source]]\nkind = \"claude-quota\"\nlabel = \"quota\"\naccount = \"work\"\npath = {tee:?}\n"
     )).unwrap();
     suite_govern::collect(&fixture.suite, &sources).unwrap();
+    if tool != "claude" {
+        // The collector has no Kimi or Qwen quota source. Exercise routing
+        // against a fresh ledger measurement for the tool under test.
+        let ledger = rusqlite::Connection::open(fixture.suite.join("govern/ledger.db")).unwrap();
+        assert_eq!(
+            ledger.execute("UPDATE quota SET tool=?1", [tool]).unwrap(),
+            1
+        );
+    }
     fs::write(
         fixture.suite.join("govern/policy.toml"),
         format!(
-            "{settings}\n[tool.claude]\nmodel = \"sonnet\"\neffort = \"high\"\n\
-            [[account]]\nlabel = \"work\"\ntool = \"claude\"\nhome = {home:?}\nallow = [\"repo\"]\n\
+            "{settings}\n[tool.{tool}]\nmodel = \"sonnet\"\neffort = \"high\"\n\
+            [[account]]\nlabel = \"work\"\ntool = \"{tool}\"\nhome = {home:?}\nallow = [\"repo\"]\n\
             [[repo]]\nid = \"repo\"\npaths = [{root:?}]\n"
         ),
     )
@@ -219,8 +228,9 @@ fn claude_account_policy(fixture: &Fixture, settings: &str) -> (PathBuf, PathBuf
 fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
     let fixture = Fixture::new();
     success(fixture.sync(vec!["--tools", "claude", "--apply"]));
-    let (_, account) = claude_account_policy(
+    let (_, account) = account_policy(
         &fixture,
+        "claude",
         "account_mode = \"enforce\"\nmodel_mode = \"enforce\"",
     );
     let id = "6fa465cf-88cd-4d8c-9822-966d99770880";
@@ -237,6 +247,86 @@ fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
             success(fixture.run("claude", &resumed)),
             success(fixture.run(fixture.original.join("claude"), &resumed)),
         );
+    }
+}
+
+#[test]
+fn kimi_resume_aliases_preserve_the_session_and_qwen_session_id_enforces_account() {
+    for (tool, variable) in [("kimi", "KIMI_CODE_HOME"), ("qwen", "QWEN_HOME")] {
+        let fixture = Fixture::new();
+        script(
+            &fixture.original.join(tool),
+            &format!(r#"printf '%s\n' "${{{variable}-unset}}" "$@""#),
+        );
+        success(fixture.sync(vec!["--tools", tool, "--apply"]));
+        let (_, account) = account_policy(&fixture, tool, "account_mode = \"enforce\"");
+        let args = if tool == "kimi" {
+            ["--session", "existing"]
+        } else {
+            ["--session-id", "new"]
+        };
+        if tool == "kimi" {
+            assert_eq!(
+                success(fixture.run(tool, &["prompt"])),
+                format!("{}\nprompt\n", account.display()).into_bytes()
+            );
+            for flag in [args[0], "--resume", "-r"] {
+                let resumed = [flag, args[1]];
+                assert_eq!(
+                    success(fixture.run(tool, &resumed)),
+                    success(fixture.run(fixture.original.join(tool), &resumed))
+                );
+            }
+        } else {
+            assert_eq!(
+                success(fixture.run(tool, &args)),
+                format!("{}\n--session-id\nnew\n", account.display()).into_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_refuses_launcher_writes_inside_an_account_home_before_locking() {
+    for suite_inside_account in [true, false] {
+        let fixture = Fixture::new();
+        let account = if suite_inside_account {
+            fixture.suite.parent().unwrap()
+        } else {
+            &fixture.home
+        };
+        let govern = fixture.suite.join("govern");
+        fs::create_dir_all(&govern).unwrap();
+        let policy =
+            format!("[[account]]\nlabel = \"work\"\ntool = \"claude\"\nhome = {account:?}\n");
+        fs::write(govern.join("policy.toml"), &policy).unwrap();
+        for flags in [vec!["--apply"], vec!["--undo"]] {
+            let output = fixture.sync(flags);
+            assert!(!output.status.success());
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                message.contains("govern state cannot be written inside an account home"),
+                "{message}"
+            );
+            let next_step = if suite_inside_account {
+                "set AGENT_SUITE_HOME"
+            } else {
+                "use a launcher user bin"
+            };
+            assert!(message.contains(next_step), "{message}");
+            assert!(!fixture.suite.join(".lock").exists());
+            assert!(!fixture.suite.join("bin").exists());
+            assert!(!govern.join("launchers").exists());
+            assert_eq!(fs::read_dir(&fixture.user_bin).unwrap().count(), 0);
+            assert_eq!(
+                fs::read_to_string(govern.join("policy.toml")).unwrap(),
+                policy
+            );
+        }
     }
 }
 
@@ -273,7 +363,7 @@ fn claude_autocompact_flag_takes_precedence_over_enforced_context() {
 fn valid_adec_abstention_does_not_select_the_local_account() {
     let fixture = Fixture::new();
     success(fixture.sync(vec!["--tools", "claude", "--apply"]));
-    let (root, _) = claude_account_policy(&fixture, "adec = true");
+    let (root, _) = account_policy(&fixture, "claude", "adec = true");
     let cwd = root.to_str().unwrap();
     let args = ["govern", "plan", "claude", "--cwd", cwd, "--json"];
     let local: serde_json::Value = serde_json::from_slice(&success(fixture.asuite(&args))).unwrap();

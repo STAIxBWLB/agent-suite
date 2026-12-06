@@ -26,18 +26,14 @@ impl LaunchPlan {
                 .iter()
                 .take_while(|arg| *arg != "--")
                 .any(|arg| arg == "resume" || arg == "fork"),
-            ToolKind::Kimi => has_option(args, &["--session", "-S", "--continue", "-c"]),
-            ToolKind::Qwen => has_option(
+            ToolKind::Kimi => has_option(
                 args,
-                &[
-                    "--resume",
-                    "-r",
-                    "--continue",
-                    "-c",
-                    "--session",
-                    "--session-id",
-                ],
+                &["--session", "-S", "--continue", "-c", "--resume", "-r"],
             ),
+            ToolKind::Qwen => {
+                has_option(args, &["--resume", "-r", "--continue", "-c", "--session"])
+            }
+            // Pi can open an existing session with --session-id.
             ToolKind::Pi => has_option(
                 args,
                 &[

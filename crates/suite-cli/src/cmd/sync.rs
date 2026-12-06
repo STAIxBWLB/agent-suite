@@ -158,6 +158,9 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     if hosts.contains("agy") && workspace.is_none() {
         return Err("agy uses a project config; pass --workspace <dir>".into());
     }
+    if hosts.contains("launchers") && (options.apply || options.undo) {
+        launchers::check_state_paths(context)?;
+    }
     let store_lock = if (options.apply || options.undo)
         && (context.store.home().exists() || (options.apply && hosts.contains("launchers")))
     {

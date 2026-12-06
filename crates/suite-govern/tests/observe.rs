@@ -1,0 +1,198 @@
+use serde_json::{Value, json};
+use std::{fs, io::Write, path::Path};
+use suite_govern::{Ledger, Sources, collect, parse_date, report, status};
+
+fn source(kind: &str, label: &str, path: &Path) -> String {
+    format!(
+        "[[source]]\nkind = {kind:?}\nlabel = {label:?}\npath = {:?}\n",
+        path.to_str().unwrap()
+    )
+}
+
+fn claude(id: usize, context: u32, cost: f64, private: &str) -> Value {
+    json!({
+        "type": "assistant", "sessionId": "private@example.invalid",
+        "cwd": private, "timestamp": format!("2026-12-06T00:{:02}:{:02}Z", id / 60,id % 60),
+        "costUSD": cost, "message": {
+            "id": format!("id-{id}"), "content": "private message", "usage": {
+                "input_tokens": context, "output_tokens": 10, "cache_read_input_tokens": 0
+            }
+        }
+    })
+}
+
+fn codex(input: u32, total: u32) -> Value {
+    json!({"type":"event_msg","timestamp":"2026-12-06T00:00:00Z","payload":{
+        "type":"token_count","info":{
+            "last_token_usage":{"input_tokens":input,"cached_input_tokens":100,"output_tokens":20},
+            "total_token_usage":{"input_tokens":total,"output_tokens":20}
+        }
+    }})
+}
+
+fn append(path: &Path, row: Value) {
+    writeln!(
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap(),
+        "{row}"
+    )
+    .unwrap();
+}
+
+#[test]
+fn headline_shares_are_incremental_and_private() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let transcript = home.join("transcript.jsonl");
+    let rollout = home.join("rollout.jsonl");
+    let threads = home.join("state_5.sqlite");
+    let db = rusqlite::Connection::open(&threads).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT, rollout_path TEXT)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1,?2)",
+        ["org-hidden", rollout.to_str().unwrap()],
+    )
+    .unwrap();
+    for id in 0..204 {
+        append(
+            &transcript,
+            claude(
+                id,
+                if id < 102 { 10 } else { 250_000 },
+                if id < 200 { 1.0 } else { 25.0 },
+                home.to_str().unwrap(),
+            ),
+        );
+    }
+    append(
+        &transcript,
+        claude(203, 250_000, 25.0, home.to_str().unwrap()),
+    );
+    append(&rollout, codex(450_000, 450_000));
+    append(&rollout, codex(150_000, 600_000));
+    let config = source("claude-transcript", "study", &transcript)
+        + &source("codex-threads", "codex-study", &threads);
+    let sources = Sources::parse(&config).unwrap();
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 206);
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 0);
+    let ledger = Ledger::open(home).unwrap();
+    let report = report(&ledger, None).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    let headline = &json["headline"];
+    assert_eq!(headline["claude_context_above_200k_call_share"], 0.5);
+    assert_eq!(headline["claude_context_above_200k_cost_share"], 0.66);
+    assert_eq!(headline["claude_after_200_cost_share"], 100.0 / 300.0);
+    assert_eq!(headline["codex_context_above_400k_input_share"], 0.75);
+    let status = status(&ledger, parse_date("2026-12-06").unwrap()).unwrap();
+    for output in [
+        report.markdown(),
+        json.to_string(),
+        status.markdown(),
+        serde_json::to_string(&status).unwrap(),
+        String::from_utf8_lossy(&fs::read(home.join("govern/ledger.db")).unwrap()).into_owned(),
+    ] {
+        for private in [
+            "private@example.invalid",
+            "org-hidden",
+            "private message",
+            home.to_str().unwrap(),
+        ] {
+            assert!(!output.contains(private));
+        }
+    }
+}
+
+#[test]
+fn bad_source_discards_whole_pass_and_can_recover() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let transcript = home.join("input");
+    append(&transcript, claude(0, 100, 1.0, "fixture"));
+    let clean = fs::read(&transcript).unwrap();
+    append(&transcript, json!({"type":"unknown"}));
+    let sources = Sources::parse(&source("claude-transcript", "broken", &transcript)).unwrap();
+    let result = collect(home, &sources).unwrap();
+    assert_eq!(result.added_calls, 0);
+    assert_eq!(result.sources[0].state, "unknown");
+    assert_eq!(
+        result.sources[0].cause.as_deref(),
+        Some("unknown record shape")
+    );
+    let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+    assert_eq!(
+        outside
+            .query_row("SELECT count(*) FROM calls", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    fs::write(&transcript, clean).unwrap();
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
+}
+
+#[test]
+fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let now = parse_date("2026-12-06T02:30:00Z").unwrap();
+    let reset = parse_date("2026-12-06T05:00:00Z").unwrap();
+    let ms = |t: std::time::SystemTime| {
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    };
+    let at = ms(now);
+    let reset = ms(reset);
+    let tee = home.join("quota.json");
+    let budget = home.join("budget.json");
+    let wire = home.join("wire.jsonl");
+    let gateway = home.join("storage.sqlite");
+    fs::write(
+        &tee,
+        json!({"at":at,"rate_limits":{"five_hour":{
+            "used_percentage":75,"resets_at":reset/1000
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &budget,
+        json!({"budget":{"codex":{"windows":[{
+        "id":"5h","kind":"native","used":0.25,"at":at,"resetsAt":reset,
+        "stale":false,"source":"ignore user data"
+    }]}},"gate":0.8})
+        .to_string(),
+    )
+    .unwrap();
+    append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
+    append(
+        &wire,
+        json!({"type":"usage.record","time":at,"usageScope":"turn","usage":{
+            "inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20
+        }}),
+    );
+    let db = rusqlite::Connection::open(&gateway).unwrap();
+    db.execute_batch("CREATE TABLE usage_history(id INTEGER PRIMARY KEY,timestamp TEXT,
+        tokens_input INTEGER,tokens_cache_read INTEGER,tokens_cache_creation INTEGER,tokens_output INTEGER);
+        INSERT INTO usage_history VALUES(1,'2026-12-06T00:00:00Z',20,2,3,4);").unwrap();
+    let config = source("claude-quota", "claude-tee", &tee)
+        + &source("ahub-budget", "hub-budget", &budget)
+        + "budget_key = \"codex\"\n"
+        + &source("kimi-wire", "kimi-log", &wire)
+        + &source("gateway-history", "gateway-log", &gateway);
+    let sources = Sources::parse(&config).unwrap();
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 2);
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 0);
+    let ledger = Ledger::open(home).unwrap();
+    let status = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(status["quota"][0]["pace"], 0.5);
+    assert_eq!(status["quota"][1]["pace"], 1.5);
+    assert!(status["quota"][0]["exhaustion_ms"].is_null());
+    assert!(status["quota"][1]["exhaustion_ms"].as_i64().is_some());
+    let report =
+        serde_json::to_value(report(&ledger, Some(parse_date("2026-12-05").unwrap())).unwrap())
+            .unwrap();
+    assert_eq!(report["tools"]["kimi"]["cache_read"], 200);
+    assert_eq!(report["tools"]["gateway"]["output"], 4);
+}

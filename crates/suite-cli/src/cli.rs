@@ -4,6 +4,8 @@ mod adopt;
 mod blocks;
 #[path = "cmd/doctor.rs"]
 mod doctor;
+#[path = "cmd/govern.rs"]
+mod govern;
 #[path = "cmd/mcp_shim.rs"]
 mod mcp_shim;
 #[path = "cmd/ps.rs"]
@@ -139,6 +141,11 @@ enum Command {
         apply: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect observed usage and quota.
+    Govern {
+        #[command(subcommand)]
+        command: govern::Command,
     },
     /// Show command usage.
     Help,
@@ -307,6 +314,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Secrets { command } => secrets::run(context.store.home(), command),
         Command::Service { command } => service::run(&context, command),
         Command::Adopt { apply, json } => adopt::run(&context, apply, json),
+        Command::Govern { command } => govern::run(context.store.home(), command),
         Command::Help | Command::Version | Command::Structure { .. } => {
             unreachable!("handled before loading the store")
         }

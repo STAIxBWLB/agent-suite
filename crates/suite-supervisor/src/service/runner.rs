@@ -13,6 +13,7 @@ use suite_catalog::Result;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
+const GOVERN_INTERVAL: Duration = Duration::from_secs(300);
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The delay before the next start and the backoff after it. A run of at
@@ -118,6 +119,23 @@ pub fn run(services: Vec<Service>, suite_home: &Path) -> Result<()> {
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+    let governor_home = suite_home.to_owned();
+    if std::thread::Builder::new()
+        .name("suite-govern".to_owned())
+        .spawn(move || {
+            while !STOP.load(Ordering::SeqCst) {
+                let result = suite_govern::Sources::load(&governor_home)
+                    .and_then(|sources| suite_govern::collect(&governor_home, &sources));
+                if let Err(error) = result {
+                    eprintln!("asuite service: {error}");
+                }
+                std::thread::park_timeout(GOVERN_INTERVAL);
+            }
+        })
+        .is_err()
+    {
+        eprintln!("asuite service: cannot start govern collector");
     }
     let now = Instant::now();
     let mut slots: Vec<Slot> = services

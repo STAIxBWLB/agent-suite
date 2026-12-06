@@ -31,6 +31,42 @@ pub fn root(hub: &Path) -> Result<PathBuf> {
     Ok(canonical(hub)?.join("console/plugins"))
 }
 
+/// Refuse an explicit arev takeover until the upstream writer releases its slot.
+pub fn check_arev_takeover(hub: &Path) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{fs, io, path::Component};
+
+    // arev resolves the absolute manifest lexically before hashing it.
+    // See contracts/fixtures/arev-setup/setup.ts at v0.20.1.
+    let mut home = PathBuf::from("/");
+    for component in hub.components() {
+        match component {
+            Component::Normal(segment) => home.push(segment),
+            Component::ParentDir => {
+                home.pop();
+            }
+            _ => {}
+        }
+    }
+    let manifest = home.join("console/plugins/arev.json");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(manifest.to_string_lossy().as_bytes())
+    );
+    let receipt = home
+        .join("setup")
+        .join(format!("console-{}.json", &key[..16]));
+    match fs::symlink_metadata(&receipt) {
+        Ok(_) => Err(refuse(
+            "arev-setup-receipt",
+            &manifest,
+            "run arev setup console --undo before asuite sync --hosts console --tools arev --apply",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn target(root: &Path, tool: &str) -> Result<Target> {
     if tool.is_empty()
         || !tool

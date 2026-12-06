@@ -134,7 +134,11 @@ fn launch_plan(
         let adec_home = std::env::var_os("ADEC_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".adec")))?;
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join(".adec"))
+            })?;
         policy
             .check_state_path(&std::env::current_dir().ok()?.join(adec_home).join("shadow"))
             .ok()?;

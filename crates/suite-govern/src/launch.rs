@@ -11,7 +11,17 @@ pub struct LaunchOverrides {
 impl LaunchPlan {
     pub fn existing_session(&self, args: &[OsString]) -> bool {
         match self.tool {
-            ToolKind::Claude => has_option(args, &["--resume", "-r", "--continue", "-c"]),
+            ToolKind::Claude => has_option(
+                args,
+                &[
+                    "--resume",
+                    "-r",
+                    "--continue",
+                    "-c",
+                    "--teleport",
+                    "--from-pr",
+                ],
+            ),
             ToolKind::Codex => args
                 .iter()
                 .take_while(|arg| *arg != "--")
@@ -131,7 +141,9 @@ impl LaunchPlan {
             && !user_config
         {
             match self.tool {
-                ToolKind::Claude if !preset("CLAUDE_CODE_AUTO_COMPACT_WINDOW") => {
+                ToolKind::Claude
+                    if !preset("CLAUDE_CODE_AUTO_COMPACT_WINDOW") && !has(&["--autocompact"]) =>
+                {
                     launch
                         .env
                         .insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW", tokens.to_string());

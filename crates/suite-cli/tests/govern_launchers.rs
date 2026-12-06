@@ -41,8 +41,9 @@ impl Fixture {
         }
     }
 
-    fn run(&self, program: impl AsRef<Path>, args: &[&str]) -> Output {
-        Command::new(program.as_ref())
+    fn command(&self, program: impl AsRef<Path>) -> Command {
+        let mut command = Command::new(program.as_ref());
+        command
             .env_clear()
             .env("HOME", &self.home)
             .env("AGENT_SUITE_HOME", &self.suite)
@@ -52,10 +53,12 @@ impl Fixture {
                 "PATH",
                 std::env::join_paths([&self.user_bin, &self.original]).unwrap(),
             )
-            .current_dir(self.root.path())
-            .args(args)
-            .output()
-            .unwrap()
+            .current_dir(self.root.path());
+        command
+    }
+
+    fn run(&self, program: impl AsRef<Path>, args: &[&str]) -> Output {
+        self.command(program).args(args).output().unwrap()
     }
 
     fn asuite(&self, args: &[&str]) -> Output {
@@ -229,11 +232,41 @@ fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
         assert_eq!(&lines[4..8], ["--model", "sonnet", "--effort", "high"]);
         assert_eq!(&lines[8..], args);
     }
-    let resume = ["--resume", id];
-    assert_eq!(
-        success(fixture.run("claude", &resume)),
-        success(fixture.run(fixture.original.join("claude"), &resume)),
+    for resumed in [["--resume", id], ["--teleport", id], ["--from-pr", "42"]] {
+        assert_eq!(
+            success(fixture.run("claude", &resumed)),
+            success(fixture.run(fixture.original.join("claude"), &resumed)),
+        );
+    }
+}
+
+#[test]
+fn claude_autocompact_flag_takes_precedence_over_enforced_context() {
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "claude", "--apply"]));
+    success(fixture.asuite(&["govern", "status", "--json"]));
+    fs::write(
+        fixture.suite.join("govern/policy.toml"),
+        "context_mode = \"enforce\"\n[tool.claude]\ncompact_tokens = 50000\n",
+    )
+    .unwrap();
+    script(
+        &fixture.original.join("claude"),
+        r#"printf '%s\n' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" "$@""#,
     );
+    assert_eq!(
+        success(fixture.run("claude", &["prompt"])),
+        b"50000\nprompt\n",
+    );
+    for args in [
+        &["--autocompact", "auto", "prompt"][..],
+        &["--autocompact=64000", "prompt"][..],
+    ] {
+        assert_eq!(
+            success(fixture.run("claude", args)),
+            success(fixture.run(fixture.original.join("claude"), args)),
+        );
+    }
 }
 
 #[test]
@@ -248,11 +281,24 @@ fn valid_adec_abstention_does_not_select_the_local_account() {
     script(
         &fixture.suite.join("bin/adec"),
         r#"/bin/cat >/dev/null
+printf '%s' 'invoked' > adec-called
 printf '%s' '{"tool":"claude","repoId":"repo","account":null,"abstain":true}'
 exit 3"#,
     );
+    for adec_home in [None, Some("")] {
+        let mut command = fixture.command(env!("CARGO_BIN_EXE_asuite"));
+        command.env("HOME", "");
+        if let Some(value) = adec_home {
+            command.env("ADEC_HOME", value);
+        }
+        let output = success(command.args(args).output().unwrap());
+        let local: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(local["account"], "work");
+        assert!(!root.join("adec-called").exists());
+    }
     let abstained: serde_json::Value =
         serde_json::from_slice(&success(fixture.asuite(&args))).unwrap();
     assert!(abstained["account"].is_null());
     assert_eq!(abstained["reason"], "adec placement abstained");
+    assert!(root.join("adec-called").is_file());
 }

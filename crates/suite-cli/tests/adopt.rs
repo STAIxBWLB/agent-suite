@@ -309,3 +309,125 @@ fn adoption_and_gc_refuse_a_suite_store_inside_hub_releases() {
     );
     assert!(!release.join("pkgs").exists());
 }
+
+fn stage_newer_suite_current(fixture: &Fixture) -> PathBuf {
+    use std::collections::BTreeMap;
+    use suite_catalog::{
+        catalog::Catalog,
+        store::{StagedPackage, Store},
+    };
+
+    let store = Store::new(&fixture.suite);
+    let catalog = Catalog::load(&fixture.suite).unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    let version = semver::Version::new(3, 0, 0);
+    store
+        .install_staged(tool, &version, |root| {
+            let executable = root.join("fixture");
+            fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+            Ok(StagedPackage {
+                binaries: BTreeMap::from([("fixture".into(), PathBuf::from("fixture"))]),
+                ..StagedPackage::default()
+            })
+        })
+        .unwrap();
+    let pointer = store.package_dir("fixture").join("current");
+    symlink("3.0.0", &pointer).unwrap();
+    assert!(!store.package_dir("fixture").join("2.0.0").exists());
+    pointer
+}
+
+#[test]
+fn adoption_skips_a_newer_active_tool_whose_path_is_already_in_the_suite() {
+    let fixture = Fixture::new();
+    let current = stage_newer_suite_current(&fixture);
+    let bin = fixture.suite.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let launcher = bin.join("fixture");
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_link = fixture.home.join(".local/bin/fixture");
+    fs::remove_file(&path_link).unwrap();
+    symlink(&launcher, &path_link).unwrap();
+    for args in [
+        ["adopt", "--json"].as_slice(),
+        ["adopt", "--apply", "--json"].as_slice(),
+    ] {
+        let report = fixture.checked(args);
+        assert_eq!(report["already_adopted"], serde_json::json!(["fixture"]));
+        assert_eq!(report["tools"], serde_json::json!([]));
+        assert_eq!(report["conflicts"], serde_json::json!([]));
+        assert_eq!(fs::read_link(&current).unwrap(), Path::new("3.0.0"));
+        assert_eq!(fs::read_link(&path_link).unwrap(), launcher);
+    }
+    assert!(!fixture.suite.join("pkgs/fixture/2.0.0").exists());
+}
+
+#[test]
+fn adoption_reports_pointer_conflicts_and_migrates_the_other_tools() {
+    let fixture = Fixture::new();
+    let current = stage_newer_suite_current(&fixture);
+    let fixture_link = fixture.home.join(".local/bin/fixture");
+    let original = fs::read_link(&fixture_link).unwrap();
+    let catalog = fixture.suite.join("catalog.toml");
+    let contents = fs::read_to_string(&catalog).unwrap();
+    fs::write(
+        catalog,
+        format!(
+            r#"{contents}
+
+[[tools]]
+id = "second"
+kind = "npm"
+source = "@example/second"
+binaries = ["second"]
+"#
+        ),
+    )
+    .unwrap();
+    let second = fixture.legacy.with_file_name("second");
+    let prefix = second.join("1.0.0");
+    let source = prefix.join("lib/node_modules/@example/second");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("package.json"),
+        r#"{"name":"@example/second","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::create_dir(prefix.join("bin")).unwrap();
+    let executable = prefix.join("bin/second");
+    fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("1.0.0", second.join("current")).unwrap();
+    let second_link = fixture.home.join(".local/bin/second");
+    symlink(second.join("current/bin/second"), &second_link).unwrap();
+
+    let preview = fixture.checked(&["adopt", "--json"]);
+    assert_eq!(preview["tools"][0]["id"], "second");
+    assert_eq!(preview["conflicts"][0]["id"], "fixture");
+    let reason = preview["conflicts"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("suite current is 3.0.0, legacy current is 2.0.0"),
+        "{reason}"
+    );
+    assert!(reason.contains("reconcile its pointers"), "{reason}");
+    let human = fixture.run(&["adopt"]);
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human.contains("Conflicts") && human.contains(reason),
+        "{human}"
+    );
+
+    let applied = fixture.checked(&["adopt", "--apply", "--json"]);
+    assert_eq!(applied["conflicts"], preview["conflicts"]);
+    assert_eq!(applied["activation"]["changes"][0]["id"], "second");
+    assert_eq!(
+        fs::read_link(&second_link).unwrap(),
+        fixture.suite.join("bin/second")
+    );
+    assert_eq!(fs::read_link(&fixture_link).unwrap(), original);
+    assert_eq!(fs::read_link(current).unwrap(), Path::new("3.0.0"));
+    assert!(!fixture.suite.join("pkgs/fixture/2.0.0").exists());
+}

@@ -94,6 +94,10 @@ fn sync_previews_and_undo_restores_all_agent_command_resolution() {
         assert!(!fixture.user_bin.join(tool).exists());
     }
     success(fixture.sync(vec!["--apply"]));
+    assert_eq!(
+        fs::read_link(fixture.suite.join("bin/.asuite-govern-launcher")).unwrap(),
+        Path::new("asuite")
+    );
     success(fixture.asuite(&["govern", "off"]));
     for tool in AGENTS {
         assert!(fixture.user_bin.join(tool).is_symlink());

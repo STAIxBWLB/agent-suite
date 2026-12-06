@@ -136,7 +136,7 @@ fn launch_plan(
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".adec")))?;
         policy
-            .check_state_path(&std::env::current_dir().ok()?.join(adec_home))
+            .check_state_path(&std::env::current_dir().ok()?.join(adec_home).join("shadow"))
             .ok()?;
         let mut command = std::process::Command::new(home.join("bin/adec"));
         command.args(["route", "placement", "--request", "-", "--json"]);

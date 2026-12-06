@@ -18,7 +18,6 @@ use std::{
 };
 
 pub const TOOLS: [&str; 5] = ["claude", "codex", "kimi", "qwen", "pi"];
-pub const BINARY: &str = "asuite-govern-launcher";
 pub const INSTALLED: &str = ".asuite-govern-launcher";
 const DEADLINE: Duration = Duration::from_millis(300);
 const RESPONSE_LIMIT: usize = 64 * 1024;
@@ -87,7 +86,13 @@ pub fn is_executable(file: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-pub fn run_agent(home: &Path, shim: &Path, kind: &str, args: Vec<OsString>) -> io::Error {
+pub fn run_agent(
+    home: &Path,
+    shim: &Path,
+    kind: &str,
+    args: Vec<OsString>,
+    startup: Option<Instant>,
+) -> io::Error {
     let original_available = |file: &Path| {
         is_executable(file)
             && file.canonicalize().is_ok_and(|resolved| {
@@ -116,6 +121,9 @@ pub fn run_agent(home: &Path, shim: &Path, kind: &str, args: Vec<OsString>) -> i
         && let Some(options) = launch_options(&home.join("bin/asuite"), kind, &cwd, &args)
     {
         command.envs(options.env).args(options.args);
+    }
+    if let Some(startup) = startup {
+        eprintln!("asuite-govern-profile {}", startup.elapsed().as_micros());
     }
     command.arg0(kind).args(args).exec()
 }

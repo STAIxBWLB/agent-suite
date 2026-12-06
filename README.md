@@ -96,7 +96,7 @@ paths = ["/absolute/checkout"]
 
 Claude and Codex support model, effort and compaction overrides. Claude also supports a subagent model and a generated strict MCP configuration from `[mcp.<profile>]`. A skill profile is included in the proposal as a label. The launcher honors explicit options, existing tool home variables and session resume commands. With `adec = true`, a compatible installed adec may propose an eligible account using labels and quota measurements. The local planner chooses the lowest pace if adec is unavailable or fails.
 
-From a source build, run `cargo build -p suite-cli --bins` to build the independent launcher next to asuite. With the asuite user bin directory ahead of the original tools on PATH, preview with `asuite sync --hosts launchers --tools claude,codex` and add `--apply` to install. The launcher has a 300 ms planner deadline and starts the original command unchanged if planning fails. Use `asuite sync --hosts launchers --tools claude,codex --undo` to restore command resolution.
+With the asuite user bin directory ahead of the original tools on PATH, preview with `asuite sync --hosts launchers --tools claude,codex` and add `--apply` to install. The launcher has a 300 ms planner deadline and starts the original command unchanged if planning fails. Use `asuite sync --hosts launchers --tools claude,codex --undo` to restore command resolution.
 
 ## Store
 

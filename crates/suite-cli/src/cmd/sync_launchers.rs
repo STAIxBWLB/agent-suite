@@ -2,13 +2,11 @@ use super::{Action, Context, Options};
 use std::{
     collections::BTreeSet,
     env, fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 use suite_catalog::{Result, activate};
 use suite_hosts::{launcher, receipt::Image};
-use suite_shim::launch::{self, BINARY, INSTALLED, LauncherReceipt, TOOLS};
-use tempfile::Builder;
+use suite_shim::launch::{self, INSTALLED, LauncherReceipt, TOOLS};
 
 pub(super) fn actions(
     context: &Context,
@@ -101,7 +99,8 @@ fn change(
     };
     let bin = shim.parent().ok_or("shim has no parent")?;
     launcher::check_directory(bin)?;
-    let source = shim_source(&context.executable, shim)?;
+    let bin = home.join("bin");
+    activate::preflight_govern_launcher(&bin, &context.executable)?;
     if options.apply {
         activate::provision_launcher(bin, &context.executable)?;
         provision_shim(&source, shim)?;
@@ -118,6 +117,7 @@ fn original(file: &Path, shim: &Path, kind: &str) -> Result<Option<PathBuf>> {
     let path = env::var_os("PATH").ok_or("PATH is not set")?;
     let destination = file.parent().ok_or("launcher has no parent")?;
     let cwd = env::current_dir()?;
+    let installed = shim.canonicalize().ok();
     let mut after_slot = false;
     for directory in env::split_paths(&path) {
         let directory = cwd.join(directory);
@@ -142,34 +142,4 @@ fn original(file: &Path, shim: &Path, kind: &str) -> Result<Option<PathBuf>> {
         }
     }
     Ok(None)
-}
-
-fn shim_source(executable: &Path, shim: &Path) -> Result<PathBuf> {
-    if fs::symlink_metadata(shim)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    {
-        return Ok(shim.to_owned());
-    }
-    let sibling = executable.with_file_name(BINARY);
-    if launch::is_executable(&sibling) {
-        return Ok(sibling);
-    }
-    Err("asuite-govern-launcher is missing beside asuite; build both binaries from source".into())
-}
-
-fn provision_shim(source: &Path, shim: &Path) -> Result<()> {
-    if source == shim {
-        return Ok(());
-    }
-    let directory = shim.parent().ok_or("shim has no parent")?;
-    let temporary = Builder::new()
-        .prefix(".govern-launcher-")
-        .tempfile_in(directory)?;
-    fs::copy(source, temporary.path())?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))?;
-    temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(shim)?;
-    Ok(())
 }

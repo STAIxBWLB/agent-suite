@@ -365,6 +365,9 @@ fn ingest(
     if end == 0 && matches!(source.kind, Kind::KimiWire) {
         return Err("missing wire metadata");
     }
+    // Read from the cursor explicitly: fingerprint() moves the file position.
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| "unreadable")?;
     let mut reader = BufReader::new((&mut file).take(length));
     while offset < end {
         bytes.clear();

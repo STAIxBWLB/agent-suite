@@ -567,3 +567,33 @@ fn label_that_never_collected_takes_corrected_kind() {
     assert_eq!(status["quota"].as_array().unwrap().len(), 1);
     assert_eq!(status["sources"][0]["kind"], "claude-quota");
 }
+
+#[test]
+fn second_pass_reads_appended_records_from_the_cursor() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let wire = home.join("wire.jsonl");
+    append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
+    let record = |time: i64| {
+        json!({"type":"usage.record","agentId":"fixture-agent","time":time,"usageScope":"turn",
+            "usage":{"inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20}})
+    };
+    // More than the BufReader capacity, so a misplaced position shows.
+    let mut padded = record(1796515200000);
+    padded["note"] = json!("x".repeat(20_000));
+    append(&wire, padded);
+    let sources = Sources::parse(&source("kimi-wire", "wire", &wire)).unwrap();
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
+    append(&wire, record(1796515201000));
+    append(&wire, record(1796515202000));
+    let second = collect(home, &sources).unwrap();
+    assert_eq!(second.sources[0].state, "ok");
+    assert_eq!(second.added_calls, 2);
+    append(&wire, record(1796515203000));
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
+    let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+    let calls: i64 = outside
+        .query_row("SELECT count(*) FROM calls", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(calls, 4);
+}

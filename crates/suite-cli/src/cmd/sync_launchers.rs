@@ -1,7 +1,7 @@
 use super::{Action, Context, Options};
 use std::{
     collections::BTreeSet,
-    env, fs, io,
+    env, io,
     path::{Path, PathBuf},
 };
 use suite_catalog::{Result, activate};
@@ -99,11 +99,10 @@ fn change(
     };
     let bin = shim.parent().ok_or("shim has no parent")?;
     launcher::check_directory(bin)?;
-    let bin = home.join("bin");
-    activate::preflight_govern_launcher(&bin, &context.executable)?;
+    activate::preflight_govern_launcher(bin, &context.executable)?;
     if options.apply {
         activate::provision_launcher(bin, &context.executable)?;
-        provision_shim(&source, shim)?;
+        activate::provision_govern_launcher(bin)?;
         // The private receipt doubles as the route. Publish it first so an
         // interrupted install is resumable and cannot leave an active orphan.
         let after = Image::new(serde_json::to_vec(&receipt)?, 0o600);
@@ -132,7 +131,10 @@ fn original(file: &Path, shim: &Path, kind: &str) -> Result<Option<PathBuf>> {
         let candidate = directory.join(kind);
         if launch::is_executable(&candidate)
             && candidate.canonicalize().is_ok_and(|entry| {
-                entry != shim && entry.file_name().is_some_and(|name| name != INSTALLED)
+                installed.as_ref() != Some(&entry)
+                    && entry
+                        .file_name()
+                        .is_some_and(|name| name != activate::LAUNCHER && name != INSTALLED)
             })
         {
             if !after_slot {

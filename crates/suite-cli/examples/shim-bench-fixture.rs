@@ -61,6 +61,7 @@ mcp = { server = "bench" }
             shared: false,
             env: Vec::new(),
             tools: Vec::new(),
+            skills: None,
         }),
         console_plugin: None,
         console_api: None,

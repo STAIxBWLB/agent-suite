@@ -5,7 +5,7 @@ registry = "https://registry.npmjs.org"
 id = "ahub"
 kind = "npm"
 source = "@staix/agent-hub"
-pin = "0.51.0"
+pin = "0.54.0"
 binaries = ["ahub", "agent-hub"]
 mcp_undo_server = "ahub"
 skill_hosts_skip = ["claude"]
@@ -21,9 +21,10 @@ skills = [
 id = "amem"
 kind = "npm"
 source = "@staix/agent-mem"
-pin = "0.47.0"
+pin = "0.49.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
+skill_handover = "amem skills remove <host> --apply"
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 [[tools]]
 id = "vmem"
@@ -74,7 +75,7 @@ skills = [
 id = "adec"
 kind = "npm"
 source = "@staix/agent-decide"
-pin = "0.3.0"
+pin = "0.3.1"
 binaries = ["adec"]
 mcp = { server = "adec" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }

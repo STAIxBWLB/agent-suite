@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `asuite adopt` counts a tool as already adopted only when its PATH links resolve to the suite launchers. A conflict names the off-suite links and the `asuite install --adopt` command that repoints them, and a conflicts-only run says so.
+
+- `asuite gc` names an unset `HOME` or invalid `AGENTHUB_HOME` and how to fix it.
+
 - `asuite adopt` reports each tool as adopted, already adopted or in conflict, and a conflict no longer stops the other tools. A tool already active in the suite with PATH links at the suite launchers counts as adopted.
 
 - Pin adec (`@staix/agent-decide`) to at least 0.3.0.

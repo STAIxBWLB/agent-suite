@@ -117,25 +117,17 @@ fn sync_previews_and_undo_restores_all_agent_command_resolution() {
 }
 
 #[test]
-fn a_bad_or_unavailable_planner_preserves_the_direct_launch() {
+fn failing_planner_preserves_the_direct_launch() {
     let fixture = Fixture::new();
     success(fixture.sync(vec!["--tools", "claude", "--apply"]));
-    let planner = fixture.suite.join("bin/asuite");
-    fs::remove_file(&planner).unwrap();
     let args = ["--model", "literal", "a prompt"];
     let ordinary = success(fixture.run(fixture.original.join("claude"), &args));
-    assert_eq!(success(fixture.run("claude", &args)), ordinary);
 
-    for program in [
-        "printf '%s' '{bad json'; exit 0",
-        "printf '%s' '{\"env\":{},\"args\":[]}'; exit 1",
-        "exec /bin/sleep 20",
-    ] {
-        script(&planner, program);
-        let start = std::time::Instant::now();
-        assert_eq!(success(fixture.run("claude", &args)), ordinary);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-    }
+    // A missing ledger and then a malformed policy both cause the planner
+    // to fail. The multicall launcher still invokes the original command.
+    assert_eq!(success(fixture.run("claude", &args)), ordinary);
+    fs::write(fixture.suite.join("govern/policy.toml"), "bad = [").unwrap();
+    assert_eq!(success(fixture.run("claude", &args)), ordinary);
 }
 
 #[test]

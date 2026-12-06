@@ -251,3 +251,27 @@ fn retryable(error: &io::Error) -> bool {
         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn planner_deadline_and_invalid_responses_produce_no_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let planner = root.path().join("planner");
+        assert!(launch_options(&planner, "claude", root.path(), &[]).is_none());
+        for program in [
+            "printf '%s' '{bad json'",
+            "printf '%s' '{\"env\":{},\"args\":[]}'; exit 1",
+            "exec /bin/sleep 20",
+        ] {
+            fs::write(&planner, format!("#!/bin/sh\n{program}\n")).unwrap();
+            fs::set_permissions(&planner, fs::Permissions::from_mode(0o755)).unwrap();
+            let start = Instant::now();
+            assert!(launch_options(&planner, "claude", root.path(), &[]).is_none());
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+}

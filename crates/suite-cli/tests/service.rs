@@ -31,6 +31,24 @@ fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
         "version = 1\n[[services]]\nname = \"hub\"\ntool = \"ahub\"\nargs = [\"{address}\"]\naddress = \"127.0.0.1:4999\"\n",
     )
     .unwrap();
+    let govern = home.suite().join("govern");
+    fs::create_dir(&govern).unwrap();
+    let transcript = home.root.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"assistant","sessionId":"fixture@example.invalid","timestamp":"2026-12-06T00:00:00Z","message":{"id":"one","stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":1}}}"#,
+            "\n"
+        ),
+    ).unwrap();
+    fs::write(
+        govern.join("sources.toml"),
+        format!(
+            "[[source]]\nkind = \"claude-transcript\"\nlabel = \"test-transcript\"\npath = {:?}\n",
+            transcript.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
     let mut child = home
         .command()
         .args(["service", "run"])
@@ -94,6 +112,20 @@ fn runner_restarts_an_exiting_service_and_stops_on_sigterm() {
     assert!(stderr.contains("asuite service: stopped"), "{stderr}");
     let log = fs::read_to_string(home.suite().join("logs/service-hub.log")).unwrap();
     assert!(log.contains("fixture-log"), "{log}");
+    let report = home.ok(&[
+        "govern",
+        "report",
+        "--since",
+        "2026-12-06",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(report["tools"]["claude"]["input"], 42);
+    let status = home.ok(&["govern", "status", "--json"]);
+    assert_eq!(status["sources"][0]["state"], "ok");
+    for output in [stderr, report.to_string(), status.to_string()] {
+        assert!(!output.contains("fixture@example.invalid"));
+    }
 }
 
 #[test]

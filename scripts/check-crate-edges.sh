@@ -8,7 +8,7 @@ check='
 import json
 import sys
 
-allowed = {"suite-cli": {"suite-catalog", "suite-hosts", "suite-mux", "suite-secrets", "suite-shim", "suite-supervisor"}, "suite-catalog": {"suite-shim"}, "suite-hosts": set(), "suite-mux": set(), "suite-secrets": set(), "suite-shim": set(), "suite-supervisor": {"suite-catalog", "suite-hosts"}}
+allowed = {"suite-cli": {"suite-govern", "suite-catalog", "suite-hosts", "suite-mux", "suite-secrets", "suite-shim", "suite-supervisor"}, "suite-catalog": {"suite-shim"}, "suite-govern": set(), "suite-hosts": set(), "suite-mux": set(), "suite-secrets": set(), "suite-shim": set(), "suite-supervisor": {"suite-govern", "suite-catalog", "suite-hosts"}}
 # The per-session crates must not reach the credential store or age, directly or not.
 isolated = {"suite-shim", "suite-mux"}
 forbidden = {"suite-secrets", "age"}

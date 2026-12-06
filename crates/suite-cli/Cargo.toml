@@ -10,6 +10,7 @@ name = "asuite"
 path = "src/main.rs"
 
 [dependencies]
+suite-govern = { path = "../suite-govern" }
 libc = "0.2"
 toml = "0.9"
 regex = "1"

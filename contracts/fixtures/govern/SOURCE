@@ -1,0 +1,7 @@
+https://github.com/STAIxBWLB/agent-hub
+tag v0.53.0
+commit ca87f7da5993b676c3273f1276d32342f7167a39
+budget.ts src/cli/commands/budget.ts
+statusline-tee.ts src/cli/statusline-tee.ts
+budget-surfaces.test.ts test/budget-surfaces.test.ts
+LICENSE LICENSE

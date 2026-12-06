@@ -60,7 +60,17 @@ pub(super) fn run(context: &Context, apply: bool, json: bool) -> Result<()> {
     if let Some(activation) = &activation {
         add_activation_report(&mut output, activation, &console_warnings)?;
     } else if outcome.tools.is_empty() {
-        output.line("No legacy tool versions to adopt.")?;
+        if outcome.conflicts.is_empty() {
+            output.line("No legacy tool versions to adopt.")?;
+        } else {
+            let count = outcome.conflicts.len();
+            let conflicts = if count == 1 {
+                "conflict needs"
+            } else {
+                "conflicts need"
+            };
+            output.line(&format!("No tools adopted. {count} {conflicts} attention."))?;
+        }
     } else {
         output.section("Tools to adopt", None);
         for tool in outcome.tools {

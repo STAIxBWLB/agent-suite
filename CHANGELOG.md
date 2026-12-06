@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Pin amem (`@staix/agent-mem`) to 0.49.0 and hand its skills over with `amem skills remove <host> --apply`, the skills-only command that leaves amem hooks in place.
+
+- Accept the `mcp.skills` field in tool manifests, which amem sets when it serves skills over MCP.
+
+- Pin ahub (`@staix/agent-hub`) to 0.54.0 and adec (`@staix/agent-decide`) to 0.3.1.
+
 - `asuite adopt` counts a tool as already adopted only when its PATH links resolve to the suite launchers. A conflict names the off-suite links and the `asuite install --adopt` command that repoints them, and a conflicts-only run says so.
 
 - `asuite gc` names an unset `HOME` or invalid `AGENTHUB_HOME` and how to fix it.

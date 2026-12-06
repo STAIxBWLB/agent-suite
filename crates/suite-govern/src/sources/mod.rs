@@ -209,15 +209,18 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let key = &source.label;
-        let (offset, fingerprint): (i64, String) = transaction
+        let (offset, fingerprint, stored_kind): (i64, String, Option<String>) = transaction
             .query_row(
-                "SELECT position, fingerprint FROM source WHERE key = ?1",
+                "SELECT position, fingerprint, kind FROM source WHERE key = ?1",
                 [key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, Some(row.get(2)?))),
             )
             .optional()?
             .unwrap_or_default();
-        let (state, cause, added) = {
+        let kind_changed = stored_kind.is_some_and(|kind| kind != source.kind.name());
+        let (state, cause, added) = if kind_changed {
+            ("unknown", Some("source kind changed"), 0)
+        } else {
             let savepoint = transaction.savepoint()?;
             match ingest(
                 &savepoint,
@@ -293,10 +296,20 @@ fn fingerprint(file: &mut File, offset: u64, source: &Source) -> ReadResult<Stri
         .map_err(|_| "unreadable")?;
     file.read_exact(&mut tail[..size as usize])
         .map_err(|_| "source truncated")?;
+    // The first record (a header line such as Kimi wire metadata) is hashed as
+    // well, so an in-place edit before the tail is detected. Only one line is
+    // read per pass.
+    file.seek(SeekFrom::Start(0)).map_err(|_| "unreadable")?;
+    let mut first = Vec::new();
+    BufReader::new((&mut *file).take(offset.min(MAX_LINE)))
+        .read_until(b'\n', &mut first)
+        .map_err(|_| "unreadable")?;
     Ok(digest(&[
         &metadata.dev().to_le_bytes(),
         &metadata.ino().to_le_bytes(),
         source.kind.name().as_bytes(),
+        &offset.to_le_bytes(),
+        &first,
         &tail[..size as usize],
     ]))
 }

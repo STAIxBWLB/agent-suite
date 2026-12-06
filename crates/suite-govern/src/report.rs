@@ -216,6 +216,9 @@ struct Usage {
     repo: String,
     bucket: String,
     after_200: bool,
+    /// False when the calls come from a source whose current state is not `ok`
+    /// (unknown, undeclared or failing): stored history, not fresh collection.
+    source_ok: bool,
     totals: Totals,
 }
 
@@ -284,14 +287,16 @@ pub fn report(ledger: &Ledger, since: Option<SystemTime>) -> Result<Report, Gove
         "WITH ranked AS (
           SELECT calls.*,row_number() OVER (
               PARTITION BY tool,account,session ORDER BY at,key,event
-          ) AS depth FROM calls JOIN source USING(key) WHERE state='ok'
+          ) AS depth,coalesce(source.state='ok',0) AS source_ok
+          FROM calls LEFT JOIN source USING(key)
         )
         SELECT tool,account,repo,CASE WHEN context>400000 THEN '>400K'
                WHEN context>200000 THEN '>200K–400K' ELSE '0–200K' END AS bucket,
-               depth>200 AS deep,count(*),sum(input),sum(cache_read),sum(cache_write),sum(output),
+               depth>200 AS deep,source_ok,count(*),sum(input),sum(cache_read),sum(cache_write),sum(output),
                count(cost),coalesce(sum(cost),0)
         FROM ranked WHERE (?1 IS NULL OR at>=?1)
-        GROUP BY tool,account,repo,bucket,deep ORDER BY tool,account,repo,bucket,deep",
+        GROUP BY tool,account,repo,bucket,deep,source_ok
+        ORDER BY tool,account,repo,bucket,deep,source_ok DESC",
         params![since],
         |r| {
             Ok(Usage {
@@ -300,14 +305,15 @@ pub fn report(ledger: &Ledger, since: Option<SystemTime>) -> Result<Report, Gove
                 repo: r.get(2)?,
                 bucket: r.get(3)?,
                 after_200: r.get(4)?,
+                source_ok: r.get(5)?,
                 totals: Totals {
-                    calls: r.get(5)?,
-                    input: r.get(6)?,
-                    cache_read: r.get(7)?,
-                    cache_write: r.get(8)?,
-                    output: r.get(9)?,
-                    priced_calls: r.get(10)?,
-                    observed_cost: r.get(11)?,
+                    calls: r.get(6)?,
+                    input: r.get(7)?,
+                    cache_read: r.get(8)?,
+                    cache_write: r.get(9)?,
+                    output: r.get(10)?,
+                    priced_calls: r.get(11)?,
+                    observed_cost: r.get(12)?,
                 },
             })
         },
@@ -370,17 +376,18 @@ impl Report {
                 tool, t.calls, t.priced_calls, t.observed_cost
             );
         }
-        output.push_str("\n| Tool | Account | Repo | Context | After call 200 | Calls | Input | Cache read | Cache write | Output | Priced calls | Cost |\n| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        output.push_str("\n| Tool | Account | Repo | Context | After call 200 | Source ok | Calls | Input | Cache read | Cache write | Output | Priced calls | Cost |\n| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
         for row in &self.usage {
             let t = &row.totals;
             let _ = writeln!(
                 output,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.6} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.6} |",
                 row.tool,
                 row.account,
                 row.repo,
                 row.bucket,
                 row.after_200,
+                row.source_ok,
                 t.calls,
                 t.input,
                 t.cache_read,

@@ -23,8 +23,42 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite structure check` | Check Git-tracked file sizes and growth against the project budget. |
 | `asuite service` | Preview or apply the user service that keeps declared services running. |
 | `asuite adopt` | Preview migration from the dotfiles tool store. Use `--apply` to copy versions and repoint launchers. Conflicts leave exit status 0 and appear in the JSON `conflicts` array. |
+| `asuite govern` | Show quota and credits with `status [--json]`. Summarize token use and cost with `report [--since DATE] [--format md\|json]`. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
+
+## Usage governor
+
+The suite user service reads declared sources every five minutes and writes the local SQLite ledger under `govern/ledger.db` in the suite home. Configure inputs in `govern/sources.toml` in that same home. For example:
+
+```toml
+[[source]]
+kind = "codex-threads"
+label = "codex-work"
+account = "work"
+repo = "default"
+path = "/absolute/codex/state_5.sqlite"
+```
+
+Use a distinct label for each source. Account and repo default to `default`. Labels use lowercase letters, digits and hyphens and start with a letter. The declared account and repo apply to every row in that source. Use separate source declarations where the attribution differs. Input paths stay local to the configuration.
+
+| Kind | Input |
+| --- | --- |
+| `claude-projects` | Directory tree of Claude Code transcripts for one account and repo. |
+| `claude-transcript` | One Claude Code JSONL transcript. |
+| `codex-threads` | Codex thread SQLite database. Reads recorded rollout paths inside its Codex home. |
+| `codex-rollout` | One Codex JSONL rollout. Avoid declaring it again through the thread database. |
+| `kimi-sessions` | Kimi sessions tree containing per-agent `wire.jsonl` files. |
+| `kimi-wire` | One Kimi JSONL wire stream, protocol 1.5. |
+| `gateway-history` | OmniRoute SQLite database with a `usage_history` table. |
+| `claude-quota` | A Claude status-line quota tee JSON file for the declared account. |
+| `ahub-budget` | JSON from `ahub budget --json`. Set `budget_key` to the key in its `budget` map that corresponds to the declared account. |
+| `credits` | JSON array of `balance`, optional `cap`, and RFC 3339 `expires` fields. Credit amounts are in USD. |
+| `health` | JSON array of `alias`, `reachable` and optional `answers` fields, supplied by a gateway health check. |
+
+The budget, credits and health inputs are snapshots. Publish replacement snapshots atomically. Costs come from recorded values or the optional `usd_per_million` source setting, in the order uncached input, cache read, cache write, output. Use `model_usd_per_million` to give Claude transcript models individual rates. The report shows priced call counts alongside cost totals.
+
+`asuite govern status` shows current windows, pace and expiry. `asuite govern report` defaults to the last seven days. Pass `--since` with a UTC date or RFC 3339 timestamp to select another start. A source that fails validation appears as `unknown` with a cause and is excluded from the tables until collection succeeds.
 
 ## Store
 

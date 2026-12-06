@@ -4,6 +4,9 @@ mod adopt;
 mod blocks;
 #[path = "cmd/doctor.rs"]
 mod doctor;
+#[path = "cmd/govern.rs"]
+mod govern;
+mod home;
 #[path = "cmd/mcp_shim.rs"]
 mod mcp_shim;
 #[path = "cmd/ps.rs"]
@@ -140,6 +143,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect observed usage and quota.
+    Govern {
+        #[command(subcommand)]
+        command: govern::Command,
+    },
     /// Show command usage.
     Help,
     /// Print the installed CLI version.
@@ -176,7 +184,7 @@ pub fn run_mcp_shim(
                 .into_iter()
                 .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
                 .collect();
-            resolve_suite_home(&home, &variables)?
+            home::resolve_suite_home(&home, &variables)?
         }
     };
     let home_ready = startup.map(|_| Instant::now());
@@ -188,21 +196,6 @@ pub fn run_mcp_shim(
             catalog_us: home_ready.elapsed().as_micros(),
         });
     mcp_shim::run(&Store::new(home), &catalog, tool, profile)
-}
-
-fn resolve_suite_home(home: &Path, variables: &suite_hosts::paths::Environment) -> Result<PathBuf> {
-    suite_hosts::paths::resolve_suite_home(&suite_hosts::paths::HostEnvironment {
-        home,
-        variables,
-    })?
-    .map_err(|refusal| {
-        format!(
-            "{}. {}",
-            refusal.reason,
-            suite_hosts::refusal_next_step(refusal.code)
-        )
-        .into()
-    })
 }
 
 pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
@@ -255,7 +248,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
     let home = if let Some(home) = launcher_home {
         home
     } else {
-        resolve_suite_home(&home, &sync::environment())?
+        home::resolve_suite_home(&home, &sync::environment())?
     };
     let catalog = Catalog::load(&home)?;
     let context = Context {
@@ -307,6 +300,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Secrets { command } => secrets::run(context.store.home(), command),
         Command::Service { command } => service::run(&context, command),
         Command::Adopt { apply, json } => adopt::run(&context, apply, json),
+        Command::Govern { command } => govern::run(context.store.home(), command),
         Command::Help | Command::Version | Command::Structure { .. } => {
             unreachable!("handled before loading the store")
         }

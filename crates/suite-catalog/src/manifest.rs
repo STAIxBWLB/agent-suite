@@ -56,6 +56,9 @@ pub struct Mcp {
     pub env: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<McpTool>,
+    /// amem reports MCP skill serving (`amem mcp --skills`) as `mcp.skills: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -194,6 +197,7 @@ mod tests {
             let mcp = manifest.mcp.unwrap();
             assert_eq!(mcp.server, name);
             assert!(!mcp.tools.is_empty());
+            assert_eq!(mcp.skills, (name == "amem").then_some(true), "{name}");
         }
     }
 

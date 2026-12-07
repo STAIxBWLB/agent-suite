@@ -209,15 +209,22 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let key = &source.label;
-        let (offset, fingerprint): (i64, String) = transaction
+        let (offset, fingerprint, stored_kind): (i64, String, Option<String>) = transaction
             .query_row(
-                "SELECT position, fingerprint FROM source WHERE key = ?1",
+                "SELECT position, fingerprint, kind FROM source WHERE key = ?1",
                 [key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, Some(row.get(2)?))),
             )
             .optional()?
             .unwrap_or_default();
-        let (state, cause, added) = {
+        // A label that never collected (no pass reached ok, so its fingerprint
+        // is still empty) takes the newly declared kind. Once it collected, a
+        // kind change is refused until the label is renamed.
+        let kind_changed =
+            !fingerprint.is_empty() && stored_kind.is_some_and(|kind| kind != source.kind.name());
+        let (state, cause, added) = if kind_changed {
+            ("unknown", Some("source kind changed"), 0)
+        } else {
             let savepoint = transaction.savepoint()?;
             match ingest(
                 &savepoint,
@@ -228,8 +235,8 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
                 Ok((offset, fingerprint, added)) => {
                     savepoint.execute(
                         "INSERT INTO source VALUES (?1,?2,?1,'ok',NULL,?3,?4)
-                         ON CONFLICT(key) DO UPDATE SET state='ok',cause=NULL,position=?3,fingerprint=?4
-                         WHERE state!='ok' OR position!=?3 OR fingerprint!=?4",
+                         ON CONFLICT(key) DO UPDATE SET kind=?2,state='ok',cause=NULL,position=?3,fingerprint=?4
+                         WHERE kind!=?2 OR state!='ok' OR position!=?3 OR fingerprint!=?4",
                         params![key, source.kind.name(), i64::try_from(offset).map_err(|_| GovernError("source offset too large"))?, fingerprint],
                     )?;
                     savepoint.commit()?;
@@ -241,8 +248,9 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
         if let Some(error) = cause {
             transaction.execute(
                 "INSERT INTO source VALUES (?1,?2,?1,'unknown',?3,0,'')
-                 ON CONFLICT(key) DO UPDATE SET state='unknown',cause=?3
-                 WHERE state!='unknown' OR cause!=?3",
+                 ON CONFLICT(key) DO UPDATE SET state='unknown',cause=?3,
+                     kind=CASE WHEN fingerprint='' THEN ?2 ELSE kind END
+                 WHERE state!='unknown' OR cause!=?3 OR (fingerprint='' AND kind!=?2)",
                 params![key, source.kind.name(), error],
             )?;
         }
@@ -293,10 +301,22 @@ fn fingerprint(file: &mut File, offset: u64, source: &Source) -> ReadResult<Stri
         .map_err(|_| "unreadable")?;
     file.read_exact(&mut tail[..size as usize])
         .map_err(|_| "source truncated")?;
+    // The first record (a header line such as Kimi wire metadata) is hashed as
+    // well, so an in-place edit before the tail is detected. fingerprint() runs
+    // before and after ingest, so each append-only file (every file of a
+    // directory source) reads its first line twice per pass, bounded by
+    // MAX_LINE.
+    file.seek(SeekFrom::Start(0)).map_err(|_| "unreadable")?;
+    let mut first = Vec::new();
+    BufReader::new((&mut *file).take(offset.min(MAX_LINE)))
+        .read_until(b'\n', &mut first)
+        .map_err(|_| "unreadable")?;
     Ok(digest(&[
         &metadata.dev().to_le_bytes(),
         &metadata.ino().to_le_bytes(),
         source.kind.name().as_bytes(),
+        &offset.to_le_bytes(),
+        &first,
         &tail[..size as usize],
     ]))
 }
@@ -345,6 +365,9 @@ fn ingest(
     if end == 0 && matches!(source.kind, Kind::KimiWire) {
         return Err("missing wire metadata");
     }
+    // Read from the cursor explicitly: fingerprint() moves the file position.
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| "unreadable")?;
     let mut reader = BufReader::new((&mut file).take(length));
     while offset < end {
         bytes.clear();

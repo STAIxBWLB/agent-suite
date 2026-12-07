@@ -250,6 +250,8 @@ fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
     }
     for resumed in [
         &["--resume", id][..],
+        &["--cloud", id],
+        &[&format!("--cloud={id}")],
         &["--teleport", id],
         &["--from-pr", "42"],
         &["--model", "sonnet", "attach", id],

@@ -25,6 +25,7 @@ impl LaunchPlan {
                     "-r",
                     "--continue",
                     "-c",
+                    "--cloud",
                     "--teleport",
                     "--from-pr",
                 ],

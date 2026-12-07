@@ -444,3 +444,156 @@ fn settings_change_applies_to_new_rows_only() {
         ]
     );
 }
+
+#[test]
+fn report_keeps_history_of_undeclared_sources() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let transcript = home.join("transcript");
+    append(&transcript, claude(0, 100, 1.0, "fixture"));
+    let tee = home.join("tee.json");
+    fs::write(
+        &tee,
+        json!({"at": 1796515200000_i64, "rate_limits":{"seven_day":{"used_percentage":25.0}}})
+            .to_string(),
+    )
+    .unwrap();
+    write_sources(
+        home,
+        &(source("claude-transcript", "study", &transcript)
+            + &source("claude-quota", "claude-tee", &tee)),
+    );
+    load_and_collect(home).unwrap();
+    write_sources(home, "");
+    load_and_collect(home).unwrap();
+    let ledger = Ledger::open(home).unwrap();
+    let report = report(&ledger, None).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["tools"]["claude"]["calls"], 1);
+    assert_eq!(json["usage"][0]["source_ok"], false);
+    assert!(report.markdown().contains("| false | 1 |"));
+    let now = parse_date("2026-12-06").unwrap();
+    let status = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(status["quota"], json!([]));
+}
+
+#[test]
+fn in_place_header_edit_makes_wire_source_unknown() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let wire = home.join("wire.jsonl");
+    append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
+    let record = |time: i64| {
+        json!({"type":"usage.record","agentId":"fixture-agent","time":time,"usageScope":"turn",
+            "usage":{"inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20}})
+    };
+    append(&wire, record(1796515200000));
+    let mut padded = record(1796515200500);
+    padded["note"] = json!("x".repeat(400));
+    append(&wire, padded);
+    let sources = Sources::parse(&source("kimi-wire", "wire", &wire)).unwrap();
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 2);
+    // The header lies outside the last 256 bytes before the cursor.
+    // Same inode and size: rewrite the header in place, then append a record.
+    let mut bytes = fs::read(&wire).unwrap();
+    let at = bytes.windows(3).position(|w| w == b"1.5").unwrap();
+    bytes[at..at + 3].copy_from_slice(b"9.9");
+    let mut file = fs::OpenOptions::new().write(true).open(&wire).unwrap();
+    file.write_all(&bytes).unwrap();
+    drop(file);
+    append(&wire, record(1796515201000));
+    let result = collect(home, &sources).unwrap();
+    assert_eq!(result.sources[0].state, "unknown");
+    assert_eq!(result.added_calls, 0);
+    let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+    let calls: i64 = outside
+        .query_row("SELECT count(*) FROM calls", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn redeclaring_label_with_another_kind_is_refused() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let tee = home.join("tee.json");
+    fs::write(
+        &tee,
+        json!({"at": 1796515200000_i64, "rate_limits":{"seven_day":{"used_percentage":25.0}}})
+            .to_string(),
+    )
+    .unwrap();
+    let transcript = home.join("transcript");
+    append(&transcript, claude(0, 100, 1.0, "fixture"));
+    write_sources(home, &source("claude-quota", "shared", &tee));
+    load_and_collect(home).unwrap();
+    write_sources(home, &source("claude-transcript", "shared", &transcript));
+    for _ in 0..2 {
+        let pass = load_and_collect(home).unwrap();
+        assert_eq!(pass.sources[0].state, "unknown");
+        assert_eq!(
+            pass.sources[0].cause.as_deref(),
+            Some("source kind changed")
+        );
+        assert_eq!(pass.added_calls, 0);
+    }
+    let ledger = Ledger::open(home).unwrap();
+    let now = parse_date("2026-12-06").unwrap();
+    let status = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(status["quota"], json!([]));
+    assert_eq!(status["sources"][0]["cause"], "source kind changed");
+}
+
+#[test]
+fn label_that_never_collected_takes_corrected_kind() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let tee = home.join("tee.json");
+    fs::write(
+        &tee,
+        json!({"at": 1796515200000_i64, "rate_limits":{"seven_day":{"used_percentage":25.0}}})
+            .to_string(),
+    )
+    .unwrap();
+    // Wrong kind first: a quota snapshot declared as a transcript fails.
+    write_sources(home, &source("claude-transcript", "shared", &tee));
+    assert_eq!(load_and_collect(home).unwrap().sources[0].state, "unknown");
+    write_sources(home, &source("claude-quota", "shared", &tee));
+    let pass = load_and_collect(home).unwrap();
+    assert_eq!(pass.sources[0].state, "ok");
+    let ledger = Ledger::open(home).unwrap();
+    let now = parse_date("2026-12-06").unwrap();
+    let status = serde_json::to_value(status(&ledger, now).unwrap()).unwrap();
+    assert_eq!(status["quota"].as_array().unwrap().len(), 1);
+    assert_eq!(status["sources"][0]["kind"], "claude-quota");
+}
+
+#[test]
+fn second_pass_reads_appended_records_from_the_cursor() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let wire = home.join("wire.jsonl");
+    append(&wire, json!({"type":"metadata","protocol_version":"1.5"}));
+    let record = |time: i64| {
+        json!({"type":"usage.record","agentId":"fixture-agent","time":time,"usageScope":"turn",
+            "usage":{"inputOther":50,"inputCacheRead":200,"inputCacheCreation":10,"output":20}})
+    };
+    // More than the BufReader capacity, so a misplaced position shows.
+    let mut padded = record(1796515200000);
+    padded["note"] = json!("x".repeat(20_000));
+    append(&wire, padded);
+    let sources = Sources::parse(&source("kimi-wire", "wire", &wire)).unwrap();
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
+    append(&wire, record(1796515201000));
+    append(&wire, record(1796515202000));
+    let second = collect(home, &sources).unwrap();
+    assert_eq!(second.sources[0].state, "ok");
+    assert_eq!(second.added_calls, 2);
+    append(&wire, record(1796515203000));
+    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
+    let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+    let calls: i64 = outside
+        .query_row("SELECT count(*) FROM calls", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(calls, 4);
+}

@@ -1,0 +1,4 @@
+tests/test_mod.py ....                                       [ 50%]
+FAILED tests/test_bad.py::test_broken - assert 2 == 3
+E       assert 2 == 3
+========================= 1 failed, 299 passed in 1.23s =========================

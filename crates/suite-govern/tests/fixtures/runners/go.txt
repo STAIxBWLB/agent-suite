@@ -1,0 +1,5 @@
+ok   example.test/package/with/a/long/integration/test/path  0.415s
+--- FAIL: TestDuplicateEntries (0.00s)
+    config_test.go:27: expected an error, got nil
+FAIL
+exit status 1

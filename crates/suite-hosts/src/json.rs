@@ -5,6 +5,10 @@ use crate::{
 use serde_json::Value;
 use std::{collections::BTreeSet, ops::Range};
 
+#[path = "json_arrays.rs"]
+mod arrays;
+pub(crate) use arrays::{append_arrays, arrays_contain, remove_from_arrays};
+
 pub(crate) struct Codec<'a> {
     pub key: &'a str,
     pub aliases: &'a [String],

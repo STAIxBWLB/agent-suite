@@ -20,6 +20,8 @@ use suite_hosts::{
 };
 use suite_supervisor::status::{host_entry, mcp_binary};
 
+#[path = "sync_hooks.rs"]
+mod hooks;
 #[path = "sync_launchers.rs"]
 mod launchers;
 
@@ -147,8 +149,11 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     if options.undo && !explicit_hosts && context.store.home().join("govern/launchers").exists() {
         hosts.insert("launchers");
     }
+    if options.undo && !explicit_hosts && hooks::receipt_directory(context.store.home()).exists() {
+        hosts.insert("hooks");
+    }
     if let Some(host) = hosts.iter().find(|host| {
-        !matches!(**host, "console" | "launchers") && !TABLE.hosts.contains_key(**host)
+        !matches!(**host, "console" | "launchers" | "hooks") && !TABLE.hosts.contains_key(**host)
     }) {
         return Err(format!(
             "unsupported host {host}; choose a supported host with --hosts or use --hosts all"
@@ -161,8 +166,12 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     if hosts.contains("launchers") && (options.apply || options.undo) {
         launchers::check_state_paths(context)?;
     }
+    if hosts.contains("hooks") && (options.apply || options.undo) {
+        hooks::check_state_paths(context)?;
+    }
     let store_lock = if (options.apply || options.undo)
-        && (context.store.home().exists() || (options.apply && hosts.contains("launchers")))
+        && (context.store.home().exists()
+            || (options.apply && (hosts.contains("launchers") || hosts.contains("hooks"))))
     {
         Some(context.store.lock()?)
     } else {
@@ -187,7 +196,10 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 .collect()
         }
     });
-    if hosts.len() == 1 && hosts.contains("launchers") {
+    if hosts
+        .iter()
+        .all(|host| matches!(*host, "hooks" | "launchers"))
+    {
         tools.clear();
     } else if hosts.contains("launchers") {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
@@ -226,7 +238,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     let capture = if options.apply
         && hosts
             .iter()
-            .any(|host| !matches!(*host, "console" | "launchers"))
+            .any(|host| !matches!(*host, "console" | "launchers" | "hooks"))
     {
         let selected: BTreeMap<_, _> = placements
             .iter()
@@ -248,6 +260,10 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     }
     let mut owned: Option<OwnedReceipts> = None;
     for host in hosts {
+        if host == "hooks" {
+            actions.push(hooks::action(context, &options, &environment)?);
+            continue;
+        }
         if host == "launchers" {
             if let Some(tools) = &launcher_tools {
                 match launchers::actions(context, &options, tools) {

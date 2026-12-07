@@ -98,6 +98,16 @@ Claude and Codex support model, effort and compaction overrides. Claude also sup
 
 With the asuite user bin directory ahead of the original tools on PATH, preview with `asuite sync --hosts launchers --tools claude,codex` and add `--apply` to install. The launcher has a 300 ms planner deadline and starts the original command unchanged if planning fails. Use `asuite sync --hosts launchers --tools claude,codex --undo` to restore command resolution.
 
+### Session hooks
+
+`asuite sync --hosts hooks` previews two Claude Code hook groups in the user settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`). Add `--apply` to write them, or `--undo` to restore the settings from the receipt. Both hooks run the stable launcher `<suite home>/bin/asuite govern hook`. Each hook leaves the session unchanged if it fails.
+
+- `output_mode`: a `PostToolUse` hook shortens long Bash output from known test runners, package managers, builds and unlimited `git log`. It drops routine progress lines only, keeps every failure, error and exit line and the last 20 lines, and names the `0600` file under `govern/out` holding the full output. Claude Code runs this hook only for commands that exit 0, so failing commands reach Claude unchanged.
+- `notice_mode`: a `UserPromptSubmit` hook shows the person one message when the session crosses `notice_tokens` (default 200000) or `notice_calls` (default 300). The message suggests `/compact` or a new session and appears again only after the session drops below the threshold and crosses it once more.
+- `idle_mode`: the same hook shows one message on the first prompt after more than `idle_secs` (default 3600) idle while the session is above the threshold.
+
+The levers default to `shadow`. In shadow mode, the hooks append sizes and counts to `govern/hooks.jsonl` and leave the session unchanged. Notices are shown only to the person, are not added to Claude's context, and never stop or rewrite a session. Codex hooks cannot replace tool output, so the suite installs no Codex hooks.
+
 ## Store
 
 Set `AGENT_SUITE_HOME` to choose the store directory. It defaults to `$AGENTHUB_HOME/suite`, or `~/.agenthub/suite` when `AGENTHUB_HOME` is unset. A `catalog.toml` in that directory overrides the embedded [catalog](catalog/v1.toml). The store directory must be owned by the invoking user and have mode `0700`.

@@ -1,0 +1,173 @@
+   Compiling fixture v0.1.0 (/work/fixture)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.21s
+     Running unittests src/lib.rs (target/debug/deps/fixture-abc)
+
+running 150 tests
+test module::case_000 ... ok
+test module::case_001 ... ok
+test module::case_002 ... ok
+test module::case_003 ... ok
+test module::case_004 ... ok
+test module::case_005 ... ok
+test module::case_006 ... ok
+test module::case_007 ... ok
+test module::case_008 ... ok
+test module::case_009 ... ok
+test module::case_010 ... ok
+test module::case_011 ... ok
+test module::case_012 ... ok
+test module::case_013 ... ok
+test module::case_014 ... ok
+test module::case_015 ... ok
+test module::case_016 ... ok
+test module::case_017 ... ok
+test module::case_018 ... ok
+test module::case_019 ... ok
+test module::case_020 ... ok
+test module::case_021 ... ok
+test module::case_022 ... ok
+test module::case_023 ... ok
+test module::case_024 ... ok
+test module::case_025 ... ok
+test module::case_026 ... ok
+test module::case_027 ... ok
+test module::case_028 ... ok
+test module::case_029 ... ok
+test module::case_030 ... ok
+test module::case_031 ... ok
+test module::case_032 ... ok
+test module::case_033 ... ok
+test module::case_034 ... ok
+test module::case_035 ... ok
+test module::case_036 ... ok
+test module::case_037 ... ok
+test module::case_038 ... ok
+test module::case_039 ... ok
+test module::case_040 ... ok
+test module::case_041 ... ok
+test module::case_042 ... ok
+test module::case_043 ... ok
+test module::case_044 ... ok
+test module::case_045 ... ok
+test module::case_046 ... ok
+test module::case_047 ... ok
+test module::case_048 ... ok
+test module::case_049 ... ok
+test module::case_050 ... ok
+test module::case_051 ... ok
+test module::case_052 ... ok
+test module::case_053 ... ok
+test module::case_054 ... ok
+test module::case_055 ... ok
+test module::case_056 ... ok
+test module::case_057 ... ok
+test module::case_058 ... ok
+test module::case_059 ... ok
+test module::case_060 ... ok
+test module::case_061 ... ok
+test module::case_062 ... ok
+test module::case_063 ... ok
+test module::case_064 ... ok
+test module::case_065 ... ok
+test module::case_066 ... ok
+test module::case_067 ... ok
+test module::case_068 ... ok
+test module::case_069 ... ok
+test module::case_070 ... ok
+test module::case_071 ... ok
+test module::case_072 ... ok
+test module::case_073 ... ok
+test module::case_074 ... ok
+test module::case_075 ... ok
+test module::case_076 ... ok
+test module::case_077 ... FAILED
+test module::case_078 ... ok
+test module::case_079 ... ok
+test module::case_080 ... ok
+test module::case_081 ... ok
+test module::case_082 ... ok
+test module::case_083 ... ok
+test module::case_084 ... ok
+test module::case_085 ... ok
+test module::case_086 ... ok
+test module::case_087 ... ok
+test module::case_088 ... ok
+test module::case_089 ... ok
+test module::case_090 ... ok
+test module::case_091 ... ok
+test module::case_092 ... ok
+test module::case_093 ... ok
+test module::case_094 ... ok
+test module::case_095 ... ok
+test module::case_096 ... ok
+test module::case_097 ... ok
+test module::case_098 ... ok
+test module::case_099 ... ok
+test module::case_100 ... ok
+test module::case_101 ... ok
+test module::case_102 ... ok
+test module::case_103 ... ok
+test module::case_104 ... ok
+test module::case_105 ... ok
+test module::case_106 ... ok
+test module::case_107 ... ok
+test module::case_108 ... ok
+test module::case_109 ... ok
+test module::case_110 ... ok
+test module::case_111 ... ok
+test module::case_112 ... ok
+test module::case_113 ... ok
+test module::case_114 ... ok
+test module::case_115 ... ok
+test module::case_116 ... ok
+test module::case_117 ... ok
+test module::case_118 ... ok
+test module::case_119 ... ok
+test module::case_120 ... ok
+test module::case_121 ... ok
+test module::case_122 ... ok
+test module::case_123 ... ok
+test module::case_124 ... ok
+test module::case_125 ... ok
+test module::case_126 ... ok
+test module::case_127 ... ok
+test module::case_128 ... ok
+test module::case_129 ... ok
+test module::case_130 ... ok
+test module::case_131 ... ok
+test module::case_132 ... ok
+test module::case_133 ... ok
+test module::case_134 ... ok
+test module::case_135 ... ok
+test module::case_136 ... ok
+test module::case_137 ... ok
+test module::case_138 ... ok
+test module::case_139 ... ok
+test module::case_140 ... ok
+test module::case_141 ... ok
+test module::case_142 ... ok
+test module::case_143 ... ok
+test module::case_144 ... ok
+test module::case_145 ... ok
+test module::case_146 ... ok
+test module::case_147 ... ok
+test module::case_148 ... ok
+test module::case_149 ... ok
+
+failures:
+
+---- module::case_077 stdout ----
+thread 'module::case_077' panicked at src/lib.rs:42:9:
+assertion `left == right` failed
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    module::case_077
+
+test result: FAILED. 149 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+error: test failed, to rerun pass `--lib`
+exit=101

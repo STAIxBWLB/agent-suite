@@ -67,7 +67,7 @@ pub fn plan_with_route(
                 })
                 .optional()?;
             let Some((used, elapsed, reset)) = measurement.filter(|(used, elapsed, _)| {
-                (0.0..=1.0).contains(used)
+                (0.0..1.0).contains(used)
                     && *elapsed > 0.0
                     && *elapsed <= 1.0
                     && account.home.is_dir()

@@ -17,13 +17,16 @@ fn chooses_only_ready_allowed_accounts_for_the_most_specific_repository() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let at = now.as_millis();
     let reset = (now + Duration::from_secs(9000)).as_secs();
+    let nearly_over = (now + Duration::from_secs(900)).as_secs();
     let mut sources = String::new();
     let mut accounts = String::new();
-    for (label, used, allow) in [
-        ("best", 10, r#"["nested"]"#),
-        ("second", 35, r#"["*"]"#),
-        ("unknown", 1, r#"["nested"]"#),
-        ("denied", 0, r#"[]"#),
+    for (label, used, reset, allow) in [
+        ("best", 10, reset, r#"["nested"]"#),
+        ("second", 75, reset, r#"["*"]"#),
+        // At the outer repo, exhausted has a lower pace than second but no quota left.
+        ("exhausted", 100, nearly_over, r#"["repo"]"#),
+        ("unknown", 1, reset, r#"["nested"]"#),
+        ("denied", 0, reset, r#"[]"#),
     ] {
         let path = home.join(format!("{label}.json"));
         fs::write(

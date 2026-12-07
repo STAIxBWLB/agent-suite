@@ -295,6 +295,28 @@ pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Add the governor alias without changing the existing launcher binary.
+pub fn provision_govern_launcher(bin: &Path) -> Result<()> {
+    let alias = bin.join(suite_shim::launch::INSTALLED);
+    if !link(&alias, Path::new("asuite"), false)? {
+        return Err(format!("foreign governor launcher {}", alias.display()).into());
+    }
+    Ok(())
+}
+
+pub fn preflight_govern_launcher(bin: &Path, executable: &Path) -> Result<()> {
+    preflight_launcher(bin, executable)?;
+    let alias = bin.join(suite_shim::launch::INSTALLED);
+    match fs::symlink_metadata(&alias) {
+        Ok(_) if !link_matches(&alias, Path::new("asuite")) => {
+            Err(format!("foreign governor launcher {}", alias.display()).into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Check the existing launcher paths without creating or replacing either file.
 pub fn preflight_launcher(bin: &Path, executable: &Path) -> Result<()> {
     match fs::symlink_metadata(bin) {

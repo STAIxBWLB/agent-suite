@@ -1,5 +1,6 @@
 mod backend;
 pub mod capture;
+pub mod launch;
 mod relay;
 mod shared;
 

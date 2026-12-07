@@ -15,6 +15,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    let govern_startup = env::var_os("ASUITE_GOVERN_PROFILE")
+        .is_some_and(|value| value == "1")
+        .then(Instant::now);
     let shim = shim_tool();
     let startup = (shim.is_some()
         && env::var_os("ASUITE_SHIM_PROFILE").is_some_and(|value| value == "1"))
@@ -34,6 +37,19 @@ fn run() -> Result<()> {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("invalid launcher name")?;
+        if suite_shim::launch::TOOLS.contains(&name)
+            && std::fs::read_link(home.join("bin").join(suite_shim::launch::INSTALLED))
+                .is_ok_and(|target| target == Path::new("asuite"))
+        {
+            return Err(suite_shim::launch::run_agent(
+                home,
+                &executable,
+                name,
+                arguments.collect(),
+                govern_startup,
+            )
+            .into());
+        }
         let store = Store::new(home);
         if name == "asuite"
             && let Some(id) = shim.as_deref()

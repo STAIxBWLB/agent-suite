@@ -30,3 +30,4 @@ tempfile = "3"
 
 [dev-dependencies]
 age = { version = "0.13", default-features = false, features = ["legacy"] }
+rusqlite = "0.38"

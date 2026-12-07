@@ -1,0 +1,6 @@
+https://github.com/STAIxBWLB/agent-decide
+tag v0.3.1
+commit 3ca0b2505fe8f0c427c200fd81c93466436c1b0a
+placement.ts src/placement.ts
+LICENSE LICENSE
+cli.ts src/cli.ts

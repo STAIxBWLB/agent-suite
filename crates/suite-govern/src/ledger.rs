@@ -5,6 +5,22 @@ use std::{fs, os::unix::fs::DirBuilderExt, path::Path, time::Duration};
 pub struct Ledger(pub(crate) Connection);
 
 impl Ledger {
+    pub fn open_for_plan(home: &Path) -> Result<Self, GovernError> {
+        let dir = home.join("govern");
+        if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(GovernError("govern ledger directory is unavailable"));
+        }
+        let dir = dir
+            .canonicalize()
+            .map_err(|_| GovernError("govern ledger directory is unavailable"))?;
+        let connection = Connection::open_with_flags(
+            dir.join("ledger.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        connection.busy_timeout(Duration::from_millis(25))?;
+        Ok(Self(connection))
+    }
+
     pub fn open(home: &Path) -> Result<Self, GovernError> {
         let dir = home.join("govern");
         fs::DirBuilder::new()

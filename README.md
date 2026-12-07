@@ -23,7 +23,7 @@ The plan of record and delivery phases are in issue #1. The initial CLI is under
 | `asuite structure check` | Check Git-tracked file sizes and growth against the project budget. |
 | `asuite service` | Preview or apply the user service that keeps declared services running. |
 | `asuite adopt` | Preview migration from the dotfiles tool store. Use `--apply` to copy versions and repoint launchers. Conflicts leave exit status 0 and appear in the JSON `conflicts` array. |
-| `asuite govern` | Show quota and credits with `status [--json]`. Summarize token use and cost with `report [--since DATE] [--format md\|json]`. |
+| `asuite govern` | Show quota and credits with `status [--json]`. Summarize token use and cost with `report [--since DATE] [--format md\|json]`. Propose launch settings with `plan` and disable the governor with `off`. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
 
@@ -59,6 +59,44 @@ Use a distinct label for each source. Account and repo default to `default`. Lab
 The budget, credits and health inputs are snapshots. Publish replacement snapshots atomically. Costs come from recorded values or the optional `usd_per_million` source setting, in the order uncached input, cache read, cache write, output. Use `model_usd_per_million` to give Claude transcript models individual rates. The report shows priced call counts alongside cost totals.
 
 `asuite govern status` shows current windows, pace and expiry. `asuite govern report` defaults to the last seven days. Pass `--since` with a UTC date or RFC 3339 timestamp to select another start. A source that fails validation, is no longer declared, or fails a pass appears as `unknown` with a cause. `status` excludes its quota, credits and health until collection succeeds. `report` keeps counting its stored calls and marks those rows with `Source ok` set to `false`. An append-only source whose first line or tail before the cursor changes in place becomes `unknown`. Declaring a label that has already collected with another kind is refused with the cause `source kind changed`: use a new label for the new kind.
+
+### Launch governor
+
+`asuite govern plan <claude|codex|kimi|qwen|pi> --cwd <dir> [--json]` shows the proposed account label and tool settings for a new session. Copy [the default policy](crates/suite-govern/default-policy.toml) to `<suite home>/govern/policy.toml` to configure the governor. Every lever defaults to `shadow`. Managed launches record the proposal in `govern/shadow.jsonl`. Use `enforce` for the levers you want to apply, or `off` for individual levers. `asuite govern off` sets `disabled = true` in the policy. Set it to `false` to resume.
+
+Declare existing account homes and match their labels to ledger sources. An account needs a current quota pace and explicit permission for the repository. `allow = ["*"]` permits all declared repositories. The most specific canonical path in `[[repo]]` selects the repository. Account homes and governor state directories must be separate.
+
+```toml
+account_mode = "shadow"
+model_mode = "shadow"
+context_mode = "shadow"
+subagent_mode = "shadow"
+profile_mode = "shadow"
+adec = false
+
+[tool.claude]
+model = "sonnet"
+effort = "high"
+compact_tokens = 100000
+subagent_model = "haiku"
+mcp_profile = "minimal"
+
+[mcp.minimal]
+
+[[account]]
+label = "work"
+tool = "claude"
+home = "/absolute/account/home"
+allow = ["example"]
+
+[[repo]]
+id = "example"
+paths = ["/absolute/checkout"]
+```
+
+Claude and Codex support model, effort and compaction overrides. Claude also supports a subagent model and a generated strict MCP configuration from `[mcp.<profile>]`. A skill profile is included in the proposal as a label. The launcher honors explicit options, existing tool home variables and session resume commands. With `adec = true`, a compatible installed adec may propose an eligible account using labels and quota measurements. The local planner chooses the lowest pace if adec is unavailable or fails.
+
+With the asuite user bin directory ahead of the original tools on PATH, preview with `asuite sync --hosts launchers --tools claude,codex` and add `--apply` to install. The launcher has a 300 ms planner deadline and starts the original command unchanged if planning fails. Use `asuite sync --hosts launchers --tools claude,codex --undo` to restore command resolution.
 
 ## Store
 

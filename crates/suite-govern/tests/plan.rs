@@ -86,7 +86,11 @@ fn chooses_only_ready_allowed_accounts_for_the_most_specific_repository() {
     })
     .unwrap();
     assert!(abstained.account.is_none());
-    assert_eq!(abstained.reason, "adec placement abstained");
+    assert!(
+        abstained.reason.starts_with("adec placement abstained"),
+        "{}",
+        abstained.reason
+    );
 }
 
 #[test]

@@ -150,15 +150,7 @@ fn launch_plan(
             Some(&request),
             Duration::from_millis(140),
         )?;
-        let response: serde_json::Value = serde_json::from_slice(&response).ok()?;
-        // The pinned adec placement CLI emits a valid proposal with exit 3
-        // when it abstains. An abstention must not trigger local placement.
-        let abstained = response["abstain"].as_bool()?;
-        match status.code() {
-            Some(0) if !abstained => Some(response),
-            Some(3) if abstained => Some(response),
-            _ => None,
-        }
+        adec_response(status.code(), &response)
     })?;
     if launcher {
         let mut overrides =
@@ -219,6 +211,15 @@ fn launch_plan(
     Ok(())
 }
 
+fn adec_response(exit_code: Option<i32>, bytes: &[u8]) -> Option<serde_json::Value> {
+    let response: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    // The pinned placement CLI exits 3 when it abstains.
+    match (exit_code, response["abstain"].as_bool()?) {
+        (Some(0), false) | (Some(3), true) => Some(response),
+        _ => None,
+    }
+}
+
 fn turn_off(home: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -253,4 +254,20 @@ fn turn_off(home: &Path) -> Result<()> {
         .map_err(|_| "cannot save govern policy")?;
     println!("governor off");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adec_response;
+
+    #[test]
+    fn adec_exit_three_passes_an_abstention_to_the_planner() {
+        let abstention = br#"{"tool":"claude","repoId":"repo","account":null,"abstain":true}"#;
+        assert_eq!(
+            adec_response(Some(3), abstention),
+            Some(serde_json::from_slice(abstention).unwrap())
+        );
+        assert!(adec_response(Some(0), abstention).is_none());
+        assert!(adec_response(Some(3), br#"{"abstain":false}"#).is_none());
+    }
 }

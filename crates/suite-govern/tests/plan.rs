@@ -81,6 +81,12 @@ fn chooses_only_ready_allowed_accounts_for_the_most_specific_repository() {
     })
     .unwrap();
     assert_eq!(routed.account.as_deref(), Some("second"));
+    let abstained = plan_with_route(ToolKind::Claude, &nested, &policy, &ledger, |_| {
+        Some(json!({"tool":"claude","repoId":"nested","account":null,"abstain":true}))
+    })
+    .unwrap();
+    assert!(abstained.account.is_none());
+    assert_eq!(abstained.reason, "adec placement abstained");
 }
 
 #[test]

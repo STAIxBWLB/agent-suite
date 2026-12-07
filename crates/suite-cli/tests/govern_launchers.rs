@@ -432,7 +432,7 @@ fn claude_autocompact_flag_takes_precedence_over_enforced_context() {
 }
 
 #[test]
-fn valid_adec_abstention_does_not_select_the_local_account() {
+fn empty_home_skips_adec_and_uses_local_account() {
     let fixture = Fixture::new();
     success(fixture.sync(vec!["--tools", "claude", "--apply"]));
     let (root, _) = account_policy(&fixture, "claude", "adec = true");
@@ -442,10 +442,7 @@ fn valid_adec_abstention_does_not_select_the_local_account() {
     assert_eq!(local["account"], "work");
     script(
         &fixture.suite.join("bin/adec"),
-        r#"/bin/cat >/dev/null
-printf '%s' 'invoked' > adec-called
-printf '%s' '{"tool":"claude","repoId":"repo","account":null,"abstain":true}'
-exit 3"#,
+        "printf '%s' invoked > adec-called",
     );
     for adec_home in [None, Some("")] {
         let mut command = fixture.command(env!("CARGO_BIN_EXE_asuite"));
@@ -458,9 +455,4 @@ exit 3"#,
         assert_eq!(local["account"], "work");
         assert!(!root.join("adec-called").exists());
     }
-    let abstained: serde_json::Value =
-        serde_json::from_slice(&success(fixture.asuite(&args))).unwrap();
-    assert!(abstained["account"].is_null());
-    assert_eq!(abstained["reason"], "adec placement abstained");
-    assert!(root.join("adec-called").is_file());
 }

@@ -1,0 +1,7 @@
+test crate::suite::requires_existing_configuration ... ok
+test crate::suite::rejects_duplicate_entries ... FAILED
+---- crate::suite::rejects_duplicate_entries stdout ----
+thread 'crate::suite::rejects_duplicate_entries' panicked at tests/config.rs:27:3:
+assertion `left == right` failed
+error: test failed, to rerun pass `--test config`
+Exit code: 101

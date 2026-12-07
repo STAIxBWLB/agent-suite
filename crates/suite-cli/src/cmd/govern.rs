@@ -3,7 +3,7 @@ use serde_json::json;
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -43,6 +43,17 @@ pub(super) enum Command {
         #[arg(long, value_enum, default_value = "md")]
         format: Format,
     },
+    #[command(hide = true)]
+    Hook {
+        #[arg(value_enum)]
+        event: HookEvent,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum HookEvent {
+    PostToolUse,
+    UserPromptSubmit,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -83,6 +94,21 @@ pub(super) fn run(home: &Path, command: Command) -> Result<()> {
             args,
         } => {
             return launch_plan(home, kind.into(), &cwd, json, launcher, &args);
+        }
+        Command::Hook { event } => {
+            const LIMIT: u64 = 16 * 1024 * 1024;
+            let mut input = Vec::new();
+            if io::stdin().take(LIMIT + 1).read_to_end(&mut input).is_ok()
+                && input.len() as u64 <= LIMIT
+            {
+                let output = match event {
+                    HookEvent::PostToolUse => suite_govern::hooks::post_tool_use(home, &input, now),
+                    HookEvent::UserPromptSubmit => {
+                        suite_govern::hooks::user_prompt_submit(home, &input, now)
+                    }
+                };
+                io::stdout().write_all(&output)?;
+            }
         }
         Command::Off => return turn_off(home),
         Command::Status { json } => {

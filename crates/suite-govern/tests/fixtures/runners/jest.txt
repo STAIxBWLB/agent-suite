@@ -1,0 +1,6 @@
+PASS tests/fixtures/existing-project-configuration/restore.test.js
+FAIL tests/fixtures/config.test.js
+  ● rejects duplicate configuration entries
+    Error: expected a rejection
+  ● Test suite failed to run
+Exit code 1

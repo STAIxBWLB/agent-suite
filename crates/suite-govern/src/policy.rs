@@ -45,6 +45,12 @@ pub struct Policy {
     pub(crate) context_mode: Mode,
     pub(crate) subagent_mode: Mode,
     pub(crate) profile_mode: Mode,
+    pub(crate) output_mode: Mode,
+    pub(crate) notice_mode: Mode,
+    pub(crate) idle_mode: Mode,
+    pub(crate) notice_tokens: Option<u64>,
+    pub(crate) notice_calls: Option<u64>,
+    pub(crate) idle_secs: Option<u64>,
     pub(crate) adec: bool,
     pub(crate) disabled: bool,
     #[serde(rename = "account")]
@@ -146,6 +152,9 @@ impl Policy {
             {
                 return Err(GovernError("invalid govern repository declaration"));
             }
+        }
+        if [policy.notice_tokens, policy.notice_calls, policy.idle_secs].contains(&Some(0)) {
+            return Err(GovernError("invalid govern notice threshold"));
         }
         if policy.mcp.keys().any(|name| !setting(name)) {
             return Err(GovernError("invalid govern MCP profile label"));

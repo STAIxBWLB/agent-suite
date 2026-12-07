@@ -3,6 +3,7 @@
 pub mod console;
 pub mod entry;
 mod fs_safe;
+pub mod hooks;
 pub mod hosts;
 mod json;
 pub mod launcher;

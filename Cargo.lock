@@ -2109,7 +2109,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "suite-catalog"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "flate2",
  "jsonschema",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "suite-cli"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "age",
  "clap",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "suite-govern"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "libc",
  "rusqlite",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "suite-hosts"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "suite-mux"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "libc",
  "serde",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "suite-secrets"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "age",
  "libc",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "suite-shim"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "libc",
  "serde",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "suite-supervisor"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "libc",
  "semver",

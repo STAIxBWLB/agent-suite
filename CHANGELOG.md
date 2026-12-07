@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add `asuite sync --hosts hooks` to install Claude Code session hooks: a `PostToolUse` hook that shortens long, successful Bash output and keeps the full output in `govern/out`, and a `UserPromptSubmit` hook that shows one notice when a session grows large or resumes after idling. Levers default to `shadow`, and no Codex hooks are installed.
+
+- Add `asuite govern plan` and `asuite govern off`, and install fail-open launchers for claude, codex, kimi, qwen and pi with `asuite sync --hosts launchers`. Levers default to `shadow`. A launcher keeps explicit options, existing account homes and resumed sessions, and starts the original command unchanged if planning fails or exceeds 300 ms.
+
+- Manage the arev console plugin through the suite catalog. Takeover of a console slot set up by arev asks for `arev setup console --undo` first.
+
+- Add `asuite govern status` and `asuite govern report`, which collect quota, usage, credit and gateway health observations into the suite ledger and report quota pace, cost, context size and session depth.
+
 - Register per-credit caps and request a paid launch through `asuite secrets exec --overflow-credit` when subscription quota is exhausted. Credits default to a monthly cap of zero.
 
 - `asuite govern report` keeps counting stored calls of sources that are not `ok` and marks those rows. The append-only cursor fingerprint now also covers the first line, and redeclaring a collected label with another kind is refused. A govern ledger written by a pre-release `main` build must be recreated: delete `govern/ledger.db` in the suite home.

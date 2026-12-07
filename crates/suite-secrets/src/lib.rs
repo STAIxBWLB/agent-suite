@@ -5,6 +5,8 @@
 //! returns one, to its caller.
 
 pub mod bundle;
+mod credit;
+pub use credit::{Credit, Provider, SetMetadata};
 pub mod dotenv;
 pub mod import;
 mod transaction;
@@ -109,9 +111,11 @@ impl fmt::Display for Kind {
 }
 
 /// Index metadata of one secret. It never holds the value or a digest of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<Credit>,
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -134,6 +138,8 @@ pub(crate) type Index = BTreeMap<String, Entry>;
 /// One row of `list`.
 #[derive(Debug, Serialize)]
 pub struct Listing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<Credit>,
     pub id: String,
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +224,7 @@ impl Secrets {
                     (Some(_), true) => "expired",
                 };
                 Ok(Listing {
+                    credit: entry.credit,
                     id,
                     kind: entry.kind,
                     description: entry.description,
@@ -271,57 +278,17 @@ impl Secrets {
         expires: Option<String>,
         apply: bool,
     ) -> Result<Change> {
-        validate_value(kind, &value).map_err(|error| format!("secret {id}: {error}"))?;
-        if let Some(date) = &expires {
-            validate_date(date)?;
-        }
-        let _lock = self.operation_lock(apply)?;
-        let mut index = self.read_index("index.toml")?;
-        self.preflight()?;
-        self.check_writable(&[id])?;
-        let previous = index.get(id.as_str()).cloned();
-        let present = self.exists(id)?;
-        let change = Change {
-            action: if present { "replace" } else { "add" },
-            id: id.to_string(),
-            size: value.len() as u64,
-            applied: apply,
-        };
-        if !apply {
-            return Ok(change);
-        }
-        let now = now();
-        index.insert(
-            id.to_string(),
-            Entry {
-                kind,
-                // A new value keeps the description unless replaced; its expiry is unknown.
-                description: description.or_else(|| {
-                    previous
-                        .as_ref()
-                        .and_then(|entry| entry.description.clone())
-                }),
-                created: previous
-                    .as_ref()
-                    .map_or_else(|| now.clone(), |entry| entry.created.clone()),
-                updated: now,
+        self.set_with_metadata(
+            id,
+            kind,
+            value,
+            SetMetadata {
+                description,
                 expires,
+                credit: None,
             },
-        );
-        let retiring = if present {
-            vec![(id, previous)]
-        } else {
-            Vec::new()
-        };
-        self.commit(
-            "set",
-            &index,
-            &retiring,
-            &[(id, &value)],
-            &[],
-            &[(id, change.size)],
-        )?;
-        Ok(change)
+            apply,
+        )
     }
 
     pub fn remove(&self, id: &Id, apply: bool) -> Result<Change> {
@@ -1091,6 +1058,7 @@ fn retired_entry(entry: Option<Entry>) -> Entry {
     entry.unwrap_or_else(|| {
         let now = now();
         Entry {
+            credit: None,
             kind: Kind::File,
             description: None,
             created: now.clone(),
@@ -1103,15 +1071,18 @@ fn retired_entry(entry: Option<Entry>) -> Entry {
 /// Parse an index; an error names the line only, since the parser's own
 /// message quotes the offending text.
 pub(crate) fn parse_index(text: &str) -> Result<Index> {
-    toml::from_str(text).map_err(|error| {
-        let line = error
-            .span()
-            .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
-        match line {
-            Some(line) => format!("invalid index at line {line}").into(),
-            None => "invalid index".into(),
-        }
-    })
+    let index: Index =
+        toml::from_str(text).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+            let line = error
+                .span()
+                .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+            match line {
+                Some(line) => format!("invalid index at line {line}").into(),
+                None => "invalid index".into(),
+            }
+        })?;
+    credit::validate_index(&index)?;
+    Ok(index)
 }
 
 /// `path` with symlinks resolved; a missing tail is appended to its nearest
@@ -1655,6 +1626,7 @@ mod tests {
         let secrets = Secrets::new(home.path()).unwrap();
         let id = Id::parse("a/b").unwrap();
         let entry = |description: Option<String>| Entry {
+            credit: None,
             kind: Kind::Value,
             description,
             created: "x".into(),

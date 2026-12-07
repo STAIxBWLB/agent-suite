@@ -145,6 +145,14 @@ No value reaches an error, a receipt, a log or a JSON field, and no MCP tool ser
 
 An interrupted secrets write is completed under the store lock before the next locked operation reads or writes the store. `asuite secrets doctor` also attempts recovery and reports an unsafe or incomplete staged transaction for inspection.
 
+### Capped API credits
+
+Register an API key with `asuite secrets set ID --kind value --provider openai --credit-account LABEL --monthly-cap-usd 50 --expires YYYY-MM-DD --apply`, supplying its value on stdin. Providers are `openai` and `anthropic`. Each grant needs its own ledger account label, a `credits` balance source and a spend source attributed to that label. The monthly cap defaults to zero. Set credit metadata again when replacing a key. Inspect the provider, account, cap and expiry with `asuite secrets list --json`.
+
+To request a paid launch, set `overflow_mode = "enforce"` in `govern/policy.toml` and run `asuite secrets exec --overflow-credit ID -- COMMAND [ARGS]` from a declared repository. The command refreshes the configured ledger sources. Every subscription account allowed for the provider's tool in that repository must have a current exhausted window. For an `ahub-budget` source, set `budget_key` to `codex` or `claude` and `account` to the subscription account label.
+
+Admission requires a positive unexpired balance and priced usage below the cap in the current UTC month, including stored calls from retired sources. A lower cap in the credit snapshot also applies. On admission the child receives `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. When overflow is disabled, evidence is missing or the cap is reached, the explicit overflow command exits before starting the child. The cap governs launches using observed spend. Charges incurred by running or concurrent commands can arrive after admission.
+
 ## User service
 
 `asuite service enable|disable|restart` previews by default and changes files or the service manager only with `--apply`. It writes one LaunchAgent (`~/Library/LaunchAgents/ai.staix.agent-suite.plist`) or one `systemd --user` unit (`agent-suite.service`) that runs the stable launcher `<suite home>/bin/asuite service run`, records a receipt in `<suite home>/receipts`, and refuses a symlinked unit, a unit it did not write, or one changed since it wrote it. The unit's `PATH` is the `PATH` of the shell that ran `enable`, so tool launchers find their runtimes; rerun `enable --apply` after changing it. `asuite service status` is read-only. It reports whether the unit is enabled, interrupted (rerun the same command to finish it) or foreign, and names each captured environment value that changed since enable.

@@ -261,6 +261,7 @@ pub fn apply(secrets: &Secrets, directory: &Path, rows: &[Row]) -> Result<usize>
         index.insert(
             id.to_string(),
             crate::Entry {
+                credit: None,
                 kind: *kind,
                 description: previous
                     .as_ref()

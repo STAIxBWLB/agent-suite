@@ -1206,3 +1206,6 @@ fn doctor_reports_leftovers_alongside_other_findings_only_under_a_safe_root() {
         home.assert_no_leak();
     }
 }
+
+#[path = "secrets/overflow.rs"]
+mod overflow;

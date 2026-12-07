@@ -11,7 +11,7 @@ pub use ledger::Ledger;
 pub use plan::{LaunchPlan, plan, plan_with_route};
 pub use policy::{Mode, Policy, ToolKind};
 pub use report::{parse_date, report, status};
-pub use sources::{CollectReport, Sources, collect, load_and_collect};
+pub use sources::{CollectReport, Sources, allows_overflow, collect, load_and_collect};
 
 #[derive(Debug, Clone, Copy)]
 pub struct GovernError(&'static str);

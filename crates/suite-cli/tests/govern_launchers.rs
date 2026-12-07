@@ -234,7 +234,13 @@ fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
         "account_mode = \"enforce\"\nmodel_mode = \"enforce\"",
     );
     let id = "6fa465cf-88cd-4d8c-9822-966d99770880";
-    for args in [&["-p", "prompt"][..], &["--session-id", id, "prompt"][..]] {
+    for args in [
+        &["-p", "prompt"][..],
+        &["-p", "update"],
+        &["-p", "attach"],
+        &["--print", "update"],
+        &["--session-id", id, "prompt"],
+    ] {
         let output = success(fixture.run("claude", args));
         let stdout = String::from_utf8(output).unwrap();
         let lines: Vec<_> = stdout.lines().collect();

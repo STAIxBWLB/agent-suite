@@ -62,7 +62,7 @@ fn value_options(tool: ToolKind) -> &'static str {
          --autocompact --betas --cloud -d --debug --debug-file --disallowedTools
          --disallowed-tools --effort --environment --fallback-model --file --input-format
          --json-schema --max-budget-usd --mcp-config --model -n --name --output-format
-         --permission-mode --permission-prompts --plugin-dir --plugin-url --prompt-suggestions
+         --permission-mode --permission-prompts --plugin-dir --plugin-url -p --print --prompt-suggestions
          --remote-control --remote-control-session-name-prefix --session-id --setting-sources
          --settings --system-prompt --system-prompt-snapshot --tools -w --worktree"
         }

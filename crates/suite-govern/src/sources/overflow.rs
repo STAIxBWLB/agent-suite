@@ -122,7 +122,7 @@ pub fn allows_overflow(
 
     // Include historical calls from retired sources. An unpriced call makes
     // the month's total unknown. A missing or ambiguous grant cannot pay.
-    let (grants, active, balance, priced, below_cap): (usize, usize, bool, bool, bool) = db.query_row(
+    let (grants, active, balance, priced, below_cap): (i64, i64, bool, bool, bool) = db.query_row(
         "WITH spend AS (
              SELECT coalesce(sum(cost),0) AS usd, count(*)=count(cost) AS priced
              FROM calls WHERE account=?1 AND at>=unixepoch(?2/1000,'unixepoch','start of month')*1000

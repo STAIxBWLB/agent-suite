@@ -1,12 +1,21 @@
+//! Asuite-owned Claude Code hook groups in a user settings file.
+//!
+//! The receipt records the settings before and after the first apply. Only the
+//! hook groups the suite added (present in `after`, absent from `before`) are
+//! owned: a later edit anywhere else in the file, by the person or by Claude
+//! Code, is kept by re-sync and by undo.
+
 use crate::{
     Result, fs_safe, json,
     receipt::{self, CONFIG_LIMIT, Image, Operation, Pending, Receipt, Target},
     refuse,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const OWNER: &str = "asuite";
+const CONTAINER: &str = "hooks";
+const EVENTS: [&str; 2] = ["PostToolUse", "UserPromptSubmit"];
 
 pub struct Plan {
     pub change: &'static str,
@@ -24,23 +33,66 @@ fn target(file: &Path) -> Target {
     }
 }
 
-fn conflict(file: &Path) -> Box<dyn std::error::Error + Send + Sync> {
+fn conflict(file: &Path, receipt: &Path) -> Box<dyn std::error::Error + Send + Sync> {
     refuse(
         "managed-entry-changed",
         file,
-        "Claude settings changed since the hook receipt was recorded; reconcile the settings with the receipt before retrying",
+        format!(
+            "the settings file changed during the operation, or an interrupted operation left receipt {} that no longer matches it; rerun the same asuite sync --hosts hooks command, and if it is refused again, remove the asuite govern hook groups from the settings file by hand and delete that receipt",
+            receipt.display()
+        ),
     )
 }
 
-fn check_owner(stored: &Receipt) -> Result<()> {
+fn check_owner(stored: &Receipt, receipt: &Path) -> Result<()> {
     if stored.owner.as_deref() == Some(OWNER) {
         return Ok(());
     }
     Err(refuse(
         "invalid-receipt",
         &stored.target.file,
-        "hook receipt belongs to another writer",
+        format!(
+            "hook receipt {} belongs to another writer; inspect it, then move it aside before rerunning asuite sync --hosts hooks",
+            receipt.display()
+        ),
     ))
+}
+
+fn hook_groups(image: &Image) -> Vec<(&'static str, Value)> {
+    let root: Value = image
+        .decode()
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    EVENTS
+        .iter()
+        .flat_map(|event| {
+            root[CONTAINER][event]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |group| (*event, group))
+        })
+        .collect()
+}
+
+/// The hook groups the suite added: in `after`, not in `before`.
+fn owned(stored: &Receipt) -> Vec<(&'static str, Value)> {
+    let before = hook_groups(&stored.before);
+    hook_groups(&stored.after)
+        .into_iter()
+        .filter(|group| !before.contains(group))
+        .collect()
+}
+
+fn invalid(file: &Path, error: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+    refuse(
+        "invalid-configuration",
+        file,
+        format!("{error}; fix the settings file, then rerun asuite sync --hosts hooks"),
+    )
 }
 
 pub fn plan(file: &Path, directory: &Path, post_tool: &str, prompt: &str) -> Result<Plan> {
@@ -50,56 +102,74 @@ pub fn plan(file: &Path, directory: &Path, post_tool: &str, prompt: &str) -> Res
     let current = fs_safe::read_image(file, CONFIG_LIMIT)?;
     let groups = [
         (
-            "PostToolUse",
+            EVENTS[0],
             json!({"matcher": "Bash", "hooks": [{"type": "command", "command": post_tool}]}),
         ),
         (
-            "UserPromptSubmit",
+            EVENTS[1],
             json!({"hooks": [{"type": "command", "command": prompt}]}),
         ),
     ];
     let intent = receipt::digest(&groups)?;
-    let mut read = None;
-    if let Some(stored) = previous {
-        check_owner(&stored)?;
-        let digest = receipt::image_digest(&current)?;
-        match &stored.pending {
-            Some(pending)
-                if pending.kind == Operation::Apply
-                    && stored.intent == intent
-                    && (digest == pending.start || digest == pending.result) =>
+    if let Some(stored) = &previous {
+        check_owner(stored, &path)?;
+        if let Some(pending) = &stored.pending {
+            let digest = receipt::image_digest(&current)?;
+            if pending.kind == Operation::Apply
+                && stored.intent == intent
+                && (digest == pending.start || digest == pending.result)
             {
-                read = Some(stored);
+                return Ok(Plan {
+                    change: "replace",
+                    path,
+                    prior_receipt,
+                    current,
+                    receipt: stored.clone(),
+                });
             }
-            None if stored.intent == intent && current == stored.after => {
-                read = Some(stored);
-            }
-            _ => return Err(conflict(file)),
+            return Err(conflict(file, &path));
+        }
+        if stored.intent == intent
+            && json::arrays_contain(&current, CONTAINER, &groups).map_err(|e| invalid(file, e))?
+        {
+            return Ok(Plan {
+                change: "unchanged",
+                path,
+                prior_receipt,
+                current: current.clone(),
+                receipt: Receipt {
+                    after: current,
+                    ..stored.clone()
+                },
+            });
         }
     }
-    let stored = if let Some(stored) = read {
-        stored
-    } else {
-        let after = json::append_arrays(&current, "hooks", &groups)
-            .map_err(|error| refuse("invalid-configuration", file, error.to_string()))?;
-        if !after.valid() {
-            return Err(refuse(
-                "size-limit",
-                file,
-                "hook settings exceed the configuration limit",
-            ));
-        }
-        Receipt {
-            version: 1,
-            target,
-            owner: Some(OWNER.into()),
-            intent,
-            before: current.clone(),
-            after,
-            pending: None,
-        }
+    // Drop groups an earlier apply owned (for example an older command), then
+    // add the current ones. Foreign groups and keys are untouched.
+    let base = match &previous {
+        Some(stored) => json::remove_from_arrays(&current, CONTAINER, &owned(stored))
+            .map_err(|e| invalid(file, e))?,
+        None => current.clone(),
     };
-    let change = if stored.after == current {
+    let missing: Vec<_> = groups
+        .iter()
+        .filter(|group| !hook_groups(&base).contains(group))
+        .cloned()
+        .collect();
+    let after = json::append_arrays(&base, CONTAINER, &missing).map_err(|e| invalid(file, e))?;
+    if !after.valid() {
+        return Err(refuse(
+            "size-limit",
+            file,
+            format!(
+                "settings with the hook groups would exceed {CONFIG_LIMIT} bytes; shrink the settings file, then rerun asuite sync --hosts hooks --apply"
+            ),
+        ));
+    }
+    let before = previous
+        .as_ref()
+        .map_or_else(|| current.clone(), |stored| stored.before.clone());
+    let change = if after == current {
         "unchanged"
     } else if current.bytes.is_none() {
         "add"
@@ -111,7 +181,15 @@ pub fn plan(file: &Path, directory: &Path, post_tool: &str, prompt: &str) -> Res
         path,
         prior_receipt,
         current,
-        receipt: stored,
+        receipt: Receipt {
+            version: 1,
+            target,
+            owner: Some(OWNER.into()),
+            intent,
+            before,
+            after,
+            pending: None,
+        },
     })
 }
 
@@ -123,7 +201,7 @@ pub fn apply(plan: Plan) -> Result<()> {
     fs_safe::with_config_lock(file, || {
         let (image, _) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
         if image != plan.prior_receipt || fs_safe::read_image(file, CONFIG_LIMIT)? != plan.current {
-            return Err(conflict(file));
+            return Err(conflict(file, &plan.path));
         }
         let mut journal = plan.receipt.clone();
         journal.pending = Some(Pending {
@@ -132,13 +210,18 @@ pub fn apply(plan: Plan) -> Result<()> {
             result: receipt::image_digest(&plan.receipt.after)?,
         });
         let pending = receipt::write_receipt(&plan.path, &image, Some(&journal))?;
-        fs_safe::publish(file, CONFIG_LIMIT, &plan.current, &plan.receipt.after)?;
+        if plan.current != plan.receipt.after {
+            fs_safe::publish(file, CONFIG_LIMIT, &plan.current, &plan.receipt.after)?;
+        }
         journal.pending = None;
         receipt::write_receipt(&plan.path, &pending, Some(&journal))?;
         Ok(())
     })
 }
 
+/// Remove the owned hook groups. When the file is exactly as the suite left
+/// it, the before image is restored byte for byte; otherwise only the owned
+/// groups are removed and every other edit is kept.
 pub fn undo(file: &Path, directory: &Path) -> Result<&'static str> {
     let target = target(file);
     let path = receipt::receipt_path(directory, &target)?;
@@ -149,30 +232,36 @@ pub fn undo(file: &Path, directory: &Path) -> Result<&'static str> {
         let (image, Some(mut stored)) = receipt::read_receipt(&path, &target)? else {
             return Ok("unchanged");
         };
-        check_owner(&stored)?;
+        check_owner(&stored, &path)?;
         let current = fs_safe::read_image(file, CONFIG_LIMIT)?;
         let digest = receipt::image_digest(&current)?;
-        let change = if stored.before.bytes.is_none() {
-            "removed"
-        } else {
-            "restored"
-        };
-        match &stored.pending {
-            Some(pending) if pending.kind == Operation::Undo && digest == pending.result => {
-                receipt::write_receipt(&path, &image, None)?;
-                return Ok(change);
-            }
-            Some(pending) if digest == pending.start || digest == pending.result => {}
-            None if current == stored.after => {}
-            _ => return Err(conflict(file)),
+        if let Some(pending) = &stored.pending
+            && pending.kind == Operation::Undo
+            && digest == pending.result
+        {
+            receipt::write_receipt(&path, &image, None)?;
+            return Ok("removed");
         }
+        let result = if current == stored.after {
+            stored.before.clone()
+        } else {
+            json::remove_from_arrays(&current, CONTAINER, &owned(&stored))
+                .map_err(|e| invalid(file, e))?
+        };
+        let change = if current == stored.after && stored.before.bytes.is_some() {
+            "restored"
+        } else {
+            "removed"
+        };
         stored.pending = Some(Pending {
             kind: Operation::Undo,
             start: digest,
-            result: receipt::image_digest(&stored.before)?,
+            result: receipt::image_digest(&result)?,
         });
         let journal = receipt::write_receipt(&path, &image, Some(&stored))?;
-        fs_safe::publish(file, CONFIG_LIMIT, &current, &stored.before)?;
+        if result != current {
+            fs_safe::publish(file, CONFIG_LIMIT, &current, &result)?;
+        }
         receipt::write_receipt(&path, &journal, None)?;
         Ok(change)
     })

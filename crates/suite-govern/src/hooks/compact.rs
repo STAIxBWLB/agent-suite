@@ -150,8 +150,14 @@ fn compact(stdout: &str, runner: Runner) -> (String, usize) {
         .saturating_sub(TAIL_LINES);
     let mut preview = String::with_capacity(stdout.len());
     let mut dropped = 0;
+    // `git log` prints the newest commits first, so keep its head; other
+    // runners end with their summary, so keep their tail.
+    let protected = |index: usize| match runner {
+        Runner::Git => index < TAIL_LINES,
+        _ => index >= tail_start,
+    };
     for (index, line) in stdout.split_inclusive('\n').enumerate() {
-        if index < tail_start && routine(line.trim(), runner) {
+        if !protected(index) && routine(line.trim(), runner) {
             dropped += 1;
         } else {
             preview.push_str(line);
@@ -195,7 +201,17 @@ fn routine(line: &str, runner: Runner) -> bool {
                     if file.ends_with(".py")
                         && progress.bytes().all(|byte| byte == b'.')
                         && percent.starts_with('[') && percent.ends_with("%]")
-            )
+            ) || {
+                // Real pytest pads the percentage: "[  5%]" splits in two.
+                let mut words = line.split_whitespace();
+                matches!(
+                    (words.next(), words.next(), words.next(), words.next(), words.next()),
+                    (Some(file), Some(progress), Some("["), Some(percent), None)
+                        if file.ends_with(".py")
+                            && progress.bytes().all(|byte| byte == b'.')
+                            && percent.ends_with("%]")
+                )
+            }
         }
         Runner::Node => {
             line.starts_with("PASS ")
@@ -204,9 +220,9 @@ fn routine(line: &str, runner: Runner) -> bool {
                 || line.starts_with("npm http fetch GET 304 ")
         }
         Runner::Git => {
-            line.strip_prefix("commit ")
-                .is_some_and(|hash| hex(hash, 40))
-                || line.starts_with("Author: ")
+            // Commit hash lines of the default format stay, so every kept
+            // message can be traced to its commit.
+            line.starts_with("Author: ")
                 || line.starts_with("Date: ")
                 || line.split_once(' ').is_some_and(|(hash, _)| hex(hash, 7))
         }

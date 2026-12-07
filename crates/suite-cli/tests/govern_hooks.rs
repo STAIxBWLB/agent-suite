@@ -125,3 +125,37 @@ fn hooks_undo_removes_new_settings_and_apply_refuses_symlinks() {
     assert!(file.is_symlink());
     assert_eq!(fs::read_to_string(foreign).unwrap(), "{}\n");
 }
+
+#[test]
+fn undo_after_a_foreign_edit_removes_only_the_managed_groups() {
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.profile).unwrap();
+    let file = fixture.profile.join("settings.json");
+    fs::write(&file, "{\n  \"model\": \"opus\"\n}\n").unwrap();
+    assert_eq!(
+        change(fixture.sync(Some(&fixture.profile), &["--apply"])),
+        "replace"
+    );
+    // Claude Code or the person edits another key afterwards.
+    let applied = fs::read_to_string(&file).unwrap();
+    let edited = applied.replacen(
+        "\"model\": \"opus\"",
+        "\"model\": \"sonnet\",\n  \"enabledPlugins\": {\"x@y\": true}",
+        1,
+    );
+    assert_ne!(edited, applied);
+    fs::write(&file, &edited).unwrap();
+    assert_eq!(
+        change(fixture.sync(Some(&fixture.profile), &["--apply"])),
+        "unchanged"
+    );
+    assert_eq!(
+        change(fixture.sync(Some(&fixture.profile), &["--undo"])),
+        "removed"
+    );
+    let after = fs::read_to_string(&file).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(json["model"], "sonnet");
+    assert_eq!(json["enabledPlugins"]["x@y"], true);
+    assert!(!after.contains("govern hook"), "{after}");
+}

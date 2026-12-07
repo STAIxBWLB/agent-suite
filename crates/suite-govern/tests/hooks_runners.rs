@@ -97,3 +97,75 @@ fn compaction_keeps_failures_errors_and_exit_codes_for_four_runners() {
         assert_eq!(saved["stdout"], fixture);
     }
 }
+
+fn compacted(home: &Path, command: &str, stdout: &str) -> String {
+    let input = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false, "isImage": false},
+    });
+    let output: Value = serde_json::from_slice(&post_tool_use(
+        home,
+        &serde_json::to_vec(&input).unwrap(),
+        UNIX_EPOCH,
+    ))
+    .unwrap();
+    output["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn git_log_keeps_the_newest_commits_and_every_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    fs::create_dir(home.join("govern")).unwrap();
+    fs::set_permissions(
+        home.join("govern"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(
+        home.join("govern/policy.toml"),
+        "output_mode = \"enforce\"\n",
+    )
+    .unwrap();
+    // Newest first, as git prints it.
+    let oneline: String = (0..300)
+        .rev()
+        .map(|n| format!("{:07x} change number {n}\n", 0x1000000 + n))
+        .collect();
+    let stdout = compacted(&home, "git log --oneline", &oneline);
+    for n in (280..300).rev() {
+        let line = format!("{:07x} change number {n}", 0x1000000 + n);
+        assert!(
+            stdout.lines().any(|kept| kept == line),
+            "newest commit {n} dropped"
+        );
+    }
+    assert!(
+        !stdout.contains("change number 0\n"),
+        "oldest commits kept instead"
+    );
+
+    let full: String = (0..60)
+        .rev()
+        .map(|n| {
+            format!(
+                "commit {:040x}\nAuthor: Fixture <fixture@example.invalid>\nDate:   Mon Dec 7 00:00:00 2026 +0000\n\n    change number {n}\n\n",
+                n + 1
+            )
+        })
+        .collect();
+    let stdout = compacted(&home, "git log", &full);
+    for n in 0..60 {
+        assert!(
+            stdout.contains(&format!("commit {:040x}", n + 1)),
+            "hash {n} dropped"
+        );
+    }
+    // Author and date lines past the protected head are dropped.
+    assert!(stdout.matches("Author: Fixture").count() < 10);
+}

@@ -12,7 +12,9 @@ use std::{
     process,
 };
 use suite_catalog::Result;
-use suite_secrets::{Change, Id, Kind, Secrets, bundle, dotenv, import, trim_value};
+use suite_secrets::{
+    Change, Credit, Id, Kind, Provider, Secrets, SetMetadata, bundle, dotenv, import, trim_value,
+};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
@@ -37,6 +39,9 @@ pub(super) enum Command {
     },
     /// Replace this process with a command that sees the named secrets.
     Exec {
+        /// Use a registered API credit only if the governor admits a paid launch.
+        #[arg(long, value_name = "ID")]
+        overflow_credit: Option<String>,
         /// Set VAR to a value secret, or to KEY of an env secret.
         #[arg(long = "env", value_name = "VAR=ID[#KEY]")]
         env: Vec<String>,
@@ -61,6 +66,15 @@ pub(super) enum Command {
         description: Option<String>,
         #[arg(long, value_name = "YYYY-MM-DD")]
         expires: Option<String>,
+        /// API credit provider (anthropic or openai).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Dedicated account label used by the credit and spend sources.
+        #[arg(long)]
+        credit_account: Option<String>,
+        /// Monthly admission cap in USD. Defaults to zero for a credit.
+        #[arg(long)]
+        monthly_cap_usd: Option<String>,
         /// Write the change; without it, only preview.
         #[arg(long)]
         apply: bool,
@@ -139,7 +153,27 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
             env,
             env_file,
             command,
-        } => exec(&secrets, &env, &env_file, &command),
+            overflow_credit,
+        } => {
+            let overflow = overflow_credit
+                .map(|id| -> Result<_> {
+                    secrets.overflow_value(&Id::parse(&id)?, |credit| {
+                        let tool = match credit.provider {
+                            Provider::Anthropic => suite_govern::ToolKind::Claude,
+                            Provider::Openai => suite_govern::ToolKind::Codex,
+                        };
+                        Ok(suite_govern::allows_overflow(
+                            suite_home,
+                            tool,
+                            &std::env::current_dir()?,
+                            &credit.account,
+                            credit.monthly_cap_usd,
+                        )?)
+                    })
+                })
+                .transpose()?;
+            exec(&secrets, &env, &env_file, &command, overflow)
+        }
         Command::Doctor { json } => doctor(&secrets, json),
         Command::Set {
             id,
@@ -148,6 +182,9 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
             expires,
             apply,
             stray,
+            provider,
+            credit_account,
+            monthly_cap_usd,
         } => {
             if !stray.is_empty() {
                 return Err(
@@ -162,7 +199,40 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
                 .lock()
                 .take(suite_secrets::MAX_VALUE_BYTES + 1)
                 .read_to_end(&mut value)?;
-            let change = secrets.set(&Id::parse(&id)?, kind, value, description, expires, apply)?;
+            let credit = match (provider.as_deref(), credit_account, monthly_cap_usd) {
+                (None, None, None) => None,
+                (Some(provider), Some(account), cap) => {
+                    let provider = match provider {
+                        "anthropic" => Provider::Anthropic,
+                        "openai" => Provider::Openai,
+                        _ => return Err("unknown credit provider: use anthropic or openai".into()),
+                    };
+                    let monthly_cap_usd = cap
+                        .as_deref()
+                        .unwrap_or("0")
+                        .parse()
+                        .map_err(|_| "invalid monthly cap")?;
+                    Some(Credit {
+                        provider,
+                        account,
+                        monthly_cap_usd,
+                    })
+                }
+                _ => {
+                    return Err("credit metadata needs both --provider and --credit-account".into());
+                }
+            };
+            let change = secrets.set_with_metadata(
+                &Id::parse(&id)?,
+                kind,
+                value,
+                SetMetadata {
+                    description,
+                    expires,
+                    credit,
+                },
+                apply,
+            )?;
             show_change(&change, Some(kind));
             Ok(())
         }
@@ -292,6 +362,7 @@ fn exec(
     env: &[String],
     env_file: &[String],
     command: &[OsString],
+    overflow: Option<(&'static str, Vec<u8>)>,
 ) -> Result<()> {
     let mut variables: Vec<(String, Vec<u8>)> = Vec::new();
     for id in env_file {
@@ -337,6 +408,14 @@ fn exec(
             }
         };
         variables.retain(|(known, _)| known != name);
+        variables.push((name.to_owned(), value));
+    }
+    if let Some((name, value)) = overflow {
+        if variables.iter().any(|(explicit, _)| explicit == name)
+            || std::env::var_os(name).is_some()
+        {
+            return Err("overflow conflicts with an explicitly supplied provider key".into());
+        }
         variables.push((name.to_owned(), value));
     }
     let program = &command[0];

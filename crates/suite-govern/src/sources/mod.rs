@@ -1,3 +1,5 @@
+mod overflow;
+pub use overflow::allows_overflow;
 mod directory;
 mod parse;
 mod sqlite;

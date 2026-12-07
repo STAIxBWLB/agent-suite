@@ -41,6 +41,7 @@ pub enum Mode {
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub(crate) account_mode: Mode,
+    pub(crate) overflow_mode: Mode,
     pub(crate) model_mode: Mode,
     pub(crate) context_mode: Mode,
     pub(crate) subagent_mode: Mode,

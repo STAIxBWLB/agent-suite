@@ -291,76 +291,6 @@ impl Secrets {
         )
     }
 
-    pub fn set_with_metadata(
-        &self,
-        id: &Id,
-        kind: Kind,
-        value: Vec<u8>,
-        metadata: SetMetadata,
-        apply: bool,
-    ) -> Result<Change> {
-        let SetMetadata {
-            description,
-            expires,
-            credit,
-        } = metadata;
-        if let Some(credit) = &credit {
-            credit.validate(kind)?;
-        }
-        validate_value(kind, &value).map_err(|error| format!("secret {id}: {error}"))?;
-        if let Some(date) = &expires {
-            validate_date(date)?;
-        }
-        let _lock = self.operation_lock(apply)?;
-        let mut index = self.read_index("index.toml")?;
-        self.preflight()?;
-        self.check_writable(&[id])?;
-        let previous = index.get(id.as_str()).cloned();
-        let present = self.exists(id)?;
-        let change = Change {
-            action: if present { "replace" } else { "add" },
-            id: id.to_string(),
-            size: value.len() as u64,
-            applied: apply,
-        };
-        if !apply {
-            return Ok(change);
-        }
-        let now = now();
-        index.insert(
-            id.to_string(),
-            Entry {
-                credit,
-                kind,
-                // A new value keeps the description unless replaced; its expiry is unknown.
-                description: description.or_else(|| {
-                    previous
-                        .as_ref()
-                        .and_then(|entry| entry.description.clone())
-                }),
-                created: previous
-                    .as_ref()
-                    .map_or_else(|| now.clone(), |entry| entry.created.clone()),
-                updated: now,
-                expires,
-            },
-        );
-        let retiring = if present {
-            vec![(id, previous)]
-        } else {
-            Vec::new()
-        };
-        self.commit(
-            "set",
-            &index,
-            &retiring,
-            &[(id, &value)],
-            &[],
-            &[(id, change.size)],
-        )?;
-        Ok(change)
-    }
-
     pub fn remove(&self, id: &Id, apply: bool) -> Result<Change> {
         let _lock = self.operation_lock(apply)?;
         let mut index = self.read_index("index.toml")?;
@@ -1151,11 +1081,7 @@ pub(crate) fn parse_index(text: &str) -> Result<Index> {
                 None => "invalid index".into(),
             }
         })?;
-    for entry in index.values() {
-        if let Some(credit) = &entry.credit {
-            credit.validate(entry.kind)?;
-        }
-    }
+    credit::validate_index(&index)?;
     Ok(index)
 }
 

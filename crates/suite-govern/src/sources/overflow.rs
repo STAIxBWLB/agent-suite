@@ -10,17 +10,27 @@ pub fn allows_overflow(
     cwd: &Path,
     credit: &str,
     cap_usd: f64,
-) -> Result<bool, GovernError> {
+) -> Result<(), GovernError> {
     let policy = Policy::load(home)?;
-    if policy.disabled()
-        || policy.overflow_mode != Mode::Enforce
-        || !cap_usd.is_finite()
-        || cap_usd <= 0.0
-    {
-        return Ok(false);
+    if policy.disabled() {
+        return Err(GovernError(
+            "governor disabled: set disabled = false in govern/policy.toml to resume",
+        ));
+    }
+    if policy.overflow_mode != Mode::Enforce {
+        return Err(GovernError(
+            "overflow disabled: set overflow_mode = \"enforce\" in govern/policy.toml to enable paid launches",
+        ));
+    }
+    if !cap_usd.is_finite() || cap_usd <= 0.0 {
+        return Err(GovernError(
+            "no positive monthly cap: rerun secrets set with --monthly-cap-usd in USD",
+        ));
     }
     let Some(repo) = policy.repo(cwd)? else {
-        return Ok(false);
+        return Err(GovernError(
+            "undeclared repository: add its path to a repo entry in govern/policy.toml",
+        ));
     };
     let subscriptions: Vec<_> = policy
         .accounts
@@ -31,7 +41,9 @@ pub fn allows_overflow(
         })
         .collect();
     if subscriptions.is_empty() {
-        return Ok(false);
+        return Err(GovernError(
+            "no allowed subscription account: allow this repository for a tool account in govern/policy.toml",
+        ));
     }
 
     let sources = Sources::load(home)?;
@@ -43,6 +55,7 @@ pub fn allows_overflow(
     for subscription in subscriptions {
         // ahub-budget records the collector name as its tool. Bind that source
         // to both its configured account and the requested tool's budget key.
+        let mut measured = false;
         let mut exhausted = false;
         for source in sources.source.iter().filter(|s| {
             s.account == subscription.label
@@ -52,17 +65,25 @@ pub fn allows_overflow(
                     _ => false,
                 }
         }) {
-            let full: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM quota JOIN source USING(key)
+            let full: Option<bool> = db.query_row(
+                "SELECT max(used >= 1) FROM quota JOIN source USING(key)
                  WHERE key=?1 AND account=?2 AND state='ok' AND at<=?3
-                 AND reset>?3 AND at>=reset-duration AND used=1)",
+                 AND reset>?3 AND at>=reset-duration",
                 params![source.label, subscription.label, now],
                 |r| r.get(0),
             )?;
-            exhausted |= full;
+            measured |= full.is_some();
+            exhausted |= full == Some(true);
+        }
+        if !measured {
+            return Err(GovernError(
+                "no current quota measurement: refresh the subscription quota source",
+            ));
         }
         if !exhausted {
-            return Ok(false);
+            return Err(GovernError(
+                "subscription quota is not exhausted: launch with the subscription",
+            ));
         }
     }
 
@@ -87,26 +108,52 @@ pub fn allows_overflow(
             |r| r.get(0),
         )?;
         if !ok {
-            return Ok(false);
+            return Err(GovernError(
+                "spend source unavailable: repair the declared feed in govern/sources.toml and retry",
+            ));
         }
         metered = true;
     }
     if !metered {
-        return Ok(false);
+        return Err(GovernError(
+            "no spend source: declare a spend feed for the credit account in govern/sources.toml",
+        ));
     }
 
     // Include historical calls from retired sources. An unpriced call makes
     // the month's total unknown. A missing or ambiguous grant cannot pay.
-    Ok(db.query_row(
+    let (grants, active, balance, priced, below_cap): (usize, usize, bool, bool, bool) = db.query_row(
         "WITH spend AS (
              SELECT coalesce(sum(cost),0) AS usd, count(*)=count(cost) AS priced
              FROM calls WHERE account=?1 AND at>=unixepoch(?2/1000,'unixepoch','start of month')*1000
              AND at<unixepoch(?2/1000,'unixepoch','start of month','+1 month')*1000
          ), grant_state AS (
-             SELECT count(*) AS grants, min(balance) AS balance, min(cap) AS cap
-             FROM credit JOIN source USING(key) WHERE account=?1 AND state='ok' AND expires>?2
+             SELECT count(*) AS grants, count(*) FILTER (WHERE expires>?2) AS active,
+                    min(balance) FILTER (WHERE expires>?2) AS balance, min(cap) FILTER (WHERE expires>?2) AS cap
+             FROM credit JOIN source USING(key) WHERE account=?1 AND state='ok'
          )
-         SELECT coalesce(grants=1 AND balance>0 AND priced AND usd<?3 AND (cap IS NULL OR usd<cap),0)
+         SELECT grants, active, coalesce(balance>0,0), priced, usd<?3 AND (cap IS NULL OR usd<cap)
          FROM spend, grant_state",
-        params![credit, now, cap_usd], |r| r.get(0))?)
+        params![credit, now, cap_usd], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    match (grants, active, balance, priced, below_cap) {
+        (0, ..) => Err(GovernError(
+            "no current grant data: refresh the credits feed for this account",
+        )),
+        (_, 0, ..) => Err(GovernError(
+            "grant expired: register an unexpired grant and refresh the credits feed",
+        )),
+        (_, 2.., ..) => Err(GovernError(
+            "ambiguous grant: use a dedicated ledger account for each active grant",
+        )),
+        (_, _, false, ..) => Err(GovernError(
+            "grant balance is zero: use local execution or another funded grant",
+        )),
+        (_, _, _, false, _) => Err(GovernError(
+            "unpriced calls this UTC month: supply complete priced spend history before retrying",
+        )),
+        (_, _, _, _, false) => Err(GovernError(
+            "spend this UTC month reached the cap: use local execution or wait for the next UTC month",
+        )),
+        _ => Ok(()),
+    }
 }

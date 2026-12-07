@@ -207,11 +207,9 @@ pub(super) fn run(suite_home: &Path, command: Command) -> Result<()> {
                         "openai" => Provider::Openai,
                         _ => return Err("unknown credit provider: use anthropic or openai".into()),
                     };
-                    let monthly_cap_usd = cap
-                        .as_deref()
-                        .unwrap_or("0")
-                        .parse()
-                        .map_err(|_| "invalid monthly cap")?;
+                    let monthly_cap_usd = cap.as_deref().unwrap_or("0").parse().map_err(
+                        |_| "invalid monthly cap: supply a finite non-negative number of USD",
+                    )?;
                     Some(Credit {
                         provider,
                         account,
@@ -414,7 +412,10 @@ fn exec(
         if variables.iter().any(|(explicit, _)| explicit == name)
             || std::env::var_os(name).is_some()
         {
-            return Err("overflow conflicts with an explicitly supplied provider key".into());
+            return Err(format!(
+                "overflow conflicts with {name}: unset it or remove its --env or --env-file binding"
+            )
+            .into());
         }
         variables.push((name.to_owned(), value));
     }

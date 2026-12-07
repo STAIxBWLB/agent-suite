@@ -96,31 +96,60 @@ fn overflow_checks_exhaustion_expiry_and_monthly_credit_spend_before_exec() {
         )).unwrap();
 
         set_credit(&mut h, provider, &["--monthly-cap-usd", "50"]);
-        h.fails(exec);
+        assert!(h.fails(exec).contains("overflow disabled"));
         fs::write(&policy, format!("overflow_mode='enforce'\n{config}")).unwrap();
         set_credit(&mut h, provider, &[]);
         let listing: serde_json::Value =
             serde_json::from_str(&h.ok(&["list", "--json"], b"")).unwrap();
         assert_eq!(listing[0]["credit"]["monthly_cap_usd"], 0.0);
-        h.fails(exec);
+        assert!(h.fails(exec).contains("no positive monthly cap"));
         set_credit(
             &mut h,
             provider,
             &["--monthly-cap-usd", "50", "--expires", "2000-01-01"],
         );
-        h.fails(exec);
+        assert!(h.fails(exec).contains("credential expired"));
         set_credit(&mut h, provider, &["--monthly-cap-usd", "50"]);
         update_quota(0.99);
-        h.fails(exec);
+        assert!(
+            h.fails(exec)
+                .contains("subscription quota is not exhausted")
+        );
         update_quota(1.0);
+        let funded = fs::read(&grants).unwrap();
+        for (snapshot, reason) in [
+            ("[]", "no current grant data"),
+            (
+                r#"[{"balance":50,"expires":"2000-01-01T00:00:00Z"}]"#,
+                "grant expired",
+            ),
+            (
+                r#"[{"balance":0,"expires":"2099-12-31T00:00:00Z"}]"#,
+                "grant balance is zero",
+            ),
+            (
+                r#"[{"balance":50,"expires":"2099-12-31T00:00:00Z"},{"balance":50,"expires":"2099-12-30T00:00:00Z"}]"#,
+                "ambiguous grant",
+            ),
+        ] {
+            fs::write(&grants, snapshot).unwrap();
+            assert!(h.fails(exec).contains(reason), "{reason}");
+        }
+        fs::write(&grants, funded).unwrap();
         assert_eq!(h.get(exec), VALUE_ONE);
         append_spend(&calls, "second", &timestamp, Some(1.0));
-        h.fails(exec);
+        assert!(
+            h.fails(exec)
+                .contains("spend this UTC month reached the cap")
+        );
         append_spend(&calls, "third", &timestamp, Some(0.5));
-        h.fails(exec);
+        assert!(
+            h.fails(exec)
+                .contains("spend this UTC month reached the cap")
+        );
         set_credit(&mut h, provider, &["--monthly-cap-usd", "100"]);
         append_spend(&calls, "unpriced", &timestamp, None);
-        h.fails(exec);
+        assert!(h.fails(exec).contains("unpriced calls this UTC month"));
         h.assert_no_leak();
     }
 }

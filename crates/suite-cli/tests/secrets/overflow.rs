@@ -57,7 +57,7 @@ fn overflow_checks_exhaustion_expiry_and_monthly_credit_spend_before_exec() {
         let grants = h.root.join("credits");
         let calls = h.root.join("calls");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let reset = now.as_millis() + 3600_000;
+        let reset = now.as_millis() + 3_600_000;
         let update_quota = |used: f64| {
             fs::write(
                 &quota,

@@ -151,6 +151,16 @@ fn shadow_enforce_and_explicit_overrides_keep_account_home_read_only() {
                 json!(["--model", "sonnet", "--effort", "high"])
             );
         }
+        let mcp_args = ["--mcp-config", "manual.json"].map(OsString::from);
+        assert_eq!(
+            proposal.mcp_config(&policy, &[]).is_some(),
+            mode == "enforce"
+        );
+        assert!(proposal.mcp_config(&policy, &mcp_args).is_none());
+        assert_eq!(
+            to_value(proposal.overrides(&policy, &mcp_args, |_| false).unwrap()).unwrap(),
+            launch
+        );
         let user_args = [
             "--model=opus",
             "--effort",

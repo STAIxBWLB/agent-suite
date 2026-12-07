@@ -94,7 +94,7 @@ impl LaunchPlan {
             ToolKind::Pi => "PI_CODING_AGENT_DIR",
         };
         let user_config = match self.tool {
-            ToolKind::Claude => has(&["--settings", "--mcp-config"]),
+            ToolKind::Claude => has(&["--settings"]),
             // Inline TOML overrides can set any key, including in an inline table.
             ToolKind::Codex => {
                 has(&["--config", "--profile"])
@@ -104,7 +104,7 @@ impl LaunchPlan {
                     })
             }
             ToolKind::Kimi => has(&["--config", "--config-file", "--agent", "--agent-file"]),
-            ToolKind::Qwen => has(&["--mcp-config"]),
+            ToolKind::Qwen => false,
             ToolKind::Pi => has(&["--agent-dir"]),
         };
         if preset(home) || (self.tool == ToolKind::Kimi && preset("KIMI_HOME")) || user_config {

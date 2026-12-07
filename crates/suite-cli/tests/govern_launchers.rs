@@ -296,6 +296,10 @@ fn kimi_resume_aliases_preserve_the_session_and_qwen_session_id_enforces_account
                 success(fixture.run(tool, &args)),
                 format!("{}\n--session-id\nnew\n", account.display()).into_bytes()
             );
+            assert_eq!(
+                success(fixture.run(tool, &["--mcp-config", "manual.json"])),
+                format!("{}\n--mcp-config\nmanual.json\n", account.display()).into_bytes()
+            );
         }
     }
 }

@@ -204,7 +204,7 @@ fn account_policy(fixture: &Fixture, tool: &str, settings: &str) -> (PathBuf, Pa
     )).unwrap();
     suite_govern::collect(&fixture.suite, &sources).unwrap();
     if tool != "claude" {
-        // The collector has no Kimi or Qwen quota source. Exercise routing
+        // Seed quota for tools without a native quota source. Exercise routing
         // against a fresh ledger measurement for the tool under test.
         let ledger = rusqlite::Connection::open(fixture.suite.join("govern/ledger.db")).unwrap();
         assert_eq!(
@@ -242,10 +242,16 @@ fn claude_launch_enforces_print_and_fresh_session_ids_but_preserves_resume() {
         assert_eq!(&lines[4..8], ["--model", "sonnet", "--effort", "high"]);
         assert_eq!(&lines[8..], args);
     }
-    for resumed in [["--resume", id], ["--teleport", id], ["--from-pr", "42"]] {
+    for resumed in [
+        &["--resume", id][..],
+        &["--teleport", id],
+        &["--from-pr", "42"],
+        &["--model", "sonnet", "attach", id],
+        &["mcp", "list"],
+    ] {
         assert_eq!(
-            success(fixture.run("claude", &resumed)),
-            success(fixture.run(fixture.original.join("claude"), &resumed)),
+            success(fixture.run("claude", resumed)),
+            success(fixture.run(fixture.original.join("claude"), resumed)),
         );
     }
 }
@@ -270,7 +276,7 @@ fn kimi_resume_aliases_preserve_the_session_and_qwen_session_id_enforces_account
                 success(fixture.run(tool, &["prompt"])),
                 format!("{}\nprompt\n", account.display()).into_bytes()
             );
-            for flag in [args[0], "--resume", "-r"] {
+            for flag in [args[0], "--resume", "-r", "fork", "session"] {
                 let resumed = [flag, args[1]];
                 assert_eq!(
                     success(fixture.run(tool, &resumed)),
@@ -283,6 +289,72 @@ fn kimi_resume_aliases_preserve_the_session_and_qwen_session_id_enforces_account
                 format!("{}\n--session-id\nnew\n", account.display()).into_bytes()
             );
         }
+    }
+}
+
+#[test]
+fn explicit_pi_and_kimi_profiles_keep_the_account_home() {
+    for (tool, variable, flags) in [
+        ("pi", "PI_CODING_AGENT_DIR", &["--agent-dir"][..]),
+        ("kimi", "KIMI_CODE_HOME", &["--agent", "--agent-file"]),
+    ] {
+        let fixture = Fixture::new();
+        script(
+            &fixture.original.join(tool),
+            &format!(r#"printf '%s\n' "${{{variable}-unset}}" "$@""#),
+        );
+        success(fixture.sync(vec!["--tools", tool, "--apply"]));
+        let (_, account) = account_policy(&fixture, tool, "account_mode = \"enforce\"");
+        for flag in flags {
+            let argv = [*flag, "custom"];
+            assert_eq!(
+                success(fixture.run(tool, &argv)),
+                success(fixture.run(fixture.original.join(tool), &argv))
+            );
+        }
+        let control = if tool == "pi" {
+            &["--session-dir", "storage"][..]
+        } else {
+            &["--prompt", "fork"][..]
+        };
+        let output = success(fixture.run(tool, control));
+        assert!(String::from_utf8_lossy(&output).starts_with(account.to_str().unwrap()));
+        let log = fs::read_to_string(fixture.suite.join("govern/shadow.jsonl")).unwrap();
+        let presets = log
+            .lines()
+            .filter(|line| line.contains("home preset"))
+            .count();
+        assert_eq!(presets, flags.len(), "{log}");
+    }
+}
+
+#[test]
+fn codex_only_classifies_commands_in_command_position() {
+    let fixture = Fixture::new();
+    success(fixture.sync(vec!["--tools", "codex", "--apply"]));
+    let (_, account) = account_policy(&fixture, "codex", "account_mode = \"enforce\"");
+    for fresh in [
+        &["exec", "-o", "resume", "prompt"][..],
+        &["exec", "--output-last-message=fork", "prompt"],
+        &["exec", "fork"],
+        &["--", "resume"],
+    ] {
+        let output = success(fixture.run("codex", fresh));
+        let stdout = String::from_utf8(output).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines[3], account.to_str().unwrap());
+        assert_eq!(&lines[4..], fresh);
+    }
+    for original in [
+        &["-C", ".", "resume", "existing"][..],
+        &["exec", "-o", "result", "resume", "existing"],
+        &["fork", "existing"],
+        &["login"],
+    ] {
+        assert_eq!(
+            success(fixture.run("codex", original)),
+            success(fixture.run(fixture.original.join("codex"), original)),
+        );
     }
 }
 

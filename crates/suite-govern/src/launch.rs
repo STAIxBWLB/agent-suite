@@ -1,3 +1,6 @@
+#[path = "launch_command.rs"]
+mod launch_command;
+
 use crate::{GovernError, LaunchPlan, Mode, Policy, ToolKind};
 use serde::Serialize;
 use std::{collections::BTreeMap, ffi::OsString, path::Path};
@@ -10,6 +13,10 @@ pub struct LaunchOverrides {
 
 impl LaunchPlan {
     pub fn existing_session(&self, args: &[OsString]) -> bool {
+        self.skip_reason(args) == Some(launch_command::EXISTING_SESSION)
+    }
+
+    fn session_option(&self, args: &[OsString]) -> bool {
         match self.tool {
             ToolKind::Claude => has_option(
                 args,
@@ -22,10 +29,7 @@ impl LaunchPlan {
                     "--from-pr",
                 ],
             ),
-            ToolKind::Codex => args
-                .iter()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "resume" || arg == "fork"),
+            ToolKind::Codex => false,
             ToolKind::Kimi => has_option(
                 args,
                 &["--session", "-S", "--continue", "-c", "--resume", "-r"],
@@ -49,8 +53,16 @@ impl LaunchPlan {
         }
     }
 
+    fn skip_reason(&self, args: &[OsString]) -> Option<&'static str> {
+        if self.session_option(args) {
+            Some(launch_command::EXISTING_SESSION)
+        } else {
+            launch_command::skip_reason(self.tool, args)
+        }
+    }
+
     pub fn mcp_config<'a>(&self, policy: &'a Policy, args: &[OsString]) -> Option<&'a toml::Table> {
-        if self.existing_session(args)
+        if self.skip_reason(args).is_some()
             || self.tool != ToolKind::Claude
             || policy.profile_mode != Mode::Enforce
             || has_option(args, &["--mcp-config", "--strict-mcp-config", "--settings"])
@@ -67,8 +79,8 @@ impl LaunchPlan {
         preset: impl Fn(&str) -> bool,
     ) -> Result<LaunchOverrides, GovernError> {
         let mut launch = LaunchOverrides::default();
-        if self.existing_session(args) {
-            self.reason = format!("existing session; {}", self.reason);
+        if let Some(reason) = self.skip_reason(args) {
+            self.reason = format!("{reason}; {}", self.reason);
             return Ok(launch);
         }
         let options = args.iter().take_while(|arg| *arg != "--");
@@ -90,9 +102,9 @@ impl LaunchPlan {
                         arg.starts_with("-c") || arg.starts_with("-p")
                     })
             }
-            ToolKind::Kimi => has(&["--config", "--config-file"]),
+            ToolKind::Kimi => has(&["--config", "--config-file", "--agent", "--agent-file"]),
             ToolKind::Qwen => has(&["--mcp-config"]),
-            ToolKind::Pi => has(&["--session-dir"]),
+            ToolKind::Pi => has(&["--agent-dir"]),
         };
         if preset(home) || (self.tool == ToolKind::Kimi && preset("KIMI_HOME")) || user_config {
             if policy.account_mode != Mode::Off {

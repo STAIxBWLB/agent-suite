@@ -1,9 +1,19 @@
 {
   "name": "@staix/agent-mem",
-  "version": "0.56.0",
+  "version": "0.57.0",
   "mcp": {
     "server": "amem",
     "skills": true,
+    "shared": true,
+    "env": [
+      "AMEM_HOME",
+      "AGENTHUB_HOME",
+      "HOME",
+      "AMEM_ORIGIN_SESSION",
+      "AMEM_ORIGIN_HOST",
+      "CLAUDE_CODE_SESSION_ID",
+      "AGENTHUB_PEER_ID"
+    ],
     "tools": [
       {
         "name": "amem_search",

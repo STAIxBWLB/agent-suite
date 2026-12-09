@@ -21,7 +21,7 @@ skills = [
 id = "amem"
 kind = "npm"
 source = "@staix/agent-mem"
-pin = "0.56.0"
+pin = "0.57.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
 skill_handover = "amem skills remove <host> --apply"

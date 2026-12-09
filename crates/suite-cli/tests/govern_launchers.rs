@@ -468,3 +468,6 @@ fn empty_home_skips_adec_and_uses_local_account() {
         assert!(!root.join("adec-called").exists());
     }
 }
+
+#[path = "govern_launchers/apply.rs"]
+mod apply;

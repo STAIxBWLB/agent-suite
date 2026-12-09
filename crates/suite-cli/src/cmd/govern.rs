@@ -1,4 +1,5 @@
 use clap::{Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -23,9 +24,13 @@ pub(super) enum Command {
         cwd: PathBuf,
         #[arg(long)]
         json: bool,
+        /// Emit versioned JSON overrides and record the launch proposal.
+        #[arg(long, conflicts_with = "launcher")]
+        apply: bool,
         #[arg(long, hide = true)]
         launcher: bool,
-        #[arg(last = true, hide = true)]
+        /// Original arguments for precedence checks, after --.
+        #[arg(last = true, value_name = "ORIGINAL_ARGS")]
         args: Vec<OsString>,
     },
     /// Disable all governor levers for subsequent launches.
@@ -90,10 +95,11 @@ pub(super) fn run(home: &Path, command: Command) -> Result<()> {
             kind,
             cwd,
             json,
+            apply,
             launcher,
             args,
         } => {
-            return launch_plan(home, kind.into(), &cwd, json, launcher, &args);
+            return launch_plan(home, kind.into(), &cwd, json, apply, launcher, &args);
         }
         Command::Hook { event } => {
             const LIMIT: u64 = 16 * 1024 * 1024;
@@ -133,18 +139,43 @@ pub(super) fn run(home: &Path, command: Command) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ApplyOutput<'a> {
+    contract: u32,
+    #[serde(flatten)]
+    overrides: &'a LaunchOverrides,
+    account: Option<&'a str>,
+    off: bool,
+}
+
+fn print_overrides(overrides: &LaunchOverrides, apply: bool, off: bool) -> Result<()> {
+    let output = if apply {
+        serde_json::to_string(&ApplyOutput {
+            contract: 1,
+            overrides,
+            account: overrides.account(),
+            off,
+        })?
+    } else {
+        serde_json::to_string(overrides)?
+    };
+    println!("{output}");
+    Ok(())
+}
+
 fn launch_plan(
     home: &Path,
     kind: ToolKind,
     cwd: &Path,
     json: bool,
+    apply: bool,
     launcher: bool,
     args: &[OsString],
 ) -> Result<()> {
     let policy = Policy::load(home)?;
     if policy.disabled() {
-        if launcher {
-            println!("{}", serde_json::to_string(&LaunchOverrides::default())?);
+        if apply || launcher {
+            return print_overrides(&LaunchOverrides::default(), apply, true);
         } else if json {
             println!("{}", json!({"tool": kind, "reason": "governor off"}));
         } else {
@@ -152,7 +183,7 @@ fn launch_plan(
         }
         return Ok(());
     }
-    if launcher {
+    if apply || launcher {
         policy.check_state_path(&home.join("govern"))?;
     }
     let ledger = Ledger::open_for_plan(home)?;
@@ -178,7 +209,7 @@ fn launch_plan(
         )?;
         adec_response(status.code(), &response)
     })?;
-    if launcher {
+    if apply || launcher {
         let mut overrides =
             proposal.overrides(&policy, args, |name| std::env::var_os(name).is_some())?;
         if let Some(servers) = proposal.mcp_config(&policy, args) {
@@ -212,7 +243,7 @@ fn launch_plan(
                 log.write_all(&entry)
             })
             .map_err(|_| "cannot record govern launch")?;
-        println!("{}", serde_json::to_string(&overrides)?);
+        return print_overrides(&overrides, apply, false);
     } else if json {
         println!("{}", serde_json::to_string_pretty(&proposal)?);
     } else {

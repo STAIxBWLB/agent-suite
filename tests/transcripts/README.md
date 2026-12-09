@@ -1,10 +1,10 @@
 # MCP transcript fixtures
 
-The v1 directory vendors protocol transcripts from STAIxBWLB/mcp-stdio tag v1.3.0, commit cbf56689c1206f486d2bcc941cd16a45d9926b7e. VENDORED.json records the source and fixture list. SHA256SUMS records the fixture and license digests. Run scripts/check-transcripts.sh from the repository root to verify the inventory and hashes offline.
+The v1 directory vendors protocol transcripts from STAIxBWLB/mcp-stdio tag v1.4.1, commit 1f436dbf3b1e26950396965f549654c11a03d767. VENDORED.json records the source and fixture list. SHA256SUMS records the fixture and license digests. Run scripts/check-transcripts.sh from the repository root to verify the inventory and hashes offline.
 
 Each JSONL line is a TranscriptCase. Its id identifies the case, input is the newline-delimited client stream, output is the expected server stream, and optional packageOutput records a consumer-specific expected stream. Some cases also carry tool schemas and fixture metadata used to construct the test backend. The line contents are copied byte-for-byte from upstream.
 
-The consumer transcript pairs are agent-mem-protocol.jsonl and agent-mem.jsonl for amem, vault-mem-protocol.jsonl and vault-mem.jsonl for vmem, agent-research-protocol.jsonl and agent-research.jsonl for ares, and agent-review-protocol.jsonl and agent-review.jsonl for arev. The generic 2026-07-28.jsonl file exercises stateless discovery, request metadata, and echo calls. The two Python backends are local test support.
+The consumer transcript pairs are agent-mem-protocol.jsonl and agent-mem.jsonl for amem, vault-mem-protocol.jsonl and vault-mem.jsonl for vmem, agent-research-protocol.jsonl and agent-research.jsonl for ares, agent-review-protocol.jsonl and agent-review.jsonl for arev, and agent-decide-protocol.jsonl and agent-decide.jsonl for adec. The generic 2026-07-28.jsonl file exercises stateless discovery, request metadata, and echo calls. The two Python backends are local test support.
 
 These fixtures test protocol framing, initialize and stateless handshakes, tools/list, and benign fixture-server calls.
 

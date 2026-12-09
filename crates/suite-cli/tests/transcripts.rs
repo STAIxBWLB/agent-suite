@@ -358,7 +358,12 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
     if let Some(path) = &fixture.blocked_socket {
         assert_eq!(fs::read(path).unwrap(), SOCKET_SENTINEL);
     } else {
-        assert!(!fell_back, "{} fell back to stdio", fixture.id);
+        assert!(
+            !fell_back,
+            "{} fell back to stdio: {}",
+            case["id"],
+            String::from_utf8_lossy(&output.stderr)
+        );
         if fixture.transport == Transport::Stdio {
             assert!(!fixture.suite.join("run/mcp").exists());
         }
@@ -371,9 +376,22 @@ fn family_release_manifest(tool: &str) -> &'static str {
         "amem" => include_str!("../../../contracts/fixtures/amem.manifest.json"),
         "vmem" => include_str!("../../../contracts/fixtures/vmem.manifest.json"),
         "ares" => include_str!("../../../contracts/fixtures/ares.manifest.json"),
+        "adec" => include_str!("../../../contracts/fixtures/adec.manifest.json"),
         "arev" => include_str!("../../../contracts/fixtures/arev.manifest.json"),
         _ => unreachable!(),
     }
+}
+
+fn default_family_case<'a>(tool: &str, cases: &'a [Value]) -> &'a Value {
+    let suffix = if tool == "adec" {
+        "list-meta"
+    } else {
+        "invalid-arguments"
+    };
+    cases
+        .iter()
+        .find(|case| case["id"].as_str().unwrap().ends_with(suffix))
+        .unwrap()
 }
 
 fn family_fixture(
@@ -383,20 +401,28 @@ fn family_fixture(
     transport: Transport,
 ) -> InstalledFixture {
     let package_cases = rows(package_file);
-    let default = package_cases
-        .iter()
-        .find(|case| case["id"].as_str().unwrap().ends_with("invalid-arguments"))
-        .unwrap();
+    let default = default_family_case(tool, &package_cases);
     let initialize = messages(expected_stream(default))
         .into_iter()
         .find_map(|message| message.get("result").cloned())
         .unwrap();
-    let tools = tools_override.unwrap_or(&default["tools"]).clone();
+    let tools = if let Some(tools) = tools_override {
+        tools.clone()
+    } else if tool == "adec" {
+        // The recorded list includes schema fields absent from the fixture input.
+        messages(expected_stream(default))
+            .into_iter()
+            .find_map(|message| message["result"].get("tools").cloned())
+            .unwrap()
+    } else {
+        default["tools"].clone()
+    };
     let server_name = match tool {
         "amem" => "amem",
         "vmem" => "vault-mem",
         "ares" => "agent-research",
         "arev" => "arev",
+        "adec" => "adec",
         _ => unreachable!(),
     };
     let stateless = stateless_defaults();
@@ -471,6 +497,7 @@ fn exercise_family_transcripts(transport: Transport) {
             "agent-research.jsonl",
         ),
         ("arev", "agent-review-protocol.jsonl", "agent-review.jsonl"),
+        ("adec", "agent-decide-protocol.jsonl", "agent-decide.jsonl"),
     ] {
         if transport == Transport::Shared {
             let manifest = Manifest::parse(family_release_manifest(tool).as_bytes()).unwrap();
@@ -482,10 +509,7 @@ fn exercise_family_transcripts(transport: Transport) {
         let mut fell_back = exercise_files(&fixture, &[protocol_file]);
         let temp = tempfile::tempdir().unwrap();
         let cases = rows(package_file);
-        let default_tools = &cases
-            .iter()
-            .find(|case| case["id"].as_str().unwrap().ends_with("invalid-arguments"))
-            .unwrap()["tools"];
+        let default_tools = &default_family_case(tool, &cases)["tools"];
         for (index, case) in cases.iter().enumerate() {
             let custom = case
                 .get("tools")

@@ -70,7 +70,7 @@ fn current_usage_rows_survive_ignored_types_and_missing_rollouts() {
     assert_eq!(
         first_status[1]["ignored_types"],
         json!({
-            "inter_agent_communication_metadata": 1, "token_usage_record": 1, "world_state": 1
+            "inter_agent_communication_metadata": 1, "token_usage_record": 1, "user_message": 1, "world_state": 1
         })
     );
     assert_eq!(first_status[1]["missing_rollouts"], 1);
@@ -132,6 +132,38 @@ fn malformed_usage_rolls_back_calls_and_ignored_counts() {
             .iter()
             .all(|row| row.get("ignored_types").is_none())
     );
+}
+
+#[test]
+fn token_count_missing_info_rolls_back_the_source() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let rollout = home.join("codex.jsonl");
+    fs::write(&rollout, CODEX).unwrap();
+    append(
+        &rollout,
+        json!({"type":"event_msg","payload":{"type":"token_count"}}),
+    );
+    let sources = Sources::parse(&source("codex-rollout", "codex", &rollout)).unwrap();
+
+    let pass = collect(home, &sources).unwrap();
+    assert_eq!(pass.added_calls, 0);
+    assert_eq!(pass.sources[0].state, "unknown");
+    assert_eq!(
+        pass.sources[0].cause.as_deref(),
+        Some("unknown record shape")
+    );
+    assert!(sources_status(home).0[0].get("ignored_types").is_none());
+
+    let ledger = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
+    let counts: (i64, i64) = ledger
+        .query_row(
+            "SELECT (SELECT count(*) FROM calls), (SELECT count(*) FROM source_ignored)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0));
 }
 
 #[test]

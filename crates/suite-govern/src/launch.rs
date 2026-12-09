@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, ffi::OsString, path::Path};
 pub struct LaunchOverrides {
     env: BTreeMap<&'static str, String>,
     args: Vec<String>,
+    #[serde(skip)]
+    account: Option<String>,
 }
 
 impl LaunchPlan {
@@ -119,6 +121,7 @@ impl LaunchPlan {
                 .to_str()
                 .ok_or(GovernError("account home is not UTF-8"))?;
             launch.env.insert(home, value.to_owned());
+            launch.account = Some(account.label.clone());
         }
 
         if policy.model_mode == Mode::Enforce && !user_config {
@@ -190,6 +193,11 @@ fn has_option(args: &[OsString], flags: &[&str]) -> bool {
 }
 
 impl LaunchOverrides {
+    /// Label of the account whose home these overrides set.
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
     pub fn set_mcp_config(&mut self, path: &Path) -> Result<(), GovernError> {
         let path = path
             .to_str()

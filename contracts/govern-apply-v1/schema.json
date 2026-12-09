@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Suite govern apply output v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "env", "args", "account", "off"],
+  "properties": {
+    "contract": { "type": "integer", "const": 1 },
+    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+    "args": { "type": "array", "items": { "type": "string" } },
+    "account": {
+      "type": ["string", "null"],
+      "maxLength": 48,
+      "pattern": "^(?!org-)[a-z][a-z0-9-]*$"
+    },
+    "off": { "type": "boolean" }
+  },
+  "if": { "properties": { "off": { "const": true } } },
+  "then": {
+    "properties": {
+      "env": { "maxProperties": 0 },
+      "args": { "maxItems": 0 },
+      "account": { "const": null }
+    }
+  }
+}

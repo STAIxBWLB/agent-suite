@@ -64,6 +64,15 @@ The budget, credits and health inputs are snapshots. Publish replacement snapsho
 
 `asuite govern plan <claude|codex|kimi|qwen|pi> --cwd <dir> [--json]` shows the proposed account label and tool settings for a new session. Copy [the default policy](crates/suite-govern/default-policy.toml) to `<suite home>/govern/policy.toml` to configure the governor. Every lever defaults to `shadow`. Managed launches record the proposal in `govern/shadow.jsonl`. Use `enforce` for the levers you want to apply, or `off` for individual levers. `asuite govern off` sets `disabled = true` in the policy. Set it to `false` to resume.
 
+Third-party launchers can call `asuite govern plan <kind> --cwd <dir> --apply [--json] -- <original args...>` to get one JSON object. `--apply` always emits JSON, records the launch proposal in the shadow log when enabled, and prepares any enforced MCP profile. It does not start the agent. Keep the original arguments and apply only the returned additions. Place the returned options before any positional command or `--` delimiter.
+
+- `contract` is the integer wire version. Check that it is `1` before applying the result.
+- `env` and `args` contain enforced overrides after checking the caller's environment and arguments. Invoke the planner with the same environment and original arguments as the intended launch.
+- `account` is the applied account label, or `null` when the account lever supplied no home override.
+- `off` is `true` when the governor is disabled. The response then has empty `env` and `args` and a null account.
+
+Vendor the [v1 schema, examples, and SHA-256 manifest](contracts/govern-apply-v1/) from the exact release tag.
+
 Declare existing account homes and match their labels to ledger sources. An account needs a current quota pace and explicit permission for the repository. `allow = ["*"]` permits all declared repositories. The most specific canonical path in `[[repo]]` selects the repository. Account homes and governor state directories must be separate.
 
 ```toml

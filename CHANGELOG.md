@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Raise the catalog minimum for amem from 0.49.0 to 0.56.0, the first release that reads the `AMEM_ORIGIN_HOST=claude` marker. `asuite install` and `asuite update amem` now select 0.56.0 or later, also when the registry lookup fails and the minimum is the fallback. An installed older amem stays active until `asuite update amem` runs; `asuite list` shows the new minimum.
+
 - Add `asuite govern plan <kind> --cwd <dir> --apply -- <original args...>` for third-party launchers. It prints one versioned JSON object (`contract: 1`) with the enforced `env` and `args`, the applied `account` label and `off`. The schema, examples and SHA-256 manifest are in `contracts/govern-apply-v1/`.
 
-- The Claude Code MCP entry for amem now sets `AMEM_ORIGIN_HOST=claude`. amem 0.56.0 or later uses the marker to attribute notes written over MCP to the Claude session. Earlier versions, including the catalog minimum 0.49.0, ignore it: run `asuite update amem` to get attribution. An existing entry without the marker reports as `host-entry-drift` in `asuite doctor`, with the `asuite sync` command that repairs it. Other hosts get no marker.
+- The Claude Code MCP entry for amem now sets `AMEM_ORIGIN_HOST=claude`. amem 0.56.0 or later uses the marker to attribute notes written over MCP to the Claude session. Earlier versions ignore it: run `asuite update amem` to get attribution. An existing entry without the marker reports as `host-entry-drift` in `asuite doctor`, with the `asuite sync` command that repairs it. Other hosts get no marker.
 
 - Add `asuite sync --hosts hooks` to install Claude Code session hooks: a `PostToolUse` hook that shortens long, successful Bash output and keeps the full output in `govern/out`, and a `UserPromptSubmit` hook that shows one notice when a session grows large or resumes after idling. Levers default to `shadow`, and no Codex hooks are installed.
 

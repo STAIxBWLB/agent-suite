@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep collecting Claude and Codex usage when transcripts contain unrelated record types or a Codex thread references a missing rollout. `asuite govern status` reports ignored record counts and missing rollouts. Malformed usage records still fail the whole source pass.
+
 - Raise the catalog minimum for amem from 0.49.0 to 0.56.0, the first release that reads the `AMEM_ORIGIN_HOST=claude` marker. `asuite install` and `asuite update amem` now select 0.56.0 or later, also when the registry lookup fails and the minimum is the fallback. An installed older amem stays active until `asuite update amem` runs; `asuite list` shows the new minimum.
 
 - Add `asuite govern plan <kind> --cwd <dir> --apply -- <original args...>` for third-party launchers. It prints one versioned JSON object (`contract: 1`) with the enforced `env` and `args`, the applied `account` label and `off`. The schema, examples and SHA-256 manifest are in `contracts/govern-apply-v1/`.

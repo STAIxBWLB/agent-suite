@@ -1,0 +1,4 @@
+{"type":"world_state","payload":{}}
+{"type":"inter_agent_communication_metadata","payload":{}}
+{"type":"event_msg","timestamp":"2026-12-06T00:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":30},"total_token_usage":{"input_tokens":100,"output_tokens":30}}}}
+{"type":"token_usage_record","timestamp":"2026-12-06T00:00:00Z","payload":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":30}}

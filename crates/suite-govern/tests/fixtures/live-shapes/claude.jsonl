@@ -1,0 +1,6 @@
+{"type":"api-request-blob"}
+{"type":"data-flow-records"}
+{"type":"permission-mode","permissionMode":"default"}
+{"type":"cost-state","sessionId":"fixture","totalCost":42}
+{"type":"cost-state","sessionId":"fixture","totalCost":43}
+{"type":"assistant","sessionId":"fixture","timestamp":"2026-12-06T00:00:00Z","message":{"id":"one","stop_reason":"end_turn","usage":{"input_tokens":120,"output_tokens":25}}}

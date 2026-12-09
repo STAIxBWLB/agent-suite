@@ -54,6 +54,13 @@ impl Ledger {
                  state TEXT NOT NULL, cause TEXT, position INTEGER NOT NULL,
                  fingerprint TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS source_ignored (
+                 source TEXT NOT NULL, name TEXT NOT NULL, count INTEGER NOT NULL,
+                 PRIMARY KEY(source,name)
+             );
+             CREATE TABLE IF NOT EXISTS source_missing_rollouts (
+                 source TEXT PRIMARY KEY, count INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS cursor (
                  source TEXT NOT NULL, session TEXT NOT NULL, position INTEGER NOT NULL,
                  fingerprint TEXT NOT NULL, PRIMARY KEY(source,session)

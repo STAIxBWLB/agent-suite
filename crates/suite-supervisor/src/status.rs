@@ -581,14 +581,24 @@ fn host_alignment(
         // An unreadable or unsafe receipt still marks the entry as asuite's;
         // a readable one with another owner does not.
         let owned = receipt.is_some() || context.receipt_invalid;
-        if owned && workspace.is_some() && actual.get("cwd") != wanted.get("cwd") {
-            stale = Some(wanted);
+        let drift = if workspace.is_some() && actual.get("cwd") != wanted.get("cwd") {
+            Some("has a missing or incorrect workspace cwd")
+        } else if wanted
+            .pointer("/env/AMEM_ORIGIN_HOST")
+            .is_some_and(|marker| actual.pointer("/env/AMEM_ORIGIN_HOST") != Some(marker))
+        {
+            Some("has a missing or incorrect AMEM_ORIGIN_HOST")
+        } else {
+            None
+        };
+        if owned && let Some(detail) = drift {
+            stale = Some((wanted, detail));
             return Ok(Some("host-entry-drift"));
         }
         if actual == wanted || !context.manifest_known || !owned {
             return Ok(Some("aligned"));
         }
-        stale = Some(wanted);
+        stale = Some((wanted, "lags the installed manifest"));
         Ok(Some("host-entry-stale"))
     };
     let state = match inspect() {
@@ -633,7 +643,7 @@ fn host_alignment(
             &pending.kind,
             false,
         ));
-    } else if let Some(entry) = stale {
+    } else if let Some((entry, detail)) = stale {
         // Ask sync's own planner (read-only) whether the repair can succeed.
         let mut paths = context.paths.clone();
         paths.paths = BTreeMap::from([(target.host.clone(), vec![file.clone()])]);
@@ -671,11 +681,6 @@ fn host_alignment(
             ),
         };
         let (refusal, repair) = launcher_repair(store, tool, direct, refusal, repair);
-        let detail = if state == "host-entry-drift" {
-            "has a missing or incorrect workspace cwd"
-        } else {
-            "lags the installed manifest"
-        };
         findings.push(finding(
             state,
             format!(
@@ -868,7 +873,13 @@ pub fn host_entry(
         return json!({ "command": executable, "args": args, "cwd": workspace });
     }
     match host {
-        "claude" => json!({ "command": executable, "args": args, "type": "stdio" }),
+        "claude" => {
+            let mut entry = json!({ "command": executable, "args": args, "type": "stdio" });
+            if mcp.server == "amem" {
+                entry["env"] = json!({ "AMEM_ORIGIN_HOST": "claude" });
+            }
+            entry
+        }
         "opencode" => {
             let command: Vec<_> = std::iter::once(json!(executable))
                 .chain(args.iter().map(|arg| json!(arg)))

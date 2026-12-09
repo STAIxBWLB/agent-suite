@@ -131,7 +131,7 @@ def listen(path, timeout):
                     assert hello["tool"] == metadata["tool"]
                     assert hello["version"] == metadata["version"]
                     assert hello["env"].keys() <= set(metadata["env"])
-                    assert "PATH" in hello["env"]
+                    assert ("PATH" in hello["env"]) == ("PATH" in metadata["env"])
                     case = Path(hello["cwd"]) / "case.json"
                     case.with_suffix(".shared").touch()
                     replay(reader, writer, case)

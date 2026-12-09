@@ -14,8 +14,8 @@ record = json.loads((root / "VENDORED.json").read_text())
 expected = set(record["fixtures"])
 if record != {
     "repository": "STAIxBWLB/mcp-stdio",
-    "tag": "v1.3.0",
-    "commit": "cbf56689c1206f486d2bcc941cd16a45d9926b7e",
+    "tag": "v1.4.1",
+    "commit": "1f436dbf3b1e26950396965f549654c11a03d767",
     "manifest": "SHA256SUMS",
     "fixtureRoot": "v1",
     "fixtures": sorted(expected),

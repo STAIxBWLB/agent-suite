@@ -1,0 +1,35 @@
+{
+  "name": "@staix/agent-decide",
+  "version": "0.3.1",
+  "mcp": {
+    "server": "adec",
+    "shared": true,
+    "env": [
+      "ADEC_HOME",
+      "HOME"
+    ],
+    "tools": [
+      {
+        "name": "adec_ask"
+      },
+      {
+        "name": "adec_route"
+      },
+      {
+        "name": "adec_models",
+        "readOnly": true
+      },
+      {
+        "name": "adec_shadow_label"
+      },
+      {
+        "name": "adec_shadow_report",
+        "readOnly": true
+      },
+      {
+        "name": "adec_shadow_gate",
+        "readOnly": true
+      }
+    ]
+  }
+}

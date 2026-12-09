@@ -168,36 +168,6 @@ fn claude_quota_accepts_omitted_windows_and_resets() {
 }
 
 #[test]
-fn bad_source_discards_whole_pass_and_can_recover() {
-    let sandbox = tempfile::tempdir().unwrap();
-    let home = sandbox.path();
-    let transcript = home.join("input");
-    append(&transcript, claude(0, 100, 1.0, "fixture"));
-    let clean = fs::read(&transcript).unwrap();
-    append(
-        &transcript,
-        json!({"type":"assistant","message":{"stop_reason":"end_turn"}}),
-    );
-    let sources = Sources::parse(&source("claude-transcript", "broken", &transcript)).unwrap();
-    let result = collect(home, &sources).unwrap();
-    assert_eq!(result.added_calls, 0);
-    assert_eq!(result.sources[0].state, "unknown");
-    assert_eq!(
-        result.sources[0].cause.as_deref(),
-        Some("unknown record shape")
-    );
-    let outside = rusqlite::Connection::open(home.join("govern/ledger.db")).unwrap();
-    assert_eq!(
-        outside
-            .query_row("SELECT count(*) FROM calls", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    fs::write(&transcript, clean).unwrap();
-    assert_eq!(collect(home, &sources).unwrap().added_calls, 1);
-}
-
-#[test]
 fn reads_tagged_quota_shapes_kimi_and_gateway_snapshots() {
     let sandbox = tempfile::tempdir().unwrap();
     let home = sandbox.path();

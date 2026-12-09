@@ -1,5 +1,7 @@
 #[path = "activation/claude_amem.rs"]
 mod claude_amem;
+#[path = "activation/doctor_update.rs"]
+mod doctor_update;
 
 use semver::Version;
 use serde_json::{Value, json};

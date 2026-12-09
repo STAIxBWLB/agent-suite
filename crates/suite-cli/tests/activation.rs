@@ -1,3 +1,6 @@
+#[path = "activation/claude_amem.rs"]
+mod claude_amem;
+
 use semver::Version;
 use serde_json::{Value, json};
 use std::{

@@ -1,4 +1,4 @@
-use super::{Kind, ReadResult, Source, digest, fs, ingest as ingest_file};
+use super::{Kind, ReadResult, Source, SourceDiagnostics, digest, fs, ingest as ingest_file};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::os::unix::fs::MetadataExt;
 
@@ -6,6 +6,7 @@ pub(super) fn ingest(
     ledger: &Connection,
     source: &Source,
     previous: &str,
+    diagnostics: &mut SourceDiagnostics,
 ) -> ReadResult<(u64, String, usize)> {
     let metadata = fs::symlink_metadata(&source.path).map_err(|_| "unreadable source directory")?;
     if !metadata.is_dir() {
@@ -63,13 +64,18 @@ pub(super) fn ingest(
                 wire_stream: matches!(input, Kind::KimiWire).then(|| key.clone()),
                 ..source.clone()
             };
-            added += read_child(ledger, &child, &key)?;
+            added += read_child(ledger, &child, &key, diagnostics)?;
         }
     }
     Ok((0, fingerprint, added))
 }
 
-pub(super) fn read_child(ledger: &Connection, child: &Source, session: &str) -> ReadResult<usize> {
+pub(super) fn read_child(
+    ledger: &Connection,
+    child: &Source,
+    session: &str,
+    diagnostics: &mut SourceDiagnostics,
+) -> ReadResult<usize> {
     let (position, fingerprint): (i64, String) = ledger
         .query_row(
             "SELECT position,fingerprint FROM cursor WHERE source=?1 AND session=?2",
@@ -80,7 +86,7 @@ pub(super) fn read_child(ledger: &Connection, child: &Source, session: &str) -> 
         .map_err(|_| "ledger read failed")?
         .unwrap_or_default();
     let position = u64::try_from(position).map_err(|_| "invalid rollout offset")?;
-    let (next, print, count) = ingest_file(ledger, child, position, &fingerprint)?;
+    let (next, print, count) = ingest_file(ledger, child, position, &fingerprint, diagnostics)?;
     if next != position || print != fingerprint {
         ledger
             .execute(

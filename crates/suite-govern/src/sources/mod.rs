@@ -1,5 +1,7 @@
 mod overflow;
 pub use overflow::allows_overflow;
+mod diagnostics;
+pub(crate) use diagnostics::SourceDiagnostics;
 mod directory;
 mod parse;
 mod sqlite;
@@ -177,6 +179,8 @@ pub struct SourceState {
     pub kind: String,
     pub state: String,
     pub cause: Option<String>,
+    #[serde(flatten)]
+    pub(crate) diagnostics: SourceDiagnostics,
 }
 
 #[derive(Default, Serialize)]
@@ -228,11 +232,13 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
             ("unknown", Some("source kind changed"), 0)
         } else {
             let savepoint = transaction.savepoint()?;
+            let mut diagnostics = SourceDiagnostics::load(&savepoint, key)?;
             match ingest(
                 &savepoint,
                 source,
                 u64::try_from(offset).map_err(|_| GovernError("invalid source offset"))?,
                 &fingerprint,
+                &mut diagnostics,
             ) {
                 Ok((offset, fingerprint, added)) => {
                     savepoint.execute(
@@ -241,6 +247,7 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
                          WHERE kind!=?2 OR state!='ok' OR position!=?3 OR fingerprint!=?4",
                         params![key, source.kind.name(), i64::try_from(offset).map_err(|_| GovernError("source offset too large"))?, fingerprint],
                     )?;
+                    diagnostics.save(&savepoint, key)?;
                     savepoint.commit()?;
                     ("ok", None, added)
                 }
@@ -263,6 +270,7 @@ pub fn collect(home: &Path, sources: &Sources) -> Result<CollectReport, GovernEr
             kind: source.kind.name().to_owned(),
             state: state.to_owned(),
             cause: cause.map(str::to_owned),
+            diagnostics: SourceDiagnostics::default(),
         });
     }
     let declared: std::collections::HashSet<&str> =
@@ -328,12 +336,13 @@ fn ingest(
     source: &Source,
     mut offset: u64,
     previous: &str,
+    diagnostics: &mut SourceDiagnostics,
 ) -> ReadResult<(u64, String, usize)> {
     if matches!(source.kind, Kind::ClaudeProjects | Kind::KimiSessions) {
-        return directory::ingest(db, source, previous);
+        return directory::ingest(db, source, previous, diagnostics);
     }
     if matches!(source.kind, Kind::CodexThreads | Kind::GatewayHistory) {
-        return sqlite::ingest(db, source, offset, previous);
+        return sqlite::ingest(db, source, offset, previous, diagnostics);
     }
     let mut file = open(&source.path).map_err(|_| "unreadable")?;
     if !source.kind.append_only() {
@@ -383,7 +392,7 @@ fn ingest(
         if bytes.last() != Some(&b'\n') {
             return Err("incomplete record");
         }
-        added += parse::line(db, source, offset, &bytes)?;
+        added += parse::line(db, source, offset, &bytes, diagnostics)?;
         offset += count;
     }
     Ok((offset, fingerprint(&mut file, offset, source)?, added))

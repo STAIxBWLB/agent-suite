@@ -174,7 +174,10 @@ fn bad_source_discards_whole_pass_and_can_recover() {
     let transcript = home.join("input");
     append(&transcript, claude(0, 100, 1.0, "fixture"));
     let clean = fs::read(&transcript).unwrap();
-    append(&transcript, json!({"type":"unknown"}));
+    append(
+        &transcript,
+        json!({"type":"assistant","message":{"stop_reason":"end_turn"}}),
+    );
     let sources = Sources::parse(&source("claude-transcript", "broken", &transcript)).unwrap();
     let result = collect(home, &sources).unwrap();
     assert_eq!(result.added_calls, 0);
@@ -597,3 +600,6 @@ fn second_pass_reads_appended_records_from_the_cursor() {
         .unwrap();
     assert_eq!(calls, 4);
 }
+
+#[path = "observe/live_shapes.rs"]
+mod live_shapes;

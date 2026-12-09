@@ -1,4 +1,4 @@
-use super::{Kind, ReadResult, Source, digest, label};
+use super::{Kind, ReadResult, Source, SourceDiagnostics, digest, label};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -105,40 +105,26 @@ pub(super) fn line(
     source: &Source,
     offset: u64,
     bytes: &[u8],
+    diagnostics: &mut SourceDiagnostics,
 ) -> ReadResult<usize> {
     let row: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON record")?;
-    let kind = text(&row["type"])?;
+    let kind = row["type"].as_str().ok_or(SHAPE)?;
     let call = match source.kind {
         Kind::ClaudeTranscript => {
             if kind != "assistant" {
-                return if matches!(
-                    kind,
-                    "user"
-                        | "system"
-                        | "summary"
-                        | "queue-operation"
-                        | "file-history-snapshot"
-                        | "progress"
-                        | "attachment"
-                        | "custom-title"
-                        | "agent-name"
-                        | "last-prompt"
-                        | "pr-link"
-                ) {
-                    Ok(0)
-                } else {
-                    Err(SHAPE)
-                };
+                diagnostics.ignore(kind);
+                return Ok(0);
             }
             let message = &row["message"];
-            // The transcript can contain several streaming rows for one message.
-            if message["model"] == "<synthetic>"
-                || message["stop_reason"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .is_empty()
-            {
+            if message["model"] == "<synthetic>" {
                 return Ok(0);
+            }
+            // Null and empty stop reasons mark streaming rows, not completed calls.
+            match message.get("stop_reason") {
+                Some(Value::Null) => return Ok(0),
+                Some(Value::String(reason)) if reason.is_empty() => return Ok(0),
+                Some(Value::String(_)) => {}
+                _ => return Err(SHAPE),
             }
             let usage = &message["usage"];
             let cost = row.get("costUSD").map(number).transpose()?;
@@ -157,21 +143,21 @@ pub(super) fn line(
         }
         Kind::CodexRollout => {
             if kind != "event_msg" {
-                return if matches!(
-                    kind,
-                    "session_meta" | "response_item" | "turn_context" | "compacted"
-                ) {
-                    Ok(0)
-                } else {
-                    Err(SHAPE)
-                };
-            }
-            let payload = &row["payload"];
-            if text(&payload["type"])? != "token_count" || payload["info"].is_null() {
+                diagnostics.ignore(kind);
                 return Ok(0);
             }
-            let usage = &payload["info"]["last_token_usage"];
-            let totals = &payload["info"]["total_token_usage"];
+            let payload = &row["payload"];
+            let event_kind = payload["type"].as_str().ok_or(SHAPE)?;
+            if event_kind != "token_count" {
+                diagnostics.ignore(event_kind);
+                return Ok(0);
+            }
+            let info = payload.get("info").ok_or(SHAPE)?;
+            if info.is_null() {
+                return Ok(0);
+            }
+            let usage = &info["last_token_usage"];
+            let totals = &info["total_token_usage"];
             let input = integer(&usage["input_tokens"])?;
             let read = integer(&usage["cached_input_tokens"])?;
             let event = format!(
@@ -197,6 +183,7 @@ pub(super) fn line(
             )?
         }
         Kind::KimiWire => {
+            let kind = text(&row["type"])?;
             if offset == 0 {
                 return if kind == "metadata" && row["protocol_version"] == "1.5" {
                     Ok(0)

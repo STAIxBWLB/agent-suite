@@ -1,12 +1,16 @@
-use super::{Kind, ReadResult, Source, digest, open, parse};
+use super::{Kind, ReadResult, Source, SourceDiagnostics, digest, open, parse};
 use rusqlite::{Connection, OpenFlags};
-use std::path::PathBuf;
+use std::{
+    io::ErrorKind,
+    path::{Component, Path},
+};
 
 pub(super) fn ingest(
     ledger: &Connection,
     source: &Source,
     position: u64,
     previous: &str,
+    diagnostics: &mut SourceDiagnostics,
 ) -> ReadResult<(u64, String, usize)> {
     use std::os::unix::fs::MetadataExt;
     let file = open(&source.path).map_err(|_| "unreadable database")?;
@@ -33,14 +37,19 @@ pub(super) fn ingest(
     db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN;")
         .map_err(|_| "unreadable database")?;
     let (position, added) = match source.kind {
-        Kind::CodexThreads => (0, threads(ledger, source, &db)?),
+        Kind::CodexThreads => (0, threads(ledger, source, &db, diagnostics)?),
         Kind::GatewayHistory => gateway(ledger, source, &db, position)?,
         _ => unreachable!(),
     };
     Ok((position, fingerprint, added))
 }
 
-fn threads(ledger: &Connection, source: &Source, db: &Connection) -> ReadResult<usize> {
+fn threads(
+    ledger: &Connection,
+    source: &Source,
+    db: &Connection,
+    diagnostics: &mut SourceDiagnostics,
+) -> ReadResult<usize> {
     let parent = source
         .path
         .parent()
@@ -54,12 +63,20 @@ fn threads(ledger: &Connection, source: &Source, db: &Connection) -> ReadResult<
         .query([])
         .map_err(|_| "unreadable thread database")?;
     let mut added = 0;
+    let mut missing = 0_i64;
     while let Some(row) = rows.next().map_err(|_| "unreadable thread database")? {
         let id: String = row.get(0).map_err(|_| "unknown thread database shape")?;
         let path: String = row.get(1).map_err(|_| "unknown thread database shape")?;
-        let path = PathBuf::from(path)
-            .canonicalize()
-            .map_err(|_| "unreadable rollout")?;
+        let path = Path::new(&path);
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                check_missing_rollout(path, &parent)?;
+                missing = missing.saturating_add(1);
+                continue;
+            }
+            Err(_) => return Err("unreadable rollout"),
+        };
         if !path.starts_with(&parent) || path.extension().is_none_or(|ext| ext != "jsonl") {
             return Err("rollout outside Codex home");
         }
@@ -70,9 +87,39 @@ fn threads(ledger: &Connection, source: &Source, db: &Connection) -> ReadResult<
             session: Some(session.clone()),
             ..source.clone()
         };
-        added += super::directory::read_child(ledger, &child, &session)?;
+        added += super::directory::read_child(ledger, &child, &session, diagnostics)?;
     }
+    diagnostics.missing_rollouts = Some(missing);
     Ok(added)
+}
+
+fn check_missing_rollout(path: &Path, home: &Path) -> ReadResult<()> {
+    if !path.is_absolute() || path.extension().is_none_or(|ext| ext != "jsonl") {
+        return Err("rollout outside Codex home");
+    }
+    // Check the last existing ancestor before counting a missing file. A
+    // symlink or traversal can escape the home even when the target is absent.
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err("unreadable rollout"),
+            Ok(_) => {
+                let resolved = ancestor.canonicalize().map_err(|_| "unreadable rollout")?;
+                let rest = path
+                    .strip_prefix(ancestor)
+                    .map_err(|_| "unreadable rollout")?;
+                if !resolved.starts_with(home)
+                    || rest
+                        .components()
+                        .any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    return Err("rollout outside Codex home");
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err("unreadable rollout")
 }
 
 fn gateway(

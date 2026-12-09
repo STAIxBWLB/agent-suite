@@ -1,4 +1,7 @@
-use crate::{GovernError, Ledger, epoch_ms, sources::SourceState};
+use crate::{
+    GovernError, Ledger, epoch_ms,
+    sources::{SourceDiagnostics, SourceState},
+};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt::Write, time::SystemTime};
@@ -58,6 +61,7 @@ fn sources(db: &Connection) -> rusqlite::Result<Vec<SourceState>> {
                 kind: r.get(1)?,
                 state: r.get(2)?,
                 cause: r.get(3)?,
+                diagnostics: SourceDiagnostics::default(),
             })
         },
     )
@@ -122,8 +126,15 @@ pub fn status(ledger: &Ledger, now: SystemTime) -> Result<Status, GovernError> {
             })
         },
     )?;
+    let mut sources = sources(db)?;
+    for source in &mut sources {
+        source.diagnostics = SourceDiagnostics::load(db, &source.label)?;
+        if source.state != "ok" {
+            source.diagnostics.missing_rollouts = None;
+        }
+    }
     Ok(Status {
-        sources: sources(db)?,
+        sources,
         quota,
         credits,
         health,
@@ -194,6 +205,21 @@ fn source_table(sources: &[SourceState]) -> String {
             s.state,
             s.cause.as_deref().unwrap_or("")
         );
+    }
+    for source in sources {
+        let diagnostics = &source.diagnostics;
+        if !diagnostics.ignored_types.is_empty() {
+            let ignored = diagnostics
+                .ignored_types
+                .iter()
+                .map(|(name, count)| format!("`{name}` ({count})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(output, "\n{} ignored record types: {ignored}", source.label);
+        }
+        if let Some(count) = diagnostics.missing_rollouts {
+            let _ = writeln!(output, "\n{} Missing rollouts: {count}", source.label);
+        }
     }
     output
 }

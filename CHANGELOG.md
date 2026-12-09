@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `asuite govern plan <kind> --cwd <dir> --apply -- <original args...>` for third-party launchers. It prints one versioned JSON object (`contract: 1`) with the enforced `env` and `args`, the applied `account` label and `off`. The schema, examples and SHA-256 manifest are in `contracts/govern-apply-v1/`.
+
+- The Claude Code MCP entry for amem now sets `AMEM_ORIGIN_HOST=claude`, so amem can attribute notes written over MCP to the Claude session. An existing entry without the marker reports as `host-entry-drift` in `asuite doctor`, with the `asuite sync` command that repairs it. Other hosts get no marker.
+
 - Add `asuite sync --hosts hooks` to install Claude Code session hooks: a `PostToolUse` hook that shortens long, successful Bash output and keeps the full output in `govern/out`, and a `UserPromptSubmit` hook that shows one notice when a session grows large or resumes after idling. Levers default to `shadow`, and no Codex hooks are installed.
 
 - Add `asuite govern plan` and `asuite govern off`, and install fail-open launchers for claude, codex, kimi, qwen and pi with `asuite sync --hosts launchers`. Levers default to `shadow`. A launcher keeps explicit options, existing account homes and resumed sessions, and starts the original command unchanged if planning fails or exceeds 300 ms.

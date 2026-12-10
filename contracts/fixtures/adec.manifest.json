@@ -1,6 +1,6 @@
 {
   "name": "@staix/agent-decide",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "mcp": {
     "server": "adec",
     "shared": true,

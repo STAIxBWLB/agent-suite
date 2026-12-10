@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise the adec minimum to 0.4.0. Providers configured with `sha256` need `adec calibrate --confirm` to refit after upgrade. Older adec versions reject `adapterSha256` in `config.json` on downgrade.
+
 - Keep collecting Claude and Codex usage when transcripts contain unrelated record types or a Codex thread references a missing rollout. `asuite govern status` reports ignored record counts and missing rollouts. Malformed usage records still fail the whole source pass.
 
 - Raise the catalog minimum for amem to 0.57.0, the first release that declares a shared MCP backend. The family transcript tests now cover amem over the versioned socket. `asuite list` shows the new minimum. Run `asuite update amem` to update an older active version.

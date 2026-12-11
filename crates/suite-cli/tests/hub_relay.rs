@@ -380,3 +380,63 @@ fn hub_push_reaches_only_its_session() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+/// A silent endpoint (accepts, never answers) selects the legacy bridge
+/// within the startup bound instead of hanging.
+#[test]
+fn silent_endpoint_falls_back_within_the_startup_bound() {
+    let fixture = Fixture::new();
+    fixture.status("first", true);
+    let _connections = fixture.endpoint(Arc::default());
+    let plugin = fixture.legacy_bridge();
+    let started = Instant::now();
+    let (mut child, mut stdin, stdout, _) = fixture.spawn("codex", Some(&plugin));
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"ping"}}"#).unwrap();
+    assert_eq!(
+        nth(&stdout, 0, "bridge reply"),
+        r#"{"result":{},"jsonrpc":"2.0","id":3}"#
+    );
+    assert!(started.elapsed() < Duration::from_secs(6));
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// A channel-mode relay for a non-default peer with a declared project may be
+/// a managed extra instance; the bundled relay resolves it, so the native
+/// relay hands over without connecting.
+#[test]
+fn declared_extra_instance_uses_the_bundled_relay() {
+    let fixture = Fixture::new();
+    fixture.status("first", true);
+    let endpoint_lines: Lines = Arc::default();
+    let connections = fixture.endpoint(endpoint_lines.clone());
+    let plugin = fixture.legacy_bridge();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_asuite"));
+    let mut child = command
+        .args(["mcp-shim", "ahub"])
+        .current_dir(&fixture.project)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.root.join("bin").display()),
+        )
+        .env("HOME", fixture.root.join("home"))
+        .env("AGENTHUB_PROJECT_DIR", &fixture.project)
+        .env("AGENTHUB_STATE_DIR", &fixture.state)
+        .env("AGENTHUB_PEER_ID", "reviewer-2")
+        .env("CLAUDE_PLUGIN_ROOT", &plugin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = collect(child.stdout.take().unwrap());
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"ping"}}"#).unwrap();
+    assert_eq!(
+        nth(&stdout, 0, "bridge reply"),
+        r#"{"result":{},"jsonrpc":"2.0","id":3}"#
+    );
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(connections.lock().unwrap().is_empty());
+}

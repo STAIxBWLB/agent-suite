@@ -84,6 +84,7 @@ struct Link {
     early: Vec<Vec<u8>>,
     close_code: Option<i64>,
     refused: bool,
+    refusal: Option<String>,
 }
 
 struct Relay {
@@ -190,6 +191,7 @@ impl Relay {
             early: Vec::new(),
             close_code: None,
             refused: false,
+            refusal: None,
         });
         Some(())
     }
@@ -226,6 +228,10 @@ impl Relay {
                 .and_then(|e| e.get("data"))
                 .and_then(|d| d.get("closeCode"))
                 .and_then(Value::as_i64);
+            link.refusal = error
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             link.refused = true;
             self.destroy();
             return false;
@@ -388,10 +394,19 @@ impl Relay {
         self.terminal = terminal_close(link.close_code, &self.inputs.peer);
         if link.close_code == Some(HELD_CLOSE) {
             self.standby = true;
-            self.delayed_reason = Some(format!(
-                "another session is attached to the hub as \"{}\"; this one is standing by and takes the peer back when that session leaves",
-                self.inputs.peer
-            ));
+            let peer = &self.inputs.peer;
+            let off_roster = link
+                .refusal
+                .as_deref()
+                .is_some_and(|m| m.contains("off roster"));
+            self.delayed_reason = Some(if off_roster {
+                format!("{peer} is off roster; a person can add it with ahub roster add {peer}")
+            } else {
+                format!(
+                    "another session is attached to the hub as \"{}\"; this one is standing by and takes the peer back when that session leaves",
+                    self.inputs.peer
+                )
+            });
         } else if link.close_code == Some(WIRE_MISMATCH_CLOSE) {
             self.delayed_reason = Some(WIRE_MISMATCH_REASON.to_owned());
         }
@@ -485,6 +500,15 @@ impl Relay {
                 }
                 Ok(Event::Line(generation, line)) => {
                     self.endpoint_line(generation, line);
+                    // A refusal settles the connection now, before any later
+                    // host line is read: a call that arrives after it is
+                    // unsent and gets the rendered tool content.
+                    if self.link.as_ref().is_some_and(|link| link.refused) {
+                        match self.closed(&mut attempt) {
+                            Some(delay) => retry_at = Some(Instant::now() + delay),
+                            None => self.stop_reconnecting(),
+                        }
+                    }
                 }
                 Ok(Event::Closed(generation)) => {
                     let current = self.link.as_ref().map(|link| link.generation);

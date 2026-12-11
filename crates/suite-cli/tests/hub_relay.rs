@@ -440,3 +440,38 @@ fn declared_extra_instance_uses_the_bundled_relay() {
     assert!(child.wait().unwrap().success());
     assert!(connections.lock().unwrap().is_empty());
 }
+
+/// A call sent right behind a terminal refusal is unsent: it gets the
+/// rendered tool content with the detach marker, never a -32000 error.
+#[test]
+fn call_right_after_terminal_refusal_gets_tool_content() {
+    let fixture = Fixture::new();
+    fixture.status("first", true);
+    let endpoint_lines: Lines = Arc::default();
+    let connections = fixture.endpoint(endpoint_lines.clone());
+    let (mut child, mut stdin, stdout, _) = fixture.spawn("codex", None);
+    let ping = nth(&endpoint_lines, 1, "readiness ping");
+    let id: serde_json::Value = serde_json::from_str(&ping).unwrap();
+    let stream = connections.lock().unwrap()[0].try_clone().unwrap();
+    writeln!(
+        &stream,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","id":id["id"],"result":{}})
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).unwrap();
+    nth(&endpoint_lines, 2, "forwarded ping");
+    writeln!(&stream, r#"{{"jsonrpc":"2.0","id":1,"result":{{}}}}"#).unwrap();
+    nth(&stdout, 0, "ping reply");
+    writeln!(
+        &stream,
+        r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32000,"message":"x","data":{{"closeCode":4405}}}}}}"#
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"t","arguments":{{}}}}}}"#).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&nth(&stdout, 1, "call reply")).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

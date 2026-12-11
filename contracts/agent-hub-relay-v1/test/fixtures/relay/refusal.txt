@@ -1,0 +1,5 @@
+endpoint< {"v":1,"mode":"tools","relay":true,"peer":"codex","pid":{{PID}},"ppid":{{PPID}},"cwd":"{{PROJECT}}","home":"{{HOME}}","token":"{{TOKEN}}","projectId":"p1","instanceId":"first","projectRoot":"{{PROJECT}}","channelRequested":false,"standby":false,"reconnect":false,"claudeSessionId":"feedface-0000-4000-8000-000000000001","launchId":"fixture-launch","permissionTool":true,"deliveryOnly":true}
+endpoint< {"jsonrpc":"2.0","id":"{{READY_ID}}","method":"ping"}
+endpoint> {"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"fixture refusal"}}
+host> {"jsonrpc":"2.0","id":3,"method":"ping"}
+host< {"result":{},"jsonrpc":"2.0","id":3}

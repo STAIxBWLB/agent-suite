@@ -1073,11 +1073,11 @@ mcp = { server = "ahub" }
     );
     assert!(!fixture.store.home().join("snapshots/ahub").exists());
 
-    let direct_only = fixture.run(&["mcp-shim", "ahub"]);
-    assert!(!direct_only.status.success());
-    assert!(
-        String::from_utf8_lossy(&direct_only.stderr).contains("requires its direct MCP launcher")
-    );
+    // `mcp-shim ahub` is the hub relay (spec #5 T4), not a catalog shim: with
+    // no served hub and no plugin root it names the missing legacy bridge.
+    let relay = fixture.run(&["mcp-shim", "ahub"]);
+    assert!(!relay.status.success());
+    assert!(String::from_utf8_lossy(&relay.stderr).contains("legacy bridge unavailable"));
 }
 
 #[test]

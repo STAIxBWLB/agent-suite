@@ -1,0 +1,2 @@
+host> {"jsonrpc":"2.0","id":3,"method":"ping"}
+host< {"result":{},"jsonrpc":"2.0","id":3}

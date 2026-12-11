@@ -5,6 +5,9 @@ use suite_catalog::{Result, activate, store::Store};
 use suite_cli::output;
 
 fn main() -> ExitCode {
+    if let Some(code) = hub_relay() {
+        return ExitCode::from(code);
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -71,6 +74,23 @@ fn run() -> Result<()> {
         return cli::run_mcp_shim(None, &id, startup);
     }
     cli::run(executable, None)
+}
+
+/// `mcp-shim ahub [--contract]`: the agent-hub relay runs before any suite
+/// home or catalog lookup, so it works wherever the plugin finds `asuite`.
+fn hub_relay() -> Option<u8> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [command, tool, rest @ ..] = args.as_slice() else {
+        return None;
+    };
+    if command != "mcp-shim" || tool != "ahub" {
+        return None;
+    }
+    if suite_shim::hub::contract_probe(rest)? {
+        println!("{}", suite_shim::hub::CONTRACT_VERSION);
+        return Some(0);
+    }
+    Some(u8::try_from(suite_shim::hub::run()).unwrap_or(1))
 }
 
 fn shim_tool() -> Option<String> {

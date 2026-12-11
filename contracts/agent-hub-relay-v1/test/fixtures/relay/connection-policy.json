@@ -1,0 +1,19 @@
+{
+  "about": "Terminal close texts a relay returns. codes is the terminal reason for the stderr line; rendered is the text for an unsent tool call's content and for every JSON-RPC -32000 message after a terminal close. Replace <peer> with the relay's own peer id.",
+  "codes": {
+    "4401": "the hub refused the control token",
+    "4403": "the hub refused \"<peer>\": the id is reserved or malformed, or this process is not an owned launch of that peer (start it with ahub jcode)",
+    "4404": "the hub belongs to a different project or instance; restart this session from the intended project",
+    "4405": "detached by the person",
+    "4409": "the peer id \"<peer>\" is taken by a hub-managed adapter",
+    "4430": "this Claude launch ended; start a new session with ahub claude, or use a plain session with hub_inbox"
+  },
+  "rendered": {
+    "4401": "the hub refused the control token",
+    "4403": "the hub refused \"<peer>\": the id is reserved or malformed, or this process is not an owned launch of that peer (start it with ahub jcode)",
+    "4404": "the hub belongs to a different project or instance; restart this session from the intended project",
+    "4405": "detached by the person; this session no longer acts as <peer>. Stop here and tell the person. If they want this session back, start a fresh ahub claude.",
+    "4409": "the peer id \"<peer>\" is taken by a hub-managed adapter",
+    "4430": "this Claude launch ended; start a new session with ahub claude, or use a plain session with hub_inbox"
+  }
+}

@@ -21,6 +21,7 @@ scripts/check-vendor-mcp-stdio.sh
 )
 (cd contracts/fixtures && shasum -a 256 -c SHA256SUMS)
 (cd contracts/govern-apply-v1 && shasum -a 256 -c SHA256SUMS)
+(cd contracts/agent-hub-relay-v1 && shasum -a 256 -c SHA256SUMS)
 # Keep rustup and Cargo on the pre-fetched toolchain while isolating the suite.
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"

@@ -1,0 +1,18 @@
+endpoint< {"v":1,"mode":"tools","relay":true,"peer":"codex","pid":{{PID}},"ppid":{{PPID}},"cwd":"{{PROJECT}}","home":"{{HOME}}","token":"{{TOKEN}}","projectId":"p1","instanceId":"first","projectRoot":"{{PROJECT}}","channelRequested":false,"standby":false,"reconnect":false,"claudeSessionId":"feedface-0000-4000-8000-000000000001","launchId":"fixture-launch","permissionTool":true,"deliveryOnly":true}
+endpoint< {"jsonrpc":"2.0","id":"{{READY_ID}}","method":"ping"}
+endpoint> {"jsonrpc":"2.0","id":"{{READY_ID}}","result":{}}
+host> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture-host","version":"1"}}}
+endpoint< {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture-host","version":"1"}}}
+endpoint> {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"}}}
+host< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"}}}
+host> {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture_tool","arguments":{}}}
+endpoint< {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture_tool","arguments":{}}}
+control drop
+host< {"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Hub connection closed; the outcome may be unknown. Inspect the hub before repeating the request."}}
+endpoint< {"v":1,"mode":"tools","relay":true,"peer":"codex","pid":{{PID}},"ppid":{{PPID}},"cwd":"{{PROJECT}}","home":"{{HOME}}","token":"{{TOKEN}}","projectId":"p1","instanceId":"first","projectRoot":"{{PROJECT}}","channelRequested":false,"standby":false,"reconnect":true,"claudeSessionId":"feedface-0000-4000-8000-000000000001","launchId":"fixture-launch","permissionTool":true,"deliveryOnly":true}
+endpoint< {"jsonrpc":"2.0","id":"{{READY_ID}}","method":"ping"}
+endpoint> {"jsonrpc":"2.0","id":"{{READY_ID}}","result":{}}
+host> {"jsonrpc":"2.0","id":3,"method":"ping"}
+endpoint< {"jsonrpc":"2.0","id":3,"method":"ping"}
+endpoint> {"jsonrpc":"2.0","id":3,"result":{}}
+host< {"jsonrpc":"2.0","id":3,"result":{}}

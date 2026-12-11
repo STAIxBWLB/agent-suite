@@ -174,6 +174,12 @@ fn nth(lines: &Lines, index: usize, context: &str) -> String {
     }
 }
 
+/// Let the relay read a readiness reply before the host writes again; the
+/// socket and stdin readers are separate threads with no mutual order.
+fn settle() {
+    thread::sleep(Duration::from_millis(200));
+}
+
 fn json_body(path: &Path) -> String {
     let quoted = serde_json::to_string(&path.to_string_lossy()).unwrap();
     quoted[1..quoted.len() - 1].to_owned()
@@ -223,7 +229,14 @@ fn replay(scenario: &str) {
         };
         match direction {
             "host>" => writeln!(stdin, "{}", expand(line, &values)).unwrap(),
-            "endpoint>" => writeln!(active(), "{}", expand(line, &values)).unwrap(),
+            "endpoint>" => {
+                writeln!(active(), "{}", expand(line, &values)).unwrap();
+                // The transcript means the relay is ready before the next
+                // host line.
+                if line.contains("{{READY_ID}}") {
+                    settle();
+                }
+            }
             "control" => {
                 if line == "replace" {
                     fixture.status("replacement", true);
@@ -350,6 +363,7 @@ fn hub_push_reaches_only_its_session() {
             serde_json::json!({"jsonrpc":"2.0","id":id["id"],"result":{}})
         )
         .unwrap();
+        settle();
         sessions.push((session, stream));
     }
     // Both sessions are serving once they answer a ping.
@@ -461,6 +475,7 @@ fn call_right_after_terminal_refusal_gets_tool_content() {
         serde_json::json!({"jsonrpc":"2.0","id":id["id"],"result":{}})
     )
     .unwrap();
+    settle();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).unwrap();
     nth(&endpoint_lines, 2, "forwarded ping");
     writeln!(&stream, r#"{{"jsonrpc":"2.0","id":1,"result":{{}}}}"#).unwrap();
@@ -500,6 +515,7 @@ fn endpoint_request_with_a_host_id_leaves_the_call_pending() {
         serde_json::json!({"jsonrpc":"2.0","id":id["id"],"result":{}})
     )
     .unwrap();
+    settle();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"t","arguments":{{}}}}}}"#).unwrap();
     nth(&endpoint_lines, 2, "forwarded call");
     let request = r#"{"jsonrpc":"2.0","id":5,"method":"roots/list"}"#;

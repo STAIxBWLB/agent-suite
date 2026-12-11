@@ -441,15 +441,17 @@ fn declared_extra_instance_uses_the_bundled_relay() {
     assert!(connections.lock().unwrap().is_empty());
 }
 
-/// A call sent right behind a terminal refusal is unsent: it gets the
-/// rendered tool content with the detach marker, never a -32000 error.
+/// A call sent after the relay handled a terminal refusal is unsent: it gets the
+/// rendered tool content with the detach marker. (A call that reaches the
+/// relay before the refusal was already sent and gets -32000, as the contract
+/// says; the test therefore synchronizes on the stderr terminal line.)
 #[test]
 fn call_right_after_terminal_refusal_gets_tool_content() {
     let fixture = Fixture::new();
     fixture.status("first", true);
     let endpoint_lines: Lines = Arc::default();
     let connections = fixture.endpoint(endpoint_lines.clone());
-    let (mut child, mut stdin, stdout, _) = fixture.spawn("codex", None);
+    let (mut child, mut stdin, stdout, stderr) = fixture.spawn("codex", None);
     let ping = nth(&endpoint_lines, 1, "readiness ping");
     let id: serde_json::Value = serde_json::from_str(&ping).unwrap();
     let stream = connections.lock().unwrap()[0].try_clone().unwrap();
@@ -468,6 +470,10 @@ fn call_right_after_terminal_refusal_gets_tool_content() {
         r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32000,"message":"x","data":{{"closeCode":4405}}}}}}"#
     )
     .unwrap();
+    assert_eq!(
+        nth(&stderr, 0, "terminal reason"),
+        "[agent-hub] stopped reconnecting: detached by the person"
+    );
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"t","arguments":{{}}}}}}"#).unwrap();
     let reply: serde_json::Value = serde_json::from_str(&nth(&stdout, 1, "call reply")).unwrap();
     assert_eq!(reply["id"], 2);

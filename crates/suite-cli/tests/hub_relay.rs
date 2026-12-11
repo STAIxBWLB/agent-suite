@@ -475,3 +475,34 @@ fn call_right_after_terminal_refusal_gets_tool_content() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+/// An endpoint request that reuses a host id does not settle the host call:
+/// a lost socket still answers it with the outcome-unknown error.
+#[test]
+fn endpoint_request_with_a_host_id_leaves_the_call_pending() {
+    let fixture = Fixture::new();
+    fixture.status("first", true);
+    let endpoint_lines: Lines = Arc::default();
+    let connections = fixture.endpoint(endpoint_lines.clone());
+    let (mut child, mut stdin, stdout, _) = fixture.spawn("codex", None);
+    let ping = nth(&endpoint_lines, 1, "readiness ping");
+    let id: serde_json::Value = serde_json::from_str(&ping).unwrap();
+    let stream = connections.lock().unwrap()[0].try_clone().unwrap();
+    writeln!(
+        &stream,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","id":id["id"],"result":{}})
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"t","arguments":{{}}}}}}"#).unwrap();
+    nth(&endpoint_lines, 2, "forwarded call");
+    let request = r#"{"jsonrpc":"2.0","id":5,"method":"roots/list"}"#;
+    writeln!(&stream, "{request}").unwrap();
+    assert_eq!(nth(&stdout, 0, "endpoint request"), request);
+    stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&nth(&stdout, 1, "lost call")).unwrap();
+    assert_eq!(reply["id"], 5);
+    assert_eq!(reply["error"]["code"], -32000, "{reply}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

@@ -277,7 +277,10 @@ impl Relay {
             link.early.push(line);
             return true;
         }
-        if let Some(id) = request_id(&response)
+        // Only a response (no method) settles a host request; an endpoint
+        // request may reuse a host id.
+        if response.get("method").is_none()
+            && let Some(id) = request_id(&response)
             && let Some((_, method)) = self.pending.remove(&id.to_string())
             && method == "initialize"
             && error.is_none()

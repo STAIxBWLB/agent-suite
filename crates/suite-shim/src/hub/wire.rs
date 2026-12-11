@@ -76,7 +76,10 @@ pub(super) fn connect_within(
             let left = deadline.checked_duration_since(Instant::now())?;
             stream.set_write_timeout(Some(left)).ok()?;
             (&stream).write_all(&opening).ok()?;
-            stream.set_write_timeout(None).ok()?;
+            // A stalled endpoint must not stop the event loop for good.
+            stream
+                .set_write_timeout(Some(std::time::Duration::from_secs(30)))
+                .ok()?;
             Some(stream)
         })();
         let _ = sender.send(result);

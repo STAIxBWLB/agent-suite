@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Measure initialize latency and peak RSS for an installed asuite MCP shim."""
+"""Measure initialize latency, peak RSS and the handshake footprint of an installed asuite MCP shim."""
 
 import argparse
 import hashlib
 import json
 import os
 import platform
+import re
 import selectors
 import statistics
 import subprocess
@@ -23,6 +24,33 @@ def linux_peak_rss_bytes(pid: int) -> int:
     raise RuntimeError(f"kernel did not report peak RSS for process {pid}")
 
 
+def macos_footprint_bytes(pid: int) -> int:
+    # Physical footprint, as Activity Monitor reports it (#162).
+    output = subprocess.run(
+        ["footprint", "-f", "bytes", "--noCategories", "-p", str(pid)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    match = re.search(r"Footprint:\s*([\d,]+)\s*B", output)
+    if match is None:
+        raise RuntimeError(f"footprint did not report process {pid}: {output.strip()}")
+    return int(match.group(1).replace(",", ""))
+
+
+def read_response(process: subprocess.Popen, selector, tool: str, method: str, timeout: float) -> dict:
+    if not selector.select(timeout):
+        raise TimeoutError(f"{tool} did not answer {method} within {timeout:g}s")
+    response = process.stdout.readline()
+    if not response:
+        stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
+        raise RuntimeError(f"{tool} exited before answering {method}: {stderr.strip()}")
+    try:
+        return json.loads(response)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"{tool} returned invalid JSON for {method}: {response[:200]!r}") from error
+
+
 def macos_shim_peak_rss_bytes(process: subprocess.Popen, timeout: float) -> int:
     # Interleaved controls also exit before the shim. Read the shim's own rusage.
     deadline = time.monotonic() + timeout
@@ -37,7 +65,9 @@ def macos_shim_peak_rss_bytes(process: subprocess.Popen, timeout: float) -> int:
         time.sleep(min(0.001, remaining))
 
 
-def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int]:
+def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int, float, int | None]:
+    """Initialize latency, peak RSS, time to the tools/list answer and, on
+    macOS, the footprint after initialize, notifications/initialized and tools/list."""
     request = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -76,6 +106,17 @@ def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int]:
         if message.get("id") != 1 or "result" not in message:
             raise RuntimeError(f"{tool} returned an unexpected initialize response: {message!r}")
         rss = linux_peak_rss_bytes(process.pid) if platform.system() == "Linux" else None
+        for message in (
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ):
+            process.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode())
+        process.stdin.flush()
+        listed = read_response(process, selector, tool, "tools/list", timeout)
+        tools_list_ms = (time.perf_counter_ns() - started) / 1_000_000
+        if listed.get("id") != 2 or "result" not in listed:
+            raise RuntimeError(f"{tool} returned an unexpected tools/list response: {str(listed)[:200]}")
+        footprint = macos_footprint_bytes(process.pid) if platform.system() == "Darwin" else None
         process.stdin.close()
         if rss is None:
             rss = macos_shim_peak_rss_bytes(process, timeout)
@@ -83,7 +124,7 @@ def measure(binary: Path, tool: str, timeout: float) -> tuple[float, int]:
             process.wait(timeout=timeout)
         if process.returncode != 0:
             raise RuntimeError(f"{tool} shim exited with status {process.returncode}")
-        return elapsed_ms, rss
+        return elapsed_ms, rss, tools_list_ms, footprint
     finally:
         selector.close()
         if process.poll() is None:
@@ -303,6 +344,8 @@ def main() -> int:
     latencies = []
     baseline_latencies = []
     rss_samples = []
+    tools_list_latencies = []
+    footprints = []
     report = {
         "launcher": "bin/asuite",
         "tool": args.tool,
@@ -315,6 +358,14 @@ def main() -> int:
 
     def update_gate() -> None:
         report.update(gate(latencies, baseline_latencies, rss_samples, args.iterations))
+        report["tools_list_latency_ms"] = summarize(tools_list_latencies)
+        if footprints:
+            # Recorded, not gated: macOS only (#162).
+            report["handshake_footprint_bytes"] = {
+                "median": int(statistics.median(footprints)),
+                "maximum": max(footprints),
+                "source": "footprint after initialize, notifications/initialized and tools/list",
+            }
         report["peak_rss_bytes"]["source"] = (
             "VmHWM after initialize" if platform.system() == "Linux" else "child rusage at exit"
         )
@@ -329,11 +380,14 @@ def main() -> int:
     for iteration in range(args.iterations):
         try:
             baseline_latencies.append(measure_version_baseline(launcher, args.timeout))
-            elapsed, rss = measure(launcher, args.tool, args.timeout)
+            elapsed, rss, tools_list_ms, footprint = measure(launcher, args.tool, args.timeout)
             if marker.exists():
                 raise RuntimeError(f"backend started during a handshake-only benchmark: {marker}")
             latencies.append(elapsed)
             rss_samples.append(rss)
+            tools_list_latencies.append(tools_list_ms)
+            if footprint is not None:
+                footprints.append(footprint)
             report["last_completed_iteration"] = iteration + 1
             update_gate()
             write_report()

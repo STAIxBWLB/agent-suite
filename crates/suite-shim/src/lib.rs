@@ -2,9 +2,11 @@ mod backend;
 pub mod capture;
 pub mod hub;
 pub mod launch;
+mod raw;
 mod relay;
 mod shared;
 
+pub use raw::{Raw, parse_snapshot};
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
@@ -23,23 +25,23 @@ pub struct Snapshot {
     #[serde(default)]
     pub initialize: std::collections::BTreeMap<String, InitializeSnapshot>,
     #[serde(default)]
-    pub server_discover: Option<serde_json::Value>,
+    pub server_discover: Option<Raw>,
     #[serde(default)]
-    pub stateless_tools_list: Option<serde_json::Value>,
+    pub stateless_tools_list: Option<Raw>,
     #[serde(default)]
-    pub skills_list: Option<serde_json::Value>,
+    pub skills_list: Option<Raw>,
     #[serde(default)]
-    pub skills_get: std::collections::BTreeMap<String, serde_json::Value>,
+    pub skills_get: std::collections::BTreeMap<String, Raw>,
     #[serde(default)]
-    pub resources_list: Option<serde_json::Value>,
+    pub resources_list: Option<Raw>,
     #[serde(default)]
-    pub resources_templates_list: Option<serde_json::Value>,
+    pub resources_templates_list: Option<Raw>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct InitializeSnapshot {
-    pub initialize: serde_json::Value,
-    pub tools_list: serde_json::Value,
+    pub initialize: Raw,
+    pub tools_list: Raw,
 }
 
 #[derive(Clone, Debug)]

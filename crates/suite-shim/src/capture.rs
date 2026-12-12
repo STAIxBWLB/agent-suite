@@ -49,11 +49,12 @@ fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
         return Err("the socket handshake is not stable across sessions".into());
     }
     // Matching passes do not make a list the socket says can change stable.
-    let resources_change = socket
-        .server_discover
-        .as_ref()
-        .and_then(|discover| discover.pointer("/capabilities/resources/listChanged"))
-        == Some(&Value::Bool(true));
+    let resources_change = socket.server_discover.as_ref().and_then(|discover| {
+        discover
+            .to_value()
+            .pointer("/capabilities/resources/listChanged")
+            .cloned()
+    }) == Some(Value::Bool(true));
     if resources_change
         && (socket.resources_list.is_some() || socket.resources_templates_list.is_some())
     {
@@ -86,8 +87,9 @@ fn verifiable(stdio: &Snapshot, socket: Snapshot) -> Result<Snapshot> {
     }
     // The host sees stdio's negotiated version, so the socket must run the same one.
     for (requested, stdio) in &stdio.initialize {
-        let negotiated =
-            |result: &InitializeSnapshot| result.initialize.get("protocolVersion").cloned();
+        let negotiated = |result: &InitializeSnapshot| {
+            result.initialize.to_value().get("protocolVersion").cloned()
+        };
         let (expected, actual) = (negotiated(stdio), negotiated(&socket.initialize[requested]));
         if expected != actual {
             return Err(format!(
@@ -178,13 +180,7 @@ fn capture_once(
                 "tools/list",
                 &tools_list,
             )?;
-            initialize.insert(
-                (*version).to_owned(),
-                InitializeSnapshot {
-                    initialize: initialize_result,
-                    tools_list,
-                },
-            );
+            initialize.insert((*version).to_owned(), (initialize_result, tools_list));
         }
         session.stop();
     }
@@ -272,7 +268,7 @@ fn capture_once(
 
     let legacy_stable = initialize
         .values()
-        .all(|snapshot| list_changed_is_false(&snapshot.initialize, "tools"));
+        .all(|(initialize, _)| list_changed_is_false(initialize, "tools"));
     let stateless_stable = server_discover.as_ref().is_none_or(|result| {
         list_changed_is_false(result, "tools")
             && skills_list_is_stable(result)
@@ -283,13 +279,27 @@ fn capture_once(
     Ok(Snapshot {
         lazy,
         socket: None,
-        initialize,
-        server_discover,
-        stateless_tools_list,
-        skills_list,
-        skills_get,
-        resources_list,
-        resources_templates_list,
+        initialize: initialize
+            .into_iter()
+            .map(|(version, (initialize, tools_list))| {
+                (
+                    version,
+                    InitializeSnapshot {
+                        initialize: initialize.into(),
+                        tools_list: tools_list.into(),
+                    },
+                )
+            })
+            .collect(),
+        server_discover: server_discover.map(Into::into),
+        stateless_tools_list: stateless_tools_list.map(Into::into),
+        skills_list: skills_list.map(Into::into),
+        skills_get: skills_get
+            .into_iter()
+            .map(|(key, result)| (key, result.into()))
+            .collect(),
+        resources_list: resources_list.map(Into::into),
+        resources_templates_list: resources_templates_list.map(Into::into),
     })
 }
 
@@ -634,12 +644,12 @@ done
         assert!(snapshot.lazy);
         assert_eq!(
             snapshot.initialize["2025-06-18"].tools_list,
-            json!({"tools":[]})
+            json!({"tools":[]}).into()
         );
         let socket = snapshot.socket.expect("socket handshake");
         assert_eq!(
             socket.initialize["2025-06-18"].tools_list,
-            json!({"tools":[{"name":"socket-only"}]})
+            json!({"tools":[{"name":"socket-only"}]}).into()
         );
     }
 
@@ -890,7 +900,7 @@ done
         let (mut stdio, _) = capture(&stdio_backend(directory.path()), None).unwrap();
         stdio
             .skills_get
-            .insert("secret://skill".into(), json!({"content":"skill"}));
+            .insert("secret://skill".into(), json!({"content":"skill"}).into());
         let mut socket = stdio.clone();
         socket.skills_get.clear();
         let error = verifiable(&stdio, socket).unwrap_err().to_string();

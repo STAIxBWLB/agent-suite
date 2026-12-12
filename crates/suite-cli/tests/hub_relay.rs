@@ -528,3 +528,6 @@ fn endpoint_request_with_a_host_id_leaves_the_call_pending() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[path = "hub_relay/pending.rs"]
+mod pending;

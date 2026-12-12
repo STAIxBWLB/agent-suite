@@ -331,8 +331,12 @@ impl Relay {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if !self.ready() || self.pending.len() >= MAX_PENDING {
-            if let Some(id) = id {
+        // A request has a method and an id, a response an id and no method,
+        // a notification a method and no id. Only a new request counts
+        // against the cap or gets a reply; a response never does.
+        let request_id = id.filter(|_| request.get("method").is_some());
+        if !self.ready() || (request_id.is_some() && self.pending.len() >= MAX_PENDING) {
+            if let Some(id) = request_id {
                 if self.reconnecting
                     && self.terminal.is_none()
                     && method == "tools/call"
@@ -346,8 +350,8 @@ impl Relay {
             }
             return;
         }
-        if let (Some(id), false) = (&id, method.is_empty()) {
-            self.pending.insert(id.to_string(), (id.clone(), method));
+        if let Some(id) = request_id {
+            self.pending.insert(id.to_string(), (id, method));
         }
         let mut bytes = line;
         bytes.push(b'\n');

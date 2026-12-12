@@ -15,7 +15,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::PathBuf,
     process::Command,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::{Duration, Instant},
 };
@@ -71,13 +71,19 @@ fn legacy_bridge() -> i32 {
 
 mod inputs;
 mod wire;
+mod writer;
 
 use inputs::{Descriptor, Inputs, random_uuid, read_descriptor, read_token};
 use wire::{Event, connect_within, read_line, terminal_close};
+use writer::Writer;
+
+/// How long a host EOF waits for queued frames to reach the hub.
+const DRAIN_BOUND: Duration = Duration::from_secs(1);
 
 struct Link {
     generation: u64,
     stream: UnixStream,
+    writer: Writer,
     instance_id: String,
     served: bool,
     deadline: Option<Instant>,
@@ -91,7 +97,7 @@ struct Relay {
     inputs: Inputs,
     ready_id: String,
     events: Receiver<Event>,
-    sender: Sender<Event>,
+    sender: SyncSender<Event>,
     link: Option<Link>,
     generation: u64,
     initialized: bool,
@@ -117,7 +123,8 @@ fn request_id(value: &Value) -> Option<&Value> {
 
 impl Relay {
     fn start(inputs: Inputs) -> Option<Self> {
-        let (sender, events) = mpsc::channel();
+        // Bounded, so the stdin and endpoint readers get backpressure.
+        let (sender, events) = mpsc::sync_channel(16);
         let mut relay = Self {
             inputs,
             ready_id: format!("ahub-relay-{}", random_uuid()),
@@ -172,6 +179,7 @@ impl Relay {
         self.generation += 1;
         let generation = self.generation;
         let reader = stream.try_clone().ok()?;
+        let writer = Writer::start(stream.try_clone().ok()?);
         let sender = self.sender.clone();
         thread::spawn(move || {
             let mut reader = BufReader::new(reader);
@@ -185,6 +193,7 @@ impl Relay {
         self.link = Some(Link {
             generation,
             stream,
+            writer,
             instance_id: status.instance_id.clone(),
             served: false,
             deadline: Some(deadline),
@@ -335,7 +344,15 @@ impl Relay {
         // a notification a method and no id. Only a new request counts
         // against the cap or gets a reply; a response never does.
         let request_id = id.filter(|_| request.get("method").is_some());
-        if !self.ready() || (request_id.is_some() && self.pending.len() >= MAX_PENDING) {
+        let backlog = self.link.as_ref().is_some_and(|link| link.writer.full());
+        if self.ready() && backlog && request_id.is_none() {
+            // A response or notification is never dropped silently: close
+            // the link, so the normal reconnect path runs.
+            self.destroy();
+            return;
+        }
+        if !self.ready() || (request_id.is_some() && (backlog || self.pending.len() >= MAX_PENDING))
+        {
             if let Some(id) = request_id {
                 if self.reconnecting
                     && self.terminal.is_none()
@@ -350,16 +367,18 @@ impl Relay {
             }
             return;
         }
+        // A queued request counts as sent: a close before it is written
+        // fails it with the lost-outcome error, and it is never replayed.
         if let Some(id) = request_id {
             self.pending.insert(id.to_string(), (id, method));
         }
         let mut bytes = line;
         bytes.push(b'\n');
-        let written = self
+        let queued = self
             .link
             .as_ref()
-            .is_some_and(|link| (&link.stream).write_all(&bytes).is_ok());
-        if !written {
+            .is_some_and(|link| link.writer.send(bytes));
+        if !queued {
             self.destroy();
         }
     }
@@ -448,7 +467,8 @@ impl Relay {
         }
     }
 
-    fn reconnect(&mut self) {
+    /// Returns false when the attempt failed and the next one must be scheduled.
+    fn reconnect(&mut self) -> bool {
         let status = read_descriptor(&self.inputs.project.state_dir);
         if let Some(status) = &status
             && (status.project_id != self.inputs.initial.project_id
@@ -457,12 +477,9 @@ impl Relay {
             self.terminal = terminal_close(Some(4404), &self.inputs.peer);
             self.release_held_as_offline();
             self.stop_reconnecting();
-            return;
+            return true;
         }
-        if status.and_then(|status| self.connect(&status)).is_none() {
-            // Count as an unserved attempt: schedule the next one.
-            let _ = self.sender.send(Event::Closed(u64::MAX));
-        }
+        status.and_then(|status| self.connect(&status)).is_some()
     }
 
     fn serve(mut self) -> i32 {
@@ -502,6 +519,10 @@ impl Relay {
                     self.forward(line, &request);
                 }
                 Ok(Event::HostEnd) | Err(RecvTimeoutError::Disconnected) => {
+                    // A frame read just before EOF may still be queued.
+                    if let Some(link) = self.link.as_mut() {
+                        link.writer.finish(DRAIN_BOUND);
+                    }
                     self.destroy();
                     return 0;
                 }
@@ -519,12 +540,7 @@ impl Relay {
                 }
                 Ok(Event::Closed(generation)) => {
                     let current = self.link.as_ref().map(|link| link.generation);
-                    if generation == u64::MAX && current.is_none() && self.terminal.is_none() {
-                        let delay = MAX_DELAY
-                            .min(Duration::from_secs(1) * 2u32.saturating_pow(attempt.min(5)));
-                        attempt += 1;
-                        retry_at = Some(Instant::now() + delay);
-                    } else if Some(generation) == current {
+                    if Some(generation) == current {
                         match self.closed(&mut attempt) {
                             Some(delay) => retry_at = Some(Instant::now() + delay),
                             None => self.stop_reconnecting(),
@@ -545,7 +561,14 @@ impl Relay {
             self.expire_held();
             if retry_at.is_some_and(|at| at <= now) && self.terminal.is_none() {
                 retry_at = None;
-                self.reconnect();
+                // Scheduled here, never through the event queue: the loop
+                // must not send to its own bounded queue.
+                if !self.reconnect() && self.terminal.is_none() {
+                    let delay =
+                        MAX_DELAY.min(Duration::from_secs(1) * 2u32.saturating_pow(attempt.min(5)));
+                    attempt += 1;
+                    retry_at = Some(Instant::now() + delay);
+                }
             }
         }
     }

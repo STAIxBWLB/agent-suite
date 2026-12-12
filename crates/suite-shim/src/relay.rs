@@ -1,5 +1,5 @@
 use crate::{
-    Backend, Result, Snapshot,
+    Backend, Raw, Result, Snapshot,
     backend::{self, PipedBackend, RunningBackend},
     shared::{Connector, SharedBackend},
 };
@@ -20,7 +20,8 @@ enum Event {
 #[derive(Clone)]
 struct RecordedRequest {
     frame: Vec<u8>,
-    expected: Option<Value>,
+    /// The cached result this request was answered with, shared with the snapshot.
+    expected: Option<Raw>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -89,8 +90,8 @@ fn run_inner(
                 .and_then(|request| snapshot_response(snapshot, request, &mut era));
             if let (Some(request), Some((result, _))) = (request, cached) {
                 let expected = if let Some(id) = request.get("id").cloned() {
-                    write_response(&mut stdout, id.clone(), result.clone())?;
-                    Some(json!({"id": id, "result": result}))
+                    write_response(&mut stdout, &id, &result)?;
+                    Some(result)
                 } else {
                     None
                 };
@@ -114,7 +115,7 @@ fn run_inner(
     spawn_reader(host_reader, events_tx.clone(), Event::Host);
     let mut child: Option<RunningBackend> = None;
     let mut generation = 0_u64;
-    let mut replay = VecDeque::<(Value, Option<Value>)>::new();
+    let mut replay = VecDeque::<(Value, Option<Raw>)>::new();
     let mut pending = BTreeMap::<String, Value>::new();
     let mut started = Instant::now();
     let mut shutdown_deadline: Option<Instant> = None;
@@ -215,8 +216,8 @@ fn run_inner(
                     && let Some((result, _)) = snapshot_response(snapshot, request, &mut era)
                 {
                     let expected = if let Some(id) = id {
-                        write_response(&mut stdout, id.clone(), result.clone())?;
-                        Some(json!({"id": id, "result": result}))
+                        write_response(&mut stdout, &id, &result)?;
+                        Some(result)
                     } else {
                         None
                     };
@@ -286,25 +287,25 @@ fn run_inner(
                 if event_generation == generation && child.is_some() =>
             {
                 started = Instant::now();
-                let response: Value = match serde_json::from_slice(trim_newline(&frame)) {
-                    Ok(value) => value,
+                let response: Envelope<'_> = match serde_json::from_slice(trim_newline(&frame)) {
+                    Ok(envelope) => envelope,
                     Err(_) => {
                         stdout.write_all(&frame)?;
                         stdout.flush()?;
                         continue;
                     }
                 };
-                let response_id = response.get("id").cloned();
+                let response_id = response.id;
                 // Only a response envelope answers a replayed request; a
                 // backend request with a colliding id goes to the host.
-                if response.get("method").is_none()
+                if !response.method
                     && let Some(index) = replay
                         .iter()
                         .position(|(id, _)| response_id.as_ref() == Some(id))
                 {
                     let (_, expected_result) = replay.remove(index).unwrap();
-                    if expected_result.is_some()
-                        && response.get("result") != expected_result.as_ref()
+                    if let Some(expected) = expected_result
+                        && !same_result(response.result, &expected)
                     {
                         on_stale("handshake result differs");
                     }
@@ -320,7 +321,7 @@ fn run_inner(
                 }
                 // A backend request can reuse a pending host id; only a
                 // response settles the host call.
-                if response.get("method").is_none()
+                if !response.method
                     && let Some(id) = response_id
                 {
                     pending.remove(&id.to_string());
@@ -391,11 +392,49 @@ fn flush_deferred(
     Ok(())
 }
 
+/// What the relay reads from a backend frame. The result stays text, so a
+/// large answer is not built into a tree (#162).
+#[derive(serde::Deserialize)]
+struct Envelope<'a> {
+    #[serde(default, deserialize_with = "nullable")]
+    id: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    method: bool,
+    #[serde(default, borrow)]
+    result: Option<&'a serde_json::value::RawValue>,
+}
+
+/// Keeps an explicit `null` id, which the relay never sent.
+fn nullable<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Whether the field is present, whatever its value.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer).map(|_| true)
+}
+
+/// Three steps, stopping at the first match (#162): equal text; the answer
+/// rewritten while it streams into the compact form the snapshot holds; both
+/// parsed, so key order and spacing do not count.
+fn same_result(actual: Option<&serde_json::value::RawValue>, expected: &Raw) -> bool {
+    actual.is_some_and(|actual| {
+        actual.get() == expected.get()
+            || crate::raw::compact(actual.get()).is_some_and(|actual| actual == expected.get())
+            || serde_json::from_str::<Value>(actual.get())
+                .is_ok_and(|actual| actual == expected.to_value())
+    })
+}
+
 fn snapshot_response(
     snapshot: &Snapshot,
     request: &Value,
     era: &mut Option<Era>,
-) -> Option<(Value, Option<Value>)> {
+) -> Option<(Raw, Option<Raw>)> {
     let method = request.get("method")?.as_str()?;
     let id = request.get("id");
     let params = request.get("params");
@@ -416,10 +455,10 @@ fn snapshot_response(
             result
         }
         "notifications/initialized" if id.is_none() && matches!(era, Some(Era::Initialize(_))) => {
-            return Some((Value::Null, None));
+            return Some((Value::Null.into(), None));
         }
         "ping" if !matches!(era, Some(Era::Stateless)) && !has_stateless_version(request) => {
-            json!({})
+            json!({}).into()
         }
         "tools/list"
             if valid_stateless_metadata(request) && !matches!(era, Some(Era::Initialize(_))) =>
@@ -506,7 +545,7 @@ fn valid_stateless_metadata(request: &Value) -> bool {
 fn replay_handshake(
     child: &mut RunningBackend,
     recorded: &[RecordedRequest],
-    replay: &mut VecDeque<(Value, Option<Value>)>,
+    replay: &mut VecDeque<(Value, Option<Raw>)>,
     snapshot: Option<&Snapshot>,
     era: Option<&Era>,
     request_metadata: Option<&Value>,
@@ -571,9 +610,7 @@ fn replay_handshake(
                 {
                     frames.push((
                         request_frame("_asuite_initialize_tools", "tools/list", json!({}))?,
-                        Some(
-                            json!({"id":"_asuite_initialize_tools", "result":handshake.tools_list}),
-                        ),
+                        Some(handshake.tools_list.clone()),
                     ));
                 }
             }
@@ -600,7 +637,7 @@ fn replay_handshake(
                         0,
                         (
                             request_frame(id.as_str().unwrap(), "server/discover", params.clone())?,
-                            Some(json!({"id":id, "result":result})),
+                            Some(result.clone()),
                         ),
                     );
                 }
@@ -614,7 +651,7 @@ fn replay_handshake(
                     let id = json!("_asuite_stateless_tools");
                     frames.push((
                         request_frame(id.as_str().unwrap(), "tools/list", params)?,
-                        Some(json!({"id":id, "result":result})),
+                        Some(result.clone()),
                     ));
                 }
             }
@@ -630,7 +667,7 @@ fn replay_handshake(
             .and_then(|request| request.get("id").cloned());
         if let Some(id) = id {
             let result = match socket {
-                None => expected.and_then(|expected| expected.get("result").cloned()),
+                None => expected,
                 // Like stdio, verify only what was served from cache or probed;
                 // a live answer already came from the backend.
                 Some(socket) => expected
@@ -768,12 +805,13 @@ fn trim_newline(frame: &[u8]) -> &[u8] {
     frame.strip_suffix(b"\n").unwrap_or(frame)
 }
 
-fn write_response(output: &mut impl Write, id: Value, result: Value) -> io::Result<()> {
-    serde_json::to_writer(
-        &mut *output,
-        &json!({"jsonrpc":"2.0", "id":id, "result":result}),
-    )?;
-    output.write_all(b"\n")?;
+/// The cached result is written as its text, which holds no line break.
+fn write_response(output: &mut impl Write, id: &Value, result: &Raw) -> io::Result<()> {
+    output.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
+    serde_json::to_writer(&mut *output, id)?;
+    output.write_all(b",\"result\":")?;
+    output.write_all(result.get().as_bytes())?;
+    output.write_all(b"}\n")?;
     output.flush()
 }
 
@@ -861,6 +899,10 @@ mod tests {
         }
     }
 
+    fn write_value(output: &mut impl Write, id: Value, result: Value) -> io::Result<()> {
+        write_response(output, &id, &result.into())
+    }
+
     fn snapshot() -> Snapshot {
         Snapshot {
             lazy: true,
@@ -868,18 +910,21 @@ mod tests {
             initialize: BTreeMap::from([(
                 "2025-03-26".into(),
                 crate::InitializeSnapshot {
-                    initialize: json!({"protocolVersion":"2025-03-26"}),
-                    tools_list: json!({"tools":[]}),
+                    initialize: json!({"protocolVersion":"2025-03-26"}).into(),
+                    tools_list: json!({"tools":[]}).into(),
                 },
             )]),
             server_discover: Some(
-                json!({"capabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}),
+                json!({"capabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}).into(),
             ),
-            stateless_tools_list: Some(json!({"tools":[]})),
-            skills_list: Some(json!({"skills":[{"uri":"fixture://skill"}]})),
-            skills_get: BTreeMap::from([("fixture://skill".into(), json!({"content":"skill"}))]),
-            resources_list: Some(json!({"resources":[]})),
-            resources_templates_list: Some(json!({"resourceTemplates":[]})),
+            stateless_tools_list: Some(json!({"tools":[]}).into()),
+            skills_list: Some(json!({"skills":[{"uri":"fixture://skill"}]}).into()),
+            skills_get: BTreeMap::from([(
+                "fixture://skill".into(),
+                json!({"content":"skill"}).into(),
+            )]),
+            resources_list: Some(json!({"resources":[]}).into()),
+            resources_templates_list: Some(json!({"resourceTemplates":[]}).into()),
         }
     }
 
@@ -1127,7 +1172,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                 drop(server);
                 wait_for_output(&output, "shared backend disconnected during request");
             } else {
-                write_response(&mut server, json!("call2"), json!({"ok":true})).unwrap();
+                write_value(&mut server, json!("call2"), json!({"ok":true})).unwrap();
                 wait_for_output(&output, r#""ok":true"#);
                 let bytes = output.lock().unwrap();
                 let response: Value = serde_json::from_slice(
@@ -1358,7 +1403,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                     Some("tools/list") => json!({"tools":[{"name":"socket-only"}]}),
                     _ => json!({"ok":true}),
                 };
-                write_response(&mut writer, id, result).unwrap();
+                write_value(&mut writer, id, result).unwrap();
             }
             probes
         });
@@ -1421,7 +1466,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             .initialize
             .get_mut("2025-03-26")
             .unwrap()
-            .tools_list = json!({"tools":[{"name":"socket-only"}]});
+            .tools_list = json!({"tools":[{"name":"socket-only"}]}).into();
         let (stale, output, _) = shared_replay(Some(matching), true);
         assert_eq!(stale, 0);
         // Hosts still see the stdio handshake, which a stdio fallback would serve.
@@ -1454,7 +1499,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             },
             RecordedRequest {
                 frame: frame(2),
-                expected: Some(json!({})),
+                expected: Some(json!({}).into()),
             },
         ];
         let mut replay = VecDeque::new();
@@ -1497,7 +1542,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         ));
         let recorded = [RecordedRequest {
             frame: discover,
-            expected: Some(json!({})),
+            expected: Some(json!({}).into()),
         }];
         let mut replay = VecDeque::new();
         let verifiable = replay_handshake(
@@ -1528,11 +1573,11 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         let recorded = [
             RecordedRequest {
                 frame: discover,
-                expected: Some(json!({})),
+                expected: Some(json!({}).into()),
             },
             RecordedRequest {
                 frame: initialize.to_vec(),
-                expected: Some(json!({})),
+                expected: Some(json!({}).into()),
             },
         ];
         replay_handshake(
@@ -1564,7 +1609,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
             },
             RecordedRequest {
                 frame: listed,
-                expected: Some(json!({})),
+                expected: Some(json!({}).into()),
             },
         ];
         replay_handshake(
@@ -1604,7 +1649,7 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
         let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{}}}\n";
         let recorded = [RecordedRequest {
             frame: initialize.to_vec(),
-            expected: Some(json!({})),
+            expected: Some(json!({}).into()),
         }];
         let verifiable = replay_handshake(
             &mut child,
@@ -1658,14 +1703,10 @@ printf '{{"jsonrpc":"2.0","id":12,"result":{{"ok":true}}}}\n'
                             json!({"jsonrpc":"2.0","id":collide,"method":"sampling/createMessage","params":{}})
                         )
                         .unwrap();
-                        write_response(&mut writer, id, json!({"ok":true})).unwrap();
+                        write_value(&mut writer, id, json!({"ok":true})).unwrap();
                         if let Some(id) = withheld.take() {
-                            write_response(
-                                &mut writer,
-                                id,
-                                json!({"protocolVersion":"2025-03-26"}),
-                            )
-                            .unwrap();
+                            write_value(&mut writer, id, json!({"protocolVersion":"2025-03-26"}))
+                                .unwrap();
                         }
                     }
                 }
@@ -1949,5 +1990,173 @@ done
             );
             thread::yield_now();
         }
+    }
+
+    /// A snapshot as a 0.1.24 capture or a hand edit may hold it: pretty
+    /// printed, so results carry line breaks, with every protocol (#162).
+    fn loaded_snapshot() -> Snapshot {
+        let mut fixture = snapshot();
+        for protocol in ["2024-11-05", "2025-06-18", "2025-11-25"] {
+            fixture.initialize.insert(
+                protocol.into(),
+                crate::InitializeSnapshot {
+                    initialize: json!({"protocolVersion": protocol}).into(),
+                    tools_list: json!({"tools":[{"name":"t","inputSchema":{"type":"object"}}]})
+                        .into(),
+                },
+            );
+        }
+        let text = serde_json::to_string_pretty(&fixture).unwrap();
+        assert!(text.contains('\n'));
+        let loaded = crate::parse_snapshot(text.as_bytes()).unwrap();
+        assert_eq!(loaded, fixture);
+        let lists = &loaded.initialize;
+        assert!(
+            lists["2024-11-05"]
+                .tools_list
+                .shares(&lists["2025-11-25"].tools_list)
+        );
+        assert!(
+            lists["2025-03-26"]
+                .tools_list
+                .shares(loaded.stateless_tools_list.as_ref().unwrap())
+        );
+        loaded
+    }
+
+    #[test]
+    fn cached_answers_are_single_lines_equal_to_the_snapshot_results() {
+        let snapshot = loaded_snapshot();
+        let stateless = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+        let mut cases = Vec::new();
+        for (protocol, handshake) in &snapshot.initialize {
+            cases.push((
+                vec![
+                    format!(r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{protocol}","capabilities":{{}},"clientInfo":{{}}}}}}"#),
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+                    r#"{"jsonrpc":"2.0","id":"two","method":"tools/list","params":{}}"#.to_owned(),
+                    r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#.to_owned(),
+                ],
+                vec![
+                    json!({"jsonrpc":"2.0","id":1,"result":handshake.initialize.to_value()}),
+                    json!({"jsonrpc":"2.0","id":"two","result":handshake.tools_list.to_value()}),
+                    json!({"jsonrpc":"2.0","id":3,"result":{}}),
+                ],
+            ));
+        }
+        let result = |raw: &Option<Raw>| raw.as_ref().unwrap().to_value();
+        cases.push((
+            vec![
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{stateless}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{stateless}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":3,"method":"skills/list","params":{{{stateless}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":4,"method":"skills/get","params":{{"uri":"fixture://skill",{stateless}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":5,"method":"resources/list","params":{{{stateless}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":6,"method":"resources/templates/list","params":{{{stateless}}}}}"#),
+            ],
+            vec![
+                json!({"jsonrpc":"2.0","id":1,"result":result(&snapshot.server_discover)}),
+                json!({"jsonrpc":"2.0","id":2,"result":result(&snapshot.stateless_tools_list)}),
+                json!({"jsonrpc":"2.0","id":3,"result":result(&snapshot.skills_list)}),
+                json!({"jsonrpc":"2.0","id":4,"result":snapshot.skills_get["fixture://skill"].to_value()}),
+                json!({"jsonrpc":"2.0","id":5,"result":result(&snapshot.resources_list)}),
+                json!({"jsonrpc":"2.0","id":6,"result":result(&snapshot.resources_templates_list)}),
+            ],
+        ));
+        for (frames, expected) in cases {
+            let directory = directory("raw-answers");
+            let marker = directory.join("started");
+            let spec = backend(&directory, &format!("touch '{}'", marker.display()));
+            let frames = frames.into_iter().map(String::into_bytes).collect();
+            let output = String::from_utf8(run_input(spec, snapshot.clone(), frames)).unwrap();
+            assert!(!marker.exists());
+            assert!(output.ends_with('\n'));
+            let answers: Vec<Value> = output
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(answers, expected);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn stdio_backend_with_a_different_tool_list_is_reported_stale() {
+        for (list, stale) in [
+            (r#"{ "tools" : [ ] }"#, 0),
+            (r#"{"tools":[{"name":"other"}]}"#, 1),
+        ] {
+            let directory = directory("raw-stale");
+            let spec = backend(
+                &directory,
+                &format!(
+                    r#"IFS= read -r line
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26"}}}}'
+IFS= read -r line
+IFS= read -r line
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{list}}}'
+IFS= read -r line
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"ok":true}}}}'"#
+                ),
+            );
+            let (sender, receiver) = mpsc::channel();
+            for frame in [
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"t"}}"#,
+            ] {
+                sender.send(frame.as_bytes().to_vec()).unwrap();
+            }
+            drop(sender);
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let stale_calls = AtomicUsize::new(0);
+            run(
+                &spec,
+                Some(loaded_snapshot()),
+                None,
+                &|_| {
+                    stale_calls.fetch_add(1, Ordering::SeqCst);
+                },
+                None,
+                ChannelReader {
+                    receiver,
+                    current: Vec::new(),
+                    offset: 0,
+                },
+                SharedOutput(output.clone()),
+            )
+            .unwrap();
+            let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            assert!(output.contains(r#""id":3"#), "{output}");
+            assert_eq!(stale_calls.load(Ordering::SeqCst), stale, "{list}");
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn backend_answers_compare_by_text_then_compact_form_then_json() {
+        let snapshot: Raw =
+            serde_json::from_str(r#"{"tools":[{"name":"t","minimum":1e-6,"maximum":1000000}]}"#)
+                .unwrap();
+        let same = |text: &str| {
+            let raw = serde_json::value::RawValue::from_string(text.to_owned()).unwrap();
+            same_result(Some(&raw), &snapshot)
+        };
+        assert!(same(
+            r#"{"tools":[{"name":"t","minimum":1e-6,"maximum":1000000}]}"#
+        ));
+        // An ares-like answer: another number form, the same JSON.
+        assert!(same(
+            r#"{"tools":[{"name":"t","minimum":0.000001,"maximum":1000000}]}"#
+        ));
+        // Another key order needs the parsed comparison.
+        assert!(same(
+            r#"{"tools":[{"maximum":1000000,"name":"t","minimum":0.000001}]}"#
+        ));
+        assert!(!same(
+            r#"{"tools":[{"name":"t","minimum":0.00001,"maximum":1000000}]}"#
+        ));
+        assert!(!same_result(None, &snapshot));
     }
 }

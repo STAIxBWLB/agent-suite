@@ -125,7 +125,8 @@ pub fn load(store: &Store, tool: &str, version: &Version) -> Result<Option<Snaps
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("read snapshot {}: {error}", path.display()).into()),
     };
-    serde_json::from_slice(&bytes)
+    // The file bytes are dropped once the results are held as shared text.
+    suite_shim::parse_snapshot(&bytes)
         .map(Some)
         .map_err(|error| format!("parse snapshot {}: {error}", path.display()).into())
 }
@@ -230,4 +231,40 @@ fn unique_suffix() -> u64 {
 
 pub fn recapture_command(id: &str) -> String {
     format!("asuite sync --tools {id} --apply")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot written by asuite 0.1.24 loads without a recapture, and its
+    /// repeated tool lists are held once (#162).
+    #[test]
+    fn a_0_1_24_snapshot_loads_with_shared_results() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let version = Version::new(1, 0, 0);
+        let path = snapshot_path(&store, "fixture", &version);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let list = r#"{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}"#;
+        let stdio = format!(
+            r#"{{"lazy":true,"initialize":{{"2025-03-26":{{"initialize":{{"protocolVersion":"2025-03-26"}},"tools_list":{list}}},"2025-06-18":{{"initialize":{{"protocolVersion":"2025-06-18"}},"tools_list":{list}}}}},"server_discover":{{"capabilities":{{}}}},"stateless_tools_list":{list},"skills_list":null,"skills_get":{{}},"resources_list":null,"resources_templates_list":null"#
+        );
+        fs::write(&path, format!(r#"{stdio},"socket":{stdio}}}}}"#)).unwrap();
+        let snapshot = load(&store, "fixture", &version).unwrap().unwrap();
+        let socket = snapshot.socket.as_deref().unwrap();
+        let first = &snapshot.initialize["2025-03-26"].tools_list;
+        assert_eq!(first.get(), list);
+        for other in [
+            &snapshot.initialize["2025-06-18"].tools_list,
+            snapshot.stateless_tools_list.as_ref().unwrap(),
+            &socket.initialize["2025-06-18"].tools_list,
+        ] {
+            assert!(first.shares(other));
+        }
+        assert_eq!(
+            snapshot.initialize["2025-06-18"].initialize.get(),
+            r#"{"protocolVersion":"2025-06-18"}"#
+        );
+    }
 }

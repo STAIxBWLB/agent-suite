@@ -1,8 +1,54 @@
 # agent-suite (`asuite`)
 
-One Rust binary that installs the agent tool family, wires it into coding hosts and runs its local MCP layer: `ahub`, `amem`, `vmem`, `vmem-ui`, `acon`, `ares`, `arev`, `adec`, `atex`, `ahwp`, `asrv`, `askill` and the `ahub-*` companions.
+`asuite` installs and manages the agent tool family and connects supported tools to coding hosts. The [catalog](catalog/v1.toml) lists the available IDs. The `ahub-*` companion plugins use their own installers.
 
-The plan of record and delivery phases are in issue #1. The initial CLI is under development in issue #2.
+## Install
+
+### Standalone bootstrap
+
+Download the `.tar.gz` and matching `.sha256` from the [latest release](https://github.com/STAIxBWLB/agent-suite/releases/latest) into an empty directory. Pick the same tag and target for both files. Use `aarch64` for Arm64 or `x86_64` for Intel/AMD, followed by `-apple-darwin` on macOS or `-unknown-linux-gnu` on Linux.
+
+Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place.
+
+```sh
+(
+  set -eu
+  set -- asuite-v*.tar.gz
+  [ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+  stem=${1%.tar.gz}
+  shasum -a 256 -c "$stem.sha256" || exit 1
+  tar -xzf "$1" asuite
+  mkdir -p "$HOME/.local/bin"
+  dest="$HOME/.local/bin/asuite"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "Check the existing $dest before installing" >&2
+    exit 1
+  fi
+  install -m 755 asuite "$dest"
+  export PATH="$HOME/.local/bin:$PATH"
+  asuite version
+)
+```
+
+Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, run `export PATH="$HOME/.local/bin:$PATH"`.
+
+### Install with asuite
+
+If `asuite version` already works, skip the bootstrap. Choose a tool ID from `asuite list`. For example, to install the review CLI with Bun 1.4.4 or later on PATH, run
+
+```sh
+asuite list
+asuite install arev --dry-run
+asuite install arev
+command -v arev
+arev --help
+```
+
+Run `asuite update arev` for subsequent updates. To manage the Suite package itself from an existing installation, preview `asuite install asuite --dry-run`, then run `asuite install asuite` and check `asuite list`. Suite preserves unrelated executables. Check `command -v asuite` before relying on a change of version.
+
+For a standalone review CLI instead, run `bun add -g @staix/agent-review` and `arev --help`. Use one package manager for each command. Other standalone packages and releases are listed in their own READMEs.
+
+Installing a command and registering it with a host are separate steps. For example, `asuite sync --tools arev --hosts codex` previews registration. Add `--apply` only after reviewing the changes. See [Host sync](#host-sync) for ownership and undo.
 
 ## Commands
 

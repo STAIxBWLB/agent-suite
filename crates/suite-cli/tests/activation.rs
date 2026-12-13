@@ -2,6 +2,8 @@
 mod claude_amem;
 #[path = "activation/doctor_update.rs"]
 mod doctor_update;
+#[path = "activation/offline_release.rs"]
+mod offline_release;
 
 use semver::Version;
 use serde_json::{Value, json};

@@ -23,7 +23,10 @@ while [ "$1" != --output ]; do shift; done
 name=${3##*/}
 case "$name" in
   *.tar.gz) cp "$HOME/archive" "$2" ;;
-  *.sha256) printf '%s  %s.tar.gz\n' "$(cat "$HOME/digest")" "${name%.sha256}" > "$2" ;;
+  *.sha256)
+    digest=$(cat "$HOME/digest") || exit 22
+    printf '%s  %s.tar.gz\n' "$digest" "${name%.sha256}" > "$2"
+    ;;
   *) exit 22 ;;
 esac
 "#,
@@ -122,6 +125,11 @@ fn offline_release_refusals() {
             assert_active(&f, id);
             assert_eq!(fs::read_to_string(&host).unwrap(), before);
         };
+        fs::remove_file(f.home.join("archive")).unwrap();
+        refuse("download ");
+        archive(&f, id, json!({"version":"2.0.0"}));
+        fs::remove_file(f.home.join("digest")).unwrap();
+        refuse("download ");
         archive(&f, "other", json!({"version":"2.0.0"}));
         refuse(&format!("archive has no binary {id}"));
         archive(&f, id, json!({"version":"2.0.0"}));

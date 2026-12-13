@@ -1,0 +1,91 @@
+//! #165 T1: a test catalog resolves the four pending release tools, and the
+//! production catalog exposes none of them until a producer release is verified.
+
+use suite_catalog::catalog::{Catalog, DEFAULT_CATALOG, Kind};
+
+/// (tool id, producer repository, binary) from the #165 design table.
+const PENDING: [(&str, &str, &str); 4] = [
+    ("ajob", "STAIxBWLB/agent-jobs", "ajob"),
+    ("achan", "STAIxBWLB/agent-channels", "achan"),
+    ("atask", "STAIxBWLB/agent-tasks", "atask"),
+    ("abot", "STAIxBWLB/agent-bots", "abot"),
+];
+
+fn entry(id: &str, source: &str, binary: &str) -> String {
+    format!(
+        "[[tools]]\nid = \"{id}\"\nkind = \"release\"\nsource = \"{source}\"\nbinaries = [\"{binary}\"]\n\n"
+    )
+}
+
+fn test_catalog() -> String {
+    let mut text = String::from("version = 1\n\n");
+    for (id, source, binary) in PENDING {
+        text.push_str(&entry(id, source, binary));
+    }
+    text
+}
+
+#[test]
+fn test_catalog_resolves_four_release_tools() {
+    let catalog = Catalog::parse(&test_catalog()).expect("test catalog parses");
+    assert_eq!(catalog.tools.len(), PENDING.len());
+    for (id, source, binary) in PENDING {
+        let tool = catalog.get(id).unwrap_or_else(|| panic!("{id} resolves"));
+        assert_eq!(tool.kind, Kind::Release, "{id} kind");
+        assert_eq!(tool.source, source, "{id} source");
+        assert_eq!(tool.binaries, [binary], "{id} binaries");
+        assert!(tool.pin.is_none(), "{id} carries no placeholder pin");
+        assert!(tool.mcp.is_none() && tool.console_plugin.is_none() && tool.skills.is_empty());
+    }
+}
+
+#[test]
+fn production_catalog_exposes_no_unready_entry() {
+    let catalog = Catalog::parse(DEFAULT_CATALOG).expect("production catalog parses");
+    for (id, _, binary) in PENDING {
+        assert!(
+            catalog.get(id).is_none(),
+            "{id} must stay out of catalog/v1.toml"
+        );
+        assert!(
+            catalog
+                .tools
+                .iter()
+                .all(|tool| !tool.binaries.iter().any(|b| b == binary)),
+            "binary {binary} must not be claimed in catalog/v1.toml"
+        );
+    }
+}
+
+#[test]
+fn invalid_release_entries_fail_at_parse() {
+    let base = test_catalog();
+    let cases = [
+        ("source without owner", entry("abad", "agent-bad", "abad")),
+        (
+            "duplicate binary",
+            entry("ajob2", "STAIxBWLB/agent-jobs2", "ajob"),
+        ),
+        (
+            "duplicate id",
+            entry("ajob", "STAIxBWLB/agent-jobs", "ajob3"),
+        ),
+        (
+            "reserved binary",
+            entry("abad", "STAIxBWLB/agent-bad", "asuite"),
+        ),
+        (
+            "unknown field",
+            entry("abad", "STAIxBWLB/agent-bad", "abad") + "targets = [\"x\"]\n",
+        ),
+    ];
+    for (name, extra) in cases {
+        let text = format!("{base}{extra}");
+        assert!(Catalog::parse(&text).is_err(), "{name} must be refused");
+    }
+    let wrong_version = base.replacen("version = 1", "version = 2", 1);
+    assert!(
+        Catalog::parse(&wrong_version).is_err(),
+        "catalog version 2 must be refused"
+    );
+}

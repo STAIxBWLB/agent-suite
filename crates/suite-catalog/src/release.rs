@@ -68,29 +68,39 @@ pub fn prepare<'a>(
     }
     store.prepare_install(tool, version, |directory| {
         let assets = tempfile::tempdir_in(directory.parent().ok_or("missing staging parent")?)?;
-        let archive_stem = format!("{}-v{version}-{}", tool.id, target()?);
-        let archive_name = format!("{archive_stem}.tar.gz");
+        let (archive_name, checksum_name) = asset_names(&tool.id, version, target()?);
         let archive = assets.path().join(&archive_name);
-        let checksum = assets.path().join(format!("{archive_stem}.sha256"));
+        let checksum = assets.path().join(&checksum_name);
         let base = format!(
             "https://github.com/{}/releases/download/v{version}",
             tool.source
         );
         download(&format!("{base}/{archive_name}"), &archive)?;
-        download(&format!("{base}/{archive_stem}.sha256"), &checksum)?;
+        download(&format!("{base}/{checksum_name}"), &checksum)?;
         let digest = read_checksum(&checksum, &archive_name)?;
         stage(directory, tool, &archive, &digest)
     })
 }
 
 fn target() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    target_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Release target triple for an OS and architecture pair.
+fn target_for(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         (os, architecture) => Err(format!("unsupported release target {os}/{architecture}").into()),
     }
+}
+
+/// Archive and checksum asset names for a tool release on a target.
+fn asset_names(id: &str, version: &Version, target: &str) -> (String, String) {
+    let stem = format!("{id}-v{version}-{target}");
+    (format!("{stem}.tar.gz"), format!("{stem}.sha256"))
 }
 
 fn curl() -> Command {
@@ -223,6 +233,68 @@ mod tests {
         store::{Store, verify_tree},
     };
     use flate2::{Compression, write::GzEncoder};
+
+    const SUPPORTED: [(&str, &str); 4] = [
+        ("macos", "aarch64"),
+        ("macos", "x86_64"),
+        ("linux", "aarch64"),
+        ("linux", "x86_64"),
+    ];
+
+    #[test]
+    fn asset_names_for_sixteen_tool_target_pairs() {
+        let version = Version::new(0, 1, 0);
+        let expected_targets = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+        ];
+        let mut seen = BTreeSet::new();
+        for id in ["ajob", "achan", "atask", "abot"] {
+            for ((os, arch), expected) in SUPPORTED.into_iter().zip(expected_targets) {
+                let target = target_for(os, arch).unwrap();
+                assert_eq!(target, expected, "{os}/{arch}");
+                let (archive, checksum) = asset_names(id, &version, target);
+                assert_eq!(archive, format!("{id}-v0.1.0-{expected}.tar.gz"));
+                assert_eq!(checksum, format!("{id}-v0.1.0-{expected}.sha256"));
+                assert!(seen.insert(archive.clone()), "duplicate asset {archive}");
+
+                // The checksum file must name exactly the selected archive.
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join(&checksum);
+                let digest = "a".repeat(64);
+                fs::write(&file, format!("{digest}  {archive}\n")).unwrap();
+                assert_eq!(read_checksum(&file, &archive).unwrap(), digest);
+                for other in SUPPORTED.iter().filter(|pair| **pair != (os, arch)) {
+                    let (wrong, _) =
+                        asset_names(id, &version, target_for(other.0, other.1).unwrap());
+                    fs::write(&file, format!("{digest}  {wrong}\n")).unwrap();
+                    assert!(
+                        read_checksum(&file, &archive).is_err(),
+                        "{wrong} accepted for {archive}"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen.len(), 16);
+    }
+
+    #[test]
+    fn unsupported_os_arch_pairs_are_refused() {
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+            ("linux", "arm"),
+            ("linux", "x86"),
+            ("macos", "powerpc"),
+            ("freebsd", "x86_64"),
+            ("", ""),
+        ] {
+            let error = target_for(os, arch).unwrap_err().to_string();
+            assert_eq!(error, format!("unsupported release target {os}/{arch}"));
+        }
+    }
 
     #[test]
     fn archive_checksum_mismatch_leaves_no_version() {

@@ -1,8 +1,91 @@
 # agent-suite (`asuite`)
 
-One Rust binary that installs the agent tool family, wires it into coding hosts and runs its local MCP layer: `ahub`, `amem`, `vmem`, `vmem-ui`, `acon`, `ares`, `arev`, `adec`, `atex`, `ahwp`, `asrv`, `askill` and the `ahub-*` companions.
+`asuite` installs and manages the agent tool family and connects supported tools to coding hosts. The [catalog](catalog/v1.toml) lists the available IDs. The `ahub-*` companion plugins use their own installers.
 
-The plan of record and delivery phases are in issue #1. The initial CLI is under development in issue #2.
+## Install
+
+### Standalone bootstrap
+
+Download the `.tar.gz` and matching `.sha256` from the [latest release](https://github.com/STAIxBWLB/agent-suite/releases/latest) into an empty directory. Pick the same tag and target for both files. Use `aarch64` for Arm64 or `x86_64` for Intel/AMD, followed by `-apple-darwin` on macOS or `-unknown-linux-gnu` on Linux.
+
+Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place.
+
+```sh
+sh <<'SH'
+  set -eu
+  set -- asuite-v*.tar.gz
+  if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "Download exactly one asuite-v*.tar.gz archive and its .sha256 file into this directory" >&2
+    exit 1
+  fi
+  stem=${1%.tar.gz}
+  shasum -a 256 -c "$stem.sha256" || exit 1
+  tar -xzf "$1" asuite
+  mkdir -p "$HOME/.local/bin"
+  dest="$HOME/.local/bin/asuite"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "Check the existing $dest before installing" >&2
+    exit 1
+  fi
+  install -m 755 asuite "$dest"
+  export PATH="$HOME/.local/bin:$PATH"
+  asuite version
+SH
+```
+
+Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, run `export PATH="$HOME/.local/bin:$PATH"`.
+
+### Install with asuite
+
+If `asuite version` already works, skip the bootstrap. Choose a tool ID from `asuite list`. For example, to install the review CLI with Bun 1.4.4 or later on PATH, run
+
+```sh
+asuite list
+asuite install arev --dry-run
+asuite install arev
+command -v arev
+arev --help
+```
+
+Run `asuite update arev` for subsequent updates.
+
+For a standalone review CLI instead, run `bun add -g @staix/agent-review` and `arev --help`. Use one package manager for each command. Other standalone packages and releases are listed in their own READMEs.
+
+Installing a command and registering it with a host are separate steps. For example, `asuite sync --tools arev --hosts codex` previews registration. Add `--apply` only after reviewing the changes. See [Host sync](#host-sync) for ownership and undo.
+
+### Switch the standalone bootstrap to Suite management
+
+An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.
+
+Preview `asuite install asuite --dry-run` first. If the preview holds a newer version, keep the current executable and check the release before continuing. The following example backs up the standalone file, uses it to create a managed launcher, and restores the file if no launcher appears.
+
+```sh
+sh <<'SH'
+set -eu
+cli="$HOME/.local/bin/asuite"
+if [ -L "$cli" ] || [ ! -f "$cli" ] || [ ! -x "$cli" ]; then
+  echo "Expected a standalone executable at $cli. Check command -v asuite and the installer that owns it." >&2
+  exit 1
+fi
+backup=$(mktemp -d "$HOME/.local/bin/asuite-backup.XXXXXXXX")
+echo "Keeping the original at $backup/asuite"
+mv "$cli" "$backup/asuite"
+if ! "$backup/asuite" install asuite || [ ! -L "$cli" ] || [ ! -x "$cli" ]; then
+  if [ ! -e "$cli" ] && [ ! -L "$cli" ]; then
+    mv "$backup/asuite" "$cli"
+    echo "No launcher was created. Restored the standalone executable at $cli." >&2
+    rmdir "$backup"
+  else
+    echo "Install failed or the launcher is unusable. Inspect $cli and $backup/asuite before retrying." >&2
+  fi
+  exit 1
+fi
+SH
+```
+
+If interrupted, wait for the installer to stop. If `$HOME/.local/bin/asuite` is still absent (including any symlink), use the exact backup file path printed above in `mv -n "/path/to/asuite-backup.XXXXXXXX/asuite" "$HOME/.local/bin/asuite"`. If the destination exists, inspect it and keep the backup.
+
+Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI version must match the active `asuite` version. If it differs, check your PATH and the saved backup before continuing.
 
 ## Commands
 

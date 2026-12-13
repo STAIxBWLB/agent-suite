@@ -11,10 +11,13 @@ Download the `.tar.gz` and matching `.sha256` from the [latest release](https://
 Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place.
 
 ```sh
-(
+sh <<'SH'
   set -eu
   set -- asuite-v*.tar.gz
-  [ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+  if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "Download exactly one asuite-v*.tar.gz archive and its .sha256 file into this directory" >&2
+    exit 1
+  fi
   stem=${1%.tar.gz}
   shasum -a 256 -c "$stem.sha256" || exit 1
   tar -xzf "$1" asuite
@@ -27,7 +30,7 @@ Run this in that directory with `shasum` available. It stops on a checksum failu
   install -m 755 asuite "$dest"
   export PATH="$HOME/.local/bin:$PATH"
   asuite version
-)
+SH
 ```
 
 Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, run `export PATH="$HOME/.local/bin:$PATH"`.
@@ -44,11 +47,40 @@ command -v arev
 arev --help
 ```
 
-Run `asuite update arev` for subsequent updates. To manage the Suite package itself from an existing installation, preview `asuite install asuite --dry-run`, then run `asuite install asuite` and check `asuite list`. Suite preserves unrelated executables. Check `command -v asuite` before relying on a change of version.
+Run `asuite update arev` for subsequent updates.
 
 For a standalone review CLI instead, run `bun add -g @staix/agent-review` and `arev --help`. Use one package manager for each command. Other standalone packages and releases are listed in their own READMEs.
 
 Installing a command and registering it with a host are separate steps. For example, `asuite sync --tools arev --hosts codex` previews registration. Add `--apply` only after reviewing the changes. See [Host sync](#host-sync) for ownership and undo.
+
+### Switch the standalone bootstrap to Suite management
+
+An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.
+
+Preview `asuite install asuite --dry-run` first. The following example moves the bootstrap to a new backup directory, uses it to create the managed launcher, and restores the bootstrap if installation fails without creating a launcher.
+
+```sh
+sh <<'SH'
+set -eu
+cli="$HOME/.local/bin/asuite"
+if [ -L "$cli" ] || [ ! -f "$cli" ] || [ ! -x "$cli" ]; then
+  echo "Expected a standalone executable at $cli. Check command -v asuite and the installer that owns it." >&2
+  exit 1
+fi
+backup=$(mktemp -d "$HOME/.local/bin/asuite-backup.XXXXXXXX")
+echo "Keeping the original at $backup/asuite"
+mv "$cli" "$backup/asuite"
+if ! "$backup/asuite" install asuite; then
+  if [ ! -e "$cli" ] && [ ! -L "$cli" ]; then
+    mv "$backup/asuite" "$cli"
+  fi
+  echo "Install failed. Check the launcher and backup before retrying." >&2
+  exit 1
+fi
+SH
+```
+
+Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI version must match the active `asuite` version. If it differs, check your PATH and the saved backup before continuing.
 
 ## Commands
 

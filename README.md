@@ -73,12 +73,17 @@ mv "$cli" "$backup/asuite"
 if ! "$backup/asuite" install asuite || [ ! -L "$cli" ] || [ ! -x "$cli" ]; then
   if [ ! -e "$cli" ] && [ ! -L "$cli" ]; then
     mv "$backup/asuite" "$cli"
+    echo "No launcher was created. Restored the standalone executable at $cli." >&2
+    rmdir "$backup"
+  else
+    echo "Install failed or the launcher is unusable. Inspect $cli and $backup/asuite before retrying." >&2
   fi
-  echo "Install failed or no executable launcher was created. Check the active version, launcher and backup before retrying." >&2
   exit 1
 fi
 SH
 ```
+
+If interrupted, wait for the installer to stop. If `$HOME/.local/bin/asuite` is still absent (including any symlink), use the exact backup file path printed above in `mv -n "/path/to/asuite-backup.XXXXXXXX/asuite" "$HOME/.local/bin/asuite"`. If the destination exists, inspect it and keep the backup.
 
 Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI version must match the active `asuite` version. If it differs, check your PATH and the saved backup before continuing.
 

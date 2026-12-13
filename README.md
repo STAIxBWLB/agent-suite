@@ -57,7 +57,7 @@ Installing a command and registering it with a host are separate steps. For exam
 
 An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.
 
-Preview `asuite install asuite --dry-run` first. The following example moves the bootstrap to a new backup directory, uses it to create the managed launcher, and restores the bootstrap if installation fails without creating a launcher.
+Preview `asuite install asuite --dry-run` first. If the preview holds a newer version, keep the current executable and check the release before continuing. The following example backs up the standalone file, uses it to create a managed launcher, and restores the file if no launcher appears.
 
 ```sh
 sh <<'SH'
@@ -70,11 +70,11 @@ fi
 backup=$(mktemp -d "$HOME/.local/bin/asuite-backup.XXXXXXXX")
 echo "Keeping the original at $backup/asuite"
 mv "$cli" "$backup/asuite"
-if ! "$backup/asuite" install asuite; then
+if ! "$backup/asuite" install asuite || [ ! -L "$cli" ] || [ ! -x "$cli" ]; then
   if [ ! -e "$cli" ] && [ ! -L "$cli" ]; then
     mv "$backup/asuite" "$cli"
   fi
-  echo "Install failed. Check the launcher and backup before retrying." >&2
+  echo "Install failed or no executable launcher was created. Check the active version, launcher and backup before retrying." >&2
   exit 1
 fi
 SH

@@ -347,8 +347,19 @@ fn alean_foreign_link_and_released_plugin_launcher() {
     }
     let preview = f.run(&["sync", "--tools", "alean"]);
     assert!(preview.status.success());
+    let preview = String::from_utf8_lossy(&preview.stdout);
+    assert!(preview.contains("Skipping the alean instruction block"));
     assert!(
-        String::from_utf8_lossy(&preview.stdout).contains("Skipping the alean instruction block")
+        !preview.lines().any(|line| line.trim() == "block:claude"),
+        "{preview}"
+    );
+    assert_eq!(
+        preview
+            .lines()
+            .filter(|line| line.trim() == "claude")
+            .count(),
+        1,
+        "{preview}"
     );
     assert_eq!(fs::read_to_string(&host).unwrap(), "{}");
     assert!(!f.home.join(".claude/settings.json").exists());

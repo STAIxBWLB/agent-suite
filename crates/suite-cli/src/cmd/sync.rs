@@ -949,15 +949,20 @@ fn config_label(action: &Action, home: Option<&Path>) -> Option<String> {
 }
 
 fn host_of(target: &str) -> &str {
-    target.strip_prefix("skill:").unwrap_or(target)
+    target
+        .strip_prefix("skill:")
+        .or_else(|| target.strip_prefix("block:"))
+        .unwrap_or(target)
 }
 
-/// Rows within a host: MCP entries, then skills, then console manifests.
+/// Sort MCP entries, skills, instruction blocks and console manifests within each host.
 fn kind_of(target: &str) -> (u8, &'static str) {
     if target.starts_with("skill:") {
         (1, "skill")
+    } else if target.starts_with("block:") {
+        (2, "block")
     } else if target == "console" {
-        (2, "console")
+        (3, "console")
     } else {
         (0, "mcp")
     }
@@ -1619,6 +1624,12 @@ mod tests {
         assert_eq!(shell_quote("/tmp/work-1/a_b.c"), "/tmp/work-1/a_b.c");
         assert_eq!(shell_quote("/tmp/my work"), "'/tmp/my work'");
         assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
+
+    #[test]
+    fn instruction_blocks_belong_to_their_host() {
+        assert_eq!(super::host_of("block:claude"), "claude");
+        assert_eq!(super::kind_of("block:claude").1, "block");
     }
 
     #[test]

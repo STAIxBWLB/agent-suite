@@ -95,7 +95,7 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite update` | Update selected tools or all active tools. |
 | `asuite rollback` | Activate a tool's previous version. |
 | `asuite list [--local] [--json]` | Inspect installed and active versions, live processes, and compatibility. Use `--local` to skip all registry and release lookups. |
-| `asuite gc` | Remove inactive versions after checking running processes. |
+| `asuite gc [--dry-run [--estimate-size]] [--json]` | Remove inactive versions after checking running processes, or preview candidates and optionally estimate their logical size. |
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite mcp-shim` | Run a version-bound MCP session on stdio. |
@@ -211,6 +211,10 @@ Set `AGENT_SUITE_HOME` to choose the store directory. It defaults to `$AGENTHUB_
 Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
 
 Implicit installs and updates select the newest registry or release version at or above the catalog minimum. If lookup fails, the report names the minimum used as a fallback. Implicit operations keep newer active versions. Set `--version` on install to select an exact version, including a version below the minimum. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
+
+Use `asuite gc --dry-run` to list removal candidates without deleting anything. Add `--estimate-size` to count logical bytes in regular files, including install receipts. Only this option adds a size scan, and it requires `--dry-run`. The scan skips symlinks. It counts hard links once per candidate and once across all candidates, so the total can be smaller than the sum of the rows. Sparse files and links to files retained elsewhere make actual disk savings uncertain.
+
+With `--dry-run --estimate-size --json`, `size_estimate.logical_bytes` gives the total and `size_estimate.candidates` lists each tool's `id`, `version` and `logical_bytes`. If a scan fails, that candidate includes an `error` and both its size and the total are `unknown` (`null` in JSON). Other candidates keep their estimates.
 
 ## Host sync
 

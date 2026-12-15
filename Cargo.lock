@@ -2114,6 +2114,7 @@ dependencies = [
  "flate2",
  "jsonschema",
  "libc",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

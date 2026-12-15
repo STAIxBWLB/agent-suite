@@ -1,3 +1,5 @@
+mod size;
+
 use crate::{
     Result, activate,
     process::{self, Inspection, VersionRoot},
@@ -5,9 +7,10 @@ use crate::{
 };
 use semver::Version;
 use serde::Serialize;
+pub use size::{CandidateSize, SizeEstimate};
 use std::{collections::BTreeMap, fs};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct VersionRef {
     pub id: String,
     pub version: Version,
@@ -30,10 +33,19 @@ pub struct GcReport {
     pub kept: Vec<KeptVersion>,
     pub removed: Vec<VersionRef>,
     pub would_remove: Vec<VersionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_estimate: Option<SizeEstimate>,
 }
 
 pub fn collect(store: &Store, dry_run: bool) -> Result<GcReport> {
     collect_with(store, dry_run, process::inspect_roots)
+}
+
+/// Measure only the candidates from a successful, non-deleting GC preview.
+pub fn preview_with_sizes(store: &Store) -> Result<GcReport> {
+    let mut report = collect(store, true)?;
+    report.size_estimate = Some(size::measure(store, &report.would_remove));
+    Ok(report)
 }
 
 fn collect_with(
@@ -75,6 +87,7 @@ fn collect_with(
         kept: Vec::new(),
         removed: Vec::new(),
         would_remove: Vec::new(),
+        size_estimate: None,
     };
     for root in &roots {
         let (current, previous) = &pointers[root.id.as_str()];

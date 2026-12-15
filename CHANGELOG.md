@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `asuite gc --dry-run --estimate-size` to report logical bytes per removal candidate and in total. The scan skips symlinks and counts hard links once. In JSON, `size_estimate` uses `null` for unknown sizes. Actual disk savings can differ.
+
 - Add `asuite status --read-only` and `asuite doctor --read-only` to report pending secrets recovery without creating a lock file or replaying a write. Both commands still attempt recovery by default.
 
 - Add `asuite list --local` to inspect installed versions, running processes and compatibility without registry or release lookups. Each row shows `latest unknown`. With `--json`, `latest` and `target` are `null`, and `held` and `registry_fallback` are `false`.

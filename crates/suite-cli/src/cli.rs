@@ -4,6 +4,8 @@ mod adopt;
 mod blocks;
 #[path = "cmd/doctor.rs"]
 mod doctor;
+#[path = "cmd/gc.rs"]
+mod gc;
 #[path = "cmd/govern.rs"]
 mod govern;
 mod home;
@@ -40,7 +42,7 @@ use suite_catalog::{
     activate::{self, Activation},
     catalog::{Catalog, Kind, Tool},
     compat::{Compatibility, State},
-    gc, npm,
+    npm,
     process::LiveProcess,
     release,
     store::Store,
@@ -101,7 +103,7 @@ enum Command {
         local: bool,
     },
     /// Remove inactive versions after checking running processes.
-    Gc(Options),
+    Gc(gc::Options),
     /// Preview, apply, or undo host integration.
     Sync(sync::Options),
     /// Print instruction blocks shipped by active tools.
@@ -301,7 +303,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         }
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json, local } => list::run(&context, json, local),
-        Command::Gc(options) => gc_command(&context, options),
+        Command::Gc(options) => gc::run(&context, options),
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
         Command::McpShim { tool } => mcp_shim::run(&context.store, &context.catalog, &tool, None),
@@ -836,68 +838,6 @@ fn show_registry_fallback(report: &mut Report, id: &str, minimum: &Version, caus
         &format!("{id}: registry lookup failed ({cause}); using catalog minimum {minimum}"),
         Some(Role::Hint),
     );
-}
-
-fn gc_command(context: &Context, options: Options) -> Result<()> {
-    let variables = sync::environment();
-    let home = sync::canonical_home(&variables)?;
-    let hub = sync::hub_home(&home, &variables)?;
-    suite_supervisor::adopt::check_gc_location(&context.store, &hub).map_err(|error| {
-        format!("Cannot verify the hub release directory boundary for gc: {error}")
-    })?;
-    let result = gc::collect(&context.store, options.dry_run)?;
-    if options.json {
-        return write_json(&result);
-    }
-    let (mut report, color) = report();
-    report.note(
-        &format!("Inspected UID {}", result.inspected_uid),
-        Some(Role::Hint),
-    );
-    for pid in &result.permission_denied_pids {
-        report.bullet(
-            MarkerName::Warn,
-            &format!("Skipped PID {pid}: permission denied"),
-            false,
-        );
-    }
-    let (label, versions) = if options.dry_run {
-        ("Would remove", &result.would_remove)
-    } else {
-        ("Removed", &result.removed)
-    };
-    report.section(label, Some(&versions.len().to_string()));
-    for version in versions {
-        report.note(
-            &format!("{} {}", version.id, version.version),
-            Some(Role::Value),
-        );
-    }
-    if !result.kept.is_empty() {
-        report.section("Kept", Some(&result.kept.len().to_string()));
-        for entry in &result.kept {
-            let mut reasons = Vec::new();
-            if entry.current {
-                reasons.push("current".into());
-            }
-            if entry.previous {
-                reasons.push("previous".into());
-            }
-            for pid in &entry.pids {
-                reasons.push(format!("PID {pid}"));
-            }
-            report.note(
-                &format!(
-                    "{} {} ({})",
-                    entry.version.id,
-                    entry.version.version,
-                    reasons.join(", ")
-                ),
-                Some(Role::Hint),
-            );
-        }
-    }
-    print_report(&report, color)
 }
 
 fn show_inspection_warning(report: &mut Report, warning: Option<&str>) {

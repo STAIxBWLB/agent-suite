@@ -213,6 +213,19 @@ impl Store {
             )
             .into());
         }
+        if staged.archive_sha256.is_some()
+            && let Some(block) = staged
+                .manifest
+                .as_ref()
+                .and_then(|m| m.instruction_block.as_ref())
+            && !directory.path().join(block).is_file()
+        {
+            return Err(format!(
+                "{} {version} archive is missing instructionBlock {block}",
+                tool.id
+            )
+            .into());
+        }
         let receipt = InstallReceipt {
             source: tool.source.clone(),
             version: version.clone(),

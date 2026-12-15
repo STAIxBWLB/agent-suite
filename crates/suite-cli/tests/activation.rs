@@ -1,3 +1,5 @@
+#[path = "activation/alean.rs"]
+mod alean;
 #[path = "activation/claude_amem.rs"]
 mod claude_amem;
 #[path = "activation/doctor_update.rs"]

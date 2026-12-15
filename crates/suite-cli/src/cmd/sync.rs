@@ -204,6 +204,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     } else if hosts.contains("launchers") {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
     }
+    let mut actions = Vec::new();
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
     for &id in &tools {
@@ -219,6 +220,18 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             undo_servers.insert(id, server);
         }
         let manifest = context.store.read_receipt(id, version)?.manifest;
+        if id == "alean"
+            && hosts.contains("claude")
+            && !options.undo
+            && manifest
+                .as_ref()
+                .is_some_and(|m| m.instruction_block.is_some())
+        {
+            actions.push(Action::new("block:claude", id).skipped(
+                "plugin-block-unverified",
+                "Skipping the alean instruction block because the Claude plugin may already supply it at session start.".into(),
+            ));
+        }
         if let Some(mcp) = manifest
             .as_ref()
             .and_then(|manifest| manifest.mcp.as_ref())
@@ -253,7 +266,6 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         BTreeMap::new()
     };
     let shim = context.store.home().join("bin/asuite");
-    let mut actions = Vec::new();
     let mut ordered_placements: Vec<_> = placements.iter().collect();
     if options.undo {
         ordered_placements.reverse();

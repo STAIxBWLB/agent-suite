@@ -111,3 +111,11 @@ id = "askill"
 kind = "npm"
 source = "@staix/agent-skills"
 binaries = ["askill"]
+
+[[tools]]
+id = "alean"
+kind = "release"
+source = "STAIxBWLB/agent-lean"
+pin = "0.5.0"
+binaries = ["alean"]
+include_in_all = false

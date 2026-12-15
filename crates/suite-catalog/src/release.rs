@@ -66,17 +66,33 @@ pub fn prepare<'a>(
     if tool.kind != Kind::Release {
         return Err(format!("{} is not a release tool", tool.id).into());
     }
+    prepare_for_target(store, tool, version, target()?, download)
+}
+
+fn prepare_for_target<'a>(
+    store: &'a Store,
+    tool: &'a Tool,
+    version: &'a Version,
+    target: &str,
+    fetch: impl Fn(&str, &Path) -> Result<()>,
+) -> Result<PreparedInstall<'a>> {
     store.prepare_install(tool, version, |directory| {
         let assets = tempfile::tempdir_in(directory.parent().ok_or("missing staging parent")?)?;
-        let (archive_name, checksum_name) = asset_names(&tool.id, version, target()?);
+        let (archive_name, checksum_name) = asset_names(&tool.id, version, target);
         let archive = assets.path().join(&archive_name);
         let checksum = assets.path().join(&checksum_name);
         let base = format!(
             "https://github.com/{}/releases/download/v{version}",
             tool.source
         );
-        download(&format!("{base}/{archive_name}"), &archive)?;
-        download(&format!("{base}/{checksum_name}"), &checksum)?;
+        for (name, path) in [(&archive_name, &archive), (&checksum_name, &checksum)] {
+            fetch(&format!("{base}/{name}"), path).map_err(|error| {
+                format!(
+                    "{} {version} release asset unavailable for {target}: {error}",
+                    tool.id
+                )
+            })?;
+        }
         let digest = read_checksum(&checksum, &archive_name)?;
         stage(directory, tool, &archive, &digest)
     })
@@ -240,6 +256,47 @@ mod tests {
         ("linux", "aarch64"),
         ("linux", "x86_64"),
     ];
+
+    #[test]
+    fn alean_release_assets_match_the_published_checksums() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/agent-lean-v0.5.0");
+        let version = Version::new(0, 5, 0);
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("linux", "aarch64"),
+            ("linux", "x86_64"),
+        ] {
+            let target = target_for(os, arch).unwrap();
+            let (archive, checksum) = asset_names("alean", &version, target);
+            read_checksum(&fixtures.join(checksum), &archive).unwrap();
+        }
+    }
+
+    #[test]
+    fn unavailable_alean_target_does_not_fall_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("suite"));
+        let catalog = Catalog::parse(
+            r#"version = 1
+[[tools]]
+id = "alean"
+source = "STAIxBWLB/agent-lean"
+kind = "release"
+binaries = ["alean"]
+"#,
+        )
+        .unwrap();
+        let version = Version::new(0, 5, 0);
+        let tool = catalog.get("alean").unwrap();
+        let target = target_for("macos", "x86_64").unwrap();
+        let failed = prepare_for_target(&store, tool, &version, target, |url, _| {
+            assert_eq!(url, "https://github.com/STAIxBWLB/agent-lean/releases/download/v0.5.0/alean-v0.5.0-x86_64-apple-darwin.tar.gz");
+            Err("download failed".into())
+        }).err().unwrap().to_string();
+        assert!(failed.contains("alean 0.5.0 release asset unavailable for x86_64-apple-darwin"));
+        assert!(!store.version_dir("alean", &version).exists());
+    }
 
     #[test]
     fn asset_names_for_sixteen_tool_target_pairs() {

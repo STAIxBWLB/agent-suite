@@ -8,6 +8,8 @@
 
 - Add `asuite list --local` to inspect installed versions, running processes and compatibility without registry or release lookups. Each row shows `latest unknown`. With `--json`, `latest` and `target` are `null`, and `held` and `registry_fallback` are `false`.
 
+- Add `asuite install alean` for macOS arm64 and Linux x64 and arm64. Bulk installs skip alean. Existing PATH links require explicit adoption, and Claude sync skips the plugin's instruction block.
+
 - Raise the adec minimum to 0.4.0. Providers configured with `sha256` need `adec calibrate --confirm` to refit after upgrade. Older adec versions reject `adapterSha256` in `config.json` on downgrade.
 
 - Keep collecting Claude and Codex usage when transcripts contain unrelated record types or a Codex thread references a missing rollout. `asuite govern status` reports ignored record counts and missing rollouts. Malformed usage records still fail the whole source pass.

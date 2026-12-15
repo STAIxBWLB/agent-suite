@@ -53,6 +53,33 @@ For a standalone review CLI instead, run `bun add -g @staix/agent-review` and `a
 
 Installing a command and registering it with a host are separate steps. For example, `asuite sync --tools arev --hosts codex` previews registration. Add `--apply` only after reviewing the changes. See [Host sync](#host-sync) for ownership and undo.
 
+### Install alean on request
+
+The bundled catalog skips `alean` in `asuite install --all`. Catalog overrides can set `include_in_all` per tool. Omitted values default to `true`. The first supported [agent-lean release](https://github.com/STAIxBWLB/agent-lean/releases/tag/v0.5.0) is 0.5.0 for macOS arm64 and Linux x64 or arm64. There is no macOS x64 archive for that release.
+
+```sh
+asuite install alean --version 0.5.0 --dry-run
+asuite install alean
+asuite list --local
+command -v alean
+alean version
+```
+
+Without `--version`, Suite selects the latest release at or above 0.5.0. Run `asuite update alean` for upgrades. An unqualified `asuite update` includes alean once active. Preview `asuite rollback alean --dry-run` and run `asuite rollback alean` to switch new invocations to the previous installed version. Running commands keep their original version.
+
+An existing standalone symlink in `~/.local/bin/alean` stays in place. Compare the PATH version above with the Suite launcher and any standalone binary before switching.
+
+```sh
+suite=${AGENT_SUITE_HOME:-${AGENTHUB_HOME:-$HOME/.agenthub}/suite}
+"$suite/bin/alean" version
+standalone=${XDG_DATA_HOME:-$HOME/.local/share}/alean/bin/alean
+if [ -x "$standalone" ]; then "$standalone" version; fi
+```
+
+To take over that symlink, use the exact command printed by the install, for example `asuite install alean --version 0.5.0 --adopt`. This leaves the standalone data directory and optional engine untouched. Suite does not download the engine or enable a service, MCP server or hook.
+
+The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. Keep plugin migration on hold if the versions differ. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
+
 ### Switch the standalone bootstrap to Suite management
 
 An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.

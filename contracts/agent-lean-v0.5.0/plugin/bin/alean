@@ -1,0 +1,225 @@
+#!/bin/sh
+
+# Launch the installed alean without ever executing one from the repository being
+# inspected or recursing through another copy of this launcher.
+
+# The shell drops newlines at the end of what a command prints. An x printed after
+# them keeps them, here and below, so that the path checked is the path that is run.
+physical_parent() (
+  given=$1
+  case $given in
+    */*) directory=${given%/*}; basename=${given##*/}; [ -n "$directory" ] || directory=/ ;;
+    *) directory=.; basename=$given ;;
+  esac
+  case $directory in /*) ;; *) directory=$PWD/$directory ;; esac
+  CDPATH= cd -P "$directory" 2>/dev/null || exit 1
+  parent=$(pwd -P && printf x) || exit 1
+  parent=${parent%?x}
+  if [ "$parent" = / ]; then
+    printf '/%s\n' "$basename"
+  else
+    printf '%s/%s\n' "$parent" "$basename"
+  fi
+)
+
+# Follows an absolute path one name at a time, as the system does when it runs the
+# file. Fails when the path or any link on it passes through the repository, which
+# could point the link elsewhere before the file is run.
+resolve_file() (
+  rest=$1
+  physical=
+  links=0
+  while [ -n "$rest" ]; do
+    rest=${rest#/}
+    name=${rest%%/*}
+    case $rest in */*) rest=/${rest#*/} ;; *) rest= ;; esac
+    [ "${physical:-/}" -ef "$repo_root" ] && exit 1
+    case $name in
+      '' | .) continue ;;
+      ..) physical=${physical%/*}; continue ;;
+    esac
+    if [ ! -L "$physical/$name" ]; then
+      [ -e "$physical/$name" ] || exit 1
+      physical=$physical/$name
+      continue
+    fi
+    links=$((links + 1))
+    [ "$links" -le 40 ] || exit 1
+    # The system's own readlink, whatever PATH holds.
+    target=$(command -p readlink -n "$physical/$name" 2>/dev/null && printf x) || exit 1
+    target=${target%x}
+    case $target in
+      /*) physical='' rest=$target$rest ;;
+      *) rest=/$target$rest ;;
+    esac
+  done
+  # A link can differ for each process that reads it, as /proc/self does.
+  [ "$physical" -ef "$1" ] || exit 1
+  printf '%s\n' "$physical"
+)
+
+find_repo_root() (
+  directory=$(pwd -P 2>/dev/null && printf x) || exit 1
+  directory=${directory%?x}
+  while :; do
+    if [ -e "$directory/.git" ] || [ -L "$directory/.git" ]; then
+      printf '%s/.\n' "$directory"
+      exit 0
+    fi
+    [ "$directory" != / ] || exit 1
+    directory=${directory%/*}
+    [ -n "$directory" ] || directory=/
+  done
+)
+
+# Prints the checked path by its own name and not by that of the file it links to:
+# a binary that serves several commands picks one by the name it is run as.
+usable_binary() (
+  candidate=$1
+  [ -f "$candidate" ] && [ -x "$candidate" ] || exit 1
+  given=$(physical_parent "$candidate") || exit 1
+  resolved=$(resolve_file "$candidate") || exit 1
+
+  given_dir=${given%/*}
+  resolved_dir=${resolved%/*}
+  [ "$given_dir" -ef "$launcher_dir" ] && exit 1
+  [ "$resolved_dir" -ef "$launcher_dir" ] && exit 1
+  printf '%s\n' "$given"
+)
+
+case $0 in
+  */*) script_path=$0 ;;
+  *) script_path=$(command -v "$0" 2>/dev/null || printf '%s\n' "$0") ;;
+esac
+case $script_path in /*) ;; *) script_path=$PWD/$script_path ;; esac
+repo_root=
+# The directory first, in this shell: a walk by name cannot follow /proc/self,
+# which names another process by the time it is read.
+launcher_file=$(physical_parent "$script_path" 2>/dev/null || printf '%s\n' "$script_path")
+launcher_file=$(resolve_file "$launcher_file" 2>/dev/null || printf '%s\n' "$launcher_file")
+launcher_dir=${launcher_file%/*}
+plugin_dir=${launcher_dir%/*}
+repo_root=$(find_repo_root 2>/dev/null || :)
+
+binary=
+if [ "${ALEAN_LAUNCHER_ACTIVE+x}" != x ]; then
+  case ${XDG_DATA_HOME:-} in
+    /*) data_home=$XDG_DATA_HOME ;;
+    *)
+      case ${HOME:-} in
+        /*) data_home=$HOME/.local/share ;;
+        *) data_home= ;;
+      esac
+      ;;
+  esac
+  if [ -n "$data_home" ]; then
+    binary=$(usable_binary "$data_home/alean/bin/alean" 2>/dev/null || :)
+  fi
+
+  if [ -z "$binary" ]; then
+    path_list=${PATH:-}
+    while :; do
+      case $path_list in
+        *:*) path_entry=${path_list%%:*}; path_list=${path_list#*:}; more=yes ;;
+        *) path_entry=$path_list; more=no ;;
+      esac
+      case $path_entry in
+        /*) binary=$(usable_binary "$path_entry/alean" 2>/dev/null || :) ;;
+        *) binary= ;;
+      esac
+      [ -z "$binary" ] || break
+      [ "$more" = yes ] || break
+    done
+  fi
+fi
+
+# The install command, pasted into a shell: the path in single quotes, each one in it as '\''.
+install_command() {
+  quoted='' rest=$plugin_dir/install.sh
+  while :; do
+    case $rest in
+      *\'*) quoted=$quoted${rest%%\'*}"'\\''"; rest=${rest#*\'} ;;
+      *) break ;;
+    esac
+  done
+  install_command="sh '$quoted$rest'"
+}
+
+# Sets $replaced: $1 with every $2 in it replaced by $3.
+replace_all() {
+  replaced='' rest=$1
+  while :; do
+    case $rest in
+      *"$2"*) replaced=$replaced${rest%%"$2"*}$3; rest=${rest#*"$2"} ;;
+      *) break ;;
+    esac
+  done
+  replaced=$replaced$rest
+}
+
+# Sets $notice to a JSON member "systemMessage" when the binary and this plugin differ in
+# version, else to nothing. One process: `alean version`. Nothing is fetched.
+version_notice() {
+  notice=
+  manifest=$plugin_dir/.claude-plugin/plugin.json
+  [ -f "$manifest" ] && [ -r "$manifest" ] || return 0
+  plugin_version=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+      *'"version"'*)
+        line=${line#*'"version"'}
+        line=${line#*'"'}
+        plugin_version=${line%%'"'*}
+        break
+        ;;
+    esac
+  done <"$manifest"
+  binary_version=$("$binary" version 2>/dev/null) || return 0
+  case $binary_version in
+    "alean "*) binary_version=${binary_version#alean } ;;
+    *) return 0 ;;
+  esac
+  [ -n "$plugin_version" ] && [ "$binary_version" != "$plugin_version" ] || return 0
+  install_command
+  text="alean $binary_version is installed, but the alean plugin is version $plugin_version. To install alean $plugin_version, run: $install_command"
+  # shellcheck disable=SC1003 # a backslash, not an escaped quote
+  replace_all "$text" '\' '\\'
+  replace_all "$replaced" '"' '\"'
+  replace_all "$replaced" '
+' '\n'
+  replace_all "$replaced" '	' '\t'
+  case $replaced in *[[:cntrl:]]*) return 0 ;; esac
+  notice="\"systemMessage\":\"$replaced\""
+}
+
+if [ -z "$binary" ]; then
+  if [ "${1:-}" = hook ]; then
+    if [ "${2:-}" = session-start ]; then
+      printf '%s\n' '{"systemMessage":"alean is not installed. Ask for `alean version` to be run; it prints the install command."}'
+    fi
+    exit 0
+  fi
+  install_command
+  printf 'alean is not installed. Run: %s\n' "$install_command" >&2
+  exit 3
+fi
+
+export ALEAN_LAUNCHER_ACTIVE=1
+if [ "${1:-}" = hook ]; then
+  if output=$("$binary" "$@" 2>/dev/null); then
+    # At session start only, a notice when the binary and this plugin differ in version,
+    # added to the one-line answer. Equal versions leave the answer as it is.
+    notice=
+    [ "${2:-}" != session-start ] || version_notice
+    if [ -n "$notice" ]; then
+      case $output in
+        '') output="{$notice}" ;;
+        '{'*'}') output="${output%?},$notice}" ;;
+      esac
+    fi
+    [ -z "$output" ] || printf '%s\n' "$output"
+  fi
+  exit 0
+fi
+
+exec "$binary" "$@"

@@ -30,7 +30,7 @@ impl Paths {
     }
 }
 
-pub(super) fn run(context: &Context, json: bool) -> Result<()> {
+pub(super) fn run(context: &Context, json: bool, read_only: bool) -> Result<()> {
     let paths = Paths::new()?;
     let status = suite_supervisor::status::status(
         &context.store,
@@ -39,9 +39,7 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         &paths.hub,
     )?;
     // Status reports the store; it does not fail because of it.
-    let secrets = suite_secrets::Secrets::new(context.store.home())
-        .and_then(|secrets| secrets.doctor())
-        .map_err(|error| error.to_string());
+    let secrets = doctor::secrets_health(context, read_only).map_err(|error| error.to_string());
     if json {
         let mut value = serde_json::to_value(&status)?;
         value["secrets"] = match &secrets {
@@ -52,6 +50,9 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
             }),
             Err(error) => serde_json::json!({ "error": error }),
         };
+        if read_only && let Ok(health) = &secrets {
+            value["secrets"]["pending_recovery"] = health.pending_recovery().into();
+        }
         return write_json(&value);
     }
     let (mut human, color) = report();
@@ -102,6 +103,12 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
                 ),
                 Some(Role::Value),
             );
+            if health.pending_recovery() {
+                human.note(
+                    "Secrets recovery pending. Run asuite secrets doctor to attempt recovery.",
+                    Some(Role::Value),
+                );
+            }
             if health.recovered {
                 human.note("Completed a pending secrets write.", Some(Role::Value));
             }

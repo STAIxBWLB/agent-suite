@@ -4,7 +4,16 @@ use staix_cli_output::Role;
 use suite_catalog::Result;
 use suite_supervisor::Finding;
 
-pub(super) fn run(context: &Context, json: bool) -> Result<()> {
+pub(super) fn secrets_health(context: &Context, read_only: bool) -> Result<suite_secrets::Health> {
+    let secrets = suite_secrets::Secrets::new(context.store.home())?;
+    if read_only {
+        secrets.doctor_read_only()
+    } else {
+        secrets.doctor()
+    }
+}
+
+pub(super) fn run(context: &Context, json: bool, read_only: bool) -> Result<()> {
     let paths = Paths::new()?;
     let result = suite_supervisor::doctor::doctor(
         &context.store,
@@ -12,10 +21,13 @@ pub(super) fn run(context: &Context, json: bool) -> Result<()> {
         &paths.environment(),
         &paths.hub,
     )?;
-    let secrets = suite_secrets::Secrets::new(context.store.home())?.doctor()?;
+    let secrets = secrets_health(context, read_only)?;
     if json {
         let mut value = serde_json::to_value(&result)?;
         value["secrets"] = serde_json::to_value(&secrets)?;
+        if read_only {
+            value["secrets"]["pending_recovery"] = secrets.pending_recovery().into();
+        }
         return write_json(&value);
     }
     let (mut human, color) = report();

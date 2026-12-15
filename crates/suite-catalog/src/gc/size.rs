@@ -2,7 +2,13 @@ use super::VersionRef;
 use crate::store::Store;
 use rustix::fs::{AtFlags, Dev, Dir, FileType, Mode, OFlags, open, openat, statat};
 use serde::Serialize;
-use std::{collections::HashSet, io};
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fmt::Display,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 #[derive(Serialize)]
 pub struct SizeEstimate {
@@ -34,7 +40,7 @@ pub(super) fn measure(store: &Store, candidates: &[VersionRef]) -> SizeEstimate 
             Err(error) => {
                 // Never present a partial sum as the size of the whole set.
                 total = None;
-                (None, Some(error.to_string()))
+                (None, Some(error))
             }
         };
         sizes.push(CandidateSize {
@@ -49,6 +55,12 @@ pub(super) fn measure(store: &Store, candidates: &[VersionRef]) -> SizeEstimate 
     }
 }
 
+fn scan_error(operation: &str, path: &Path, cause: impl Display) -> String {
+    format!(
+        "Could not {operation} {path:?} ({cause}). Check permissions and retry `asuite gc --dry-run --estimate-size`."
+    )
+}
+
 // Return this version's size and its contribution to the deduplicated total.
 // Open one component at a time so a directory replaced by a link between
 // stat and descent cannot redirect the walk.
@@ -56,44 +68,61 @@ fn version_size(
     store: &Store,
     candidate: &VersionRef,
     seen: &mut HashSet<(Dev, u64)>,
-) -> io::Result<(u64, u64)> {
+) -> Result<(u64, u64), String> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut root = open(store.home(), flags, Mode::empty())?;
+    let mut root = open(store.home(), flags, Mode::empty())
+        .map_err(|e| scan_error("open suite home", Path::new("../../.."), e))?;
     let version = candidate.version.to_string();
-    for name in ["pkgs", candidate.id.as_str(), &version] {
-        root = openat(&root, name, flags, Mode::empty())?;
+    for (name, relative) in [
+        ("pkgs", "../.."),
+        (candidate.id.as_str(), ".."),
+        (&version, "."),
+    ] {
+        root = openat(&root, name, flags, Mode::empty())
+            .map_err(|e| scan_error("open directory", Path::new(relative), e))?;
     }
 
-    let mut stack = vec![Dir::new(root)?];
+    // The relative path is for diagnostics only. All lookups use directory descriptors.
+    let mut relative = PathBuf::from(".");
+    let mut stack = vec![Dir::new(root).map_err(|e| scan_error("read directory", &relative, e))?];
     let mut local = HashSet::new();
     let mut bytes = 0_u64;
     let mut additional = 0_u64;
     while let Some(dir) = stack.last_mut() {
         let Some(entry) = dir.read() else {
             stack.pop();
+            relative.pop();
             continue;
         };
-        let entry = entry?;
+        let entry = entry.map_err(|e| scan_error("read directory", &relative, e))?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let parent = dir.fd()?;
-        let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let parent = dir
+            .fd()
+            .map_err(|e| scan_error("access directory", &relative, e))?;
+        relative.push(OsStr::from_bytes(name.to_bytes()));
+        let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| scan_error("read metadata for", &relative, e))?;
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
-                let child = openat(parent, name, flags, Mode::empty())?;
-                stack.push(Dir::new(child)?);
+                let child = openat(parent, name, flags, Mode::empty())
+                    .map_err(|e| scan_error("open directory", &relative, e))?;
+                stack
+                    .push(Dir::new(child).map_err(|e| scan_error("read directory", &relative, e))?);
+                continue;
             }
             FileType::RegularFile => {
                 // Keep memory proportional to multiply linked files.
                 let unique = stat.st_nlink == 1;
                 let key = (stat.st_dev, stat.st_ino);
                 if unique || local.insert(key) {
-                    let len = u64::try_from(stat.st_size).map_err(io::Error::other)?;
+                    let len = u64::try_from(stat.st_size)
+                        .map_err(|e| scan_error("read size of", &relative, e))?;
                     bytes = bytes
                         .checked_add(len)
-                        .ok_or_else(|| io::Error::other("size overflow"))?;
+                        .ok_or_else(|| scan_error("add size of", &relative, "size overflow"))?;
                     if unique || seen.insert(key) {
                         // A subset of the checked per-version total.
                         additional += len;
@@ -102,6 +131,7 @@ fn version_size(
             }
             _ => {}
         }
+        relative.pop();
     }
     Ok((bytes, additional))
 }
@@ -126,7 +156,7 @@ mod tests {
             })
             .collect();
         let packages = store.package_dir("fixture");
-        let blocked = packages.join("1.0.0/blocked");
+        let blocked = packages.join("1.0.0/nested/blocked");
         fs::create_dir_all(&blocked).unwrap();
         fs::write(packages.join("1.0.0/visible"), "partial").unwrap();
         fs::write(blocked.join("hidden"), "hidden").unwrap();
@@ -144,7 +174,25 @@ mod tests {
         let rows = result["candidates"].as_array().unwrap();
         for row in &rows[..3] {
             assert_eq!(row.get("logical_bytes"), Some(&serde_json::Value::Null));
-            assert!(!row["error"].as_str().unwrap().is_empty());
+            let error = row["error"].as_str().unwrap();
+            assert!(
+                error.contains("Check permissions and retry `asuite gc --dry-run --estimate-size`"),
+                "{error}"
+            );
+            assert!(!error.contains(&*temp.path().to_string_lossy()), "{error}");
+        }
+        let error = rows[0]["error"].as_str().unwrap();
+        assert!(
+            error.contains(r#"open directory "./nested/blocked""#),
+            "{error}"
+        );
+        assert!(
+            error.contains(&std::io::Error::from_raw_os_error(libc::EACCES).to_string()),
+            "{error}"
+        );
+        for row in &rows[1..3] {
+            let error = row["error"].as_str().unwrap();
+            assert!(error.contains(r#"open directory ".""#), "{error}");
         }
         assert_eq!(rows[3]["logical_bytes"], 5);
         assert!(rows[3].get("error").is_none());

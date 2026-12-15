@@ -99,9 +99,9 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite mcp-shim` | Run a version-bound MCP session on stdio. |
-| `asuite status` | Report installed and running versions and host alignment. |
+| `asuite status [--read-only]` | Report installed and running versions and host alignment. |
 | `asuite ps` | List family processes by layer, with counts, RSS and endpoints. |
-| `asuite doctor` | Diagnose store and host health and print repair commands. |
+| `asuite doctor [--read-only]` | Diagnose store and host health and print repair commands. |
 | `asuite secrets` | Store run-time credentials and pass them to commands. |
 | `asuite structure check` | Check Git-tracked file sizes and growth against the project budget. |
 | `asuite service` | Preview or apply the user service that keeps declared services running. |
@@ -224,7 +224,11 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 ## Diagnostics
 
-`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. These commands report diagnostics. While inspecting secrets, `status` and `doctor` also finish an interrupted secrets write under the store lock. Both commands report when they complete a pending secrets write. Review any suggested repair command before running it.
+`asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. By default, `status` and `doctor` attempt to finish interrupted secrets writes under the store lock and report successful recovery. Review any suggested repair command before running it.
+
+Use `asuite status --read-only` or `asuite doctor --read-only` to inspect a store without creating files, taking the secrets lock or replaying an interrupted write. Both commands report pending recovery in text. With `--json`, `secrets.pending_recovery` is `true` when the pending marker is detected and `secrets.recovered` stays `false`. While recovery is pending, the commands skip the secrets inventory to avoid mixing generations. An `entries` count of zero then means the inventory was skipped.
+
+A concurrent writer can change the store during a read-only check. The check skips the search for abandoned staging directories because it cannot distinguish them from an active write without the lock. Omit `--read-only` to keep the usual recovery behavior, or run `asuite secrets doctor` to attempt recovery directly.
 
 ## Secrets
 

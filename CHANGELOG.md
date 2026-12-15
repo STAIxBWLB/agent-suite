@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `asuite status --read-only` and `asuite doctor --read-only` to report pending secrets recovery without creating a lock file or replaying a write. Both commands still attempt recovery by default.
+
 - Add `asuite list --local` to inspect installed versions, running processes and compatibility without registry or release lookups. Each row shows `latest unknown`. With `--json`, `latest` and `target` are `null`, and `held` and `registry_fallback` are `false`.
 
 - Raise the adec minimum to 0.4.0. Providers configured with `sha256` need `adec calibrate --confirm` to refit after upgrade. Older adec versions reject `adapterSha256` in `config.json` on downgrade.

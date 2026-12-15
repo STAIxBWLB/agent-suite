@@ -7,6 +7,7 @@
 pub mod bundle;
 mod credit;
 pub use credit::{Credit, Provider, SetMetadata};
+mod doctor;
 pub mod dotenv;
 pub mod import;
 mod transaction;
@@ -380,95 +381,13 @@ impl Secrets {
         Ok(change)
     }
 
-    /// Modes, symlinks, index drift, expiry and unclassifiable files.
-    pub fn doctor(&self) -> Result<Health> {
-        let mut findings = Vec::new();
-        // A refused root must never be traversed, including for leftovers.
-        if let Err(finding) = inspect_private(&self.root, true, self.quarantine_parent())
-            && finding.code != "missing"
-        {
-            return Ok(Health {
-                entries: 0,
-                recovered: false,
-                findings: vec![finding],
-            });
-        }
-        for name in ["store", "prev"] {
-            if let Err(finding) =
-                inspect_private(&self.root.join(name), true, self.quarantine_parent())
-                && finding.code != "missing"
-            {
-                findings.push(finding);
-            }
-        }
-        if !findings.is_empty() {
-            self.report_generation_leftovers(None, &mut findings)?;
-            return Ok(Health {
-                entries: 0,
-                recovered: false,
-                findings,
-            });
-        }
-        let (lock, recovered) = match self.read_lock_with_recovery() {
-            Ok(lock) => lock,
-            Err(error) if transaction::pending(self)? => {
-                let pending = self.root.join(transaction::PENDING);
-                findings.push(Finding {
-                    code: "secrets-recovery",
-                    subject: pending.display().to_string(),
-                    detail: format!("cannot recover the pending secrets write: {error}"),
-                    repair: format!(
-                        "ls -ld -- {} {}  # restore the reported staging or permissions, then rerun asuite secrets doctor",
-                        shell_quote(&pending),
-                        shell_quote(&pending.join("intent.json"))
-                    ),
-                });
-                self.report_generation_leftovers(None, &mut findings)?;
-                return Ok(Health {
-                    entries: 0,
-                    recovered: false,
-                    findings,
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        for name in ["index.toml", "prev.toml"] {
-            if let Err(finding) = self.inspect_tree(&self.root.join(name)) {
-                findings.push(finding);
-            }
-        }
-        let indexes_safe = findings.is_empty();
-        let inventory = (|| -> Result<_> {
-            self.report_generation_leftovers(lock.as_ref(), &mut findings)?;
-            if !indexes_safe {
-                return Ok(None);
-            }
-            Ok(Some((self.read_index("index.toml")?, self.walk_store()?)))
-        })();
-        let (index, (files, unsafe_entries)) = match inventory {
-            Ok(Some(inventory)) => inventory,
-            Ok(None) => {
-                return Ok(Health {
-                    entries: 0,
-                    recovered,
-                    findings,
-                });
-            }
-            Err(error) if recovered => {
-                findings.push(Finding {
-                    code: "secrets-unreadable",
-                    subject: self.root.display().to_string(),
-                    detail: error.to_string(),
-                    repair: "asuite secrets doctor".into(),
-                });
-                return Ok(Health {
-                    entries: 0,
-                    recovered,
-                    findings,
-                });
-            }
-            Err(error) => return Err(error),
-        };
+    fn inventory_health(
+        &self,
+        index: Index,
+        (files, unsafe_entries): Walk,
+        mut findings: Vec<Finding>,
+        recovered: bool,
+    ) -> Health {
         // An entry below a directory that was not read is not known to be missing.
         let unread = unsafe_entries
             .iter()
@@ -547,11 +466,11 @@ impl Secrets {
                 });
             }
         }
-        Ok(Health {
+        Health {
             entries: index.len(),
             recovered,
             findings,
-        })
+        }
     }
 
     fn report_generation_leftovers(

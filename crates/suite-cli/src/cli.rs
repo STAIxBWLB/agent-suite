@@ -115,6 +115,9 @@ enum Command {
     Status {
         #[arg(long)]
         json: bool,
+        /// Report pending secrets writes without locking or recovering the store.
+        #[arg(long)]
+        read_only: bool,
     },
     /// List family processes by layer.
     Ps {
@@ -125,6 +128,9 @@ enum Command {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Report pending secrets writes without locking or recovering the store.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Store run-time credentials and pass them to commands.
     Secrets {
@@ -299,9 +305,9 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
         Command::McpShim { tool } => mcp_shim::run(&context.store, &context.catalog, &tool, None),
-        Command::Status { json } => status::run(&context, json),
+        Command::Status { json, read_only } => status::run(&context, json, read_only),
         Command::Ps { json } => ps::run(&context, json),
-        Command::Doctor { json } => doctor::run(&context, json),
+        Command::Doctor { json, read_only } => doctor::run(&context, json, read_only),
         Command::Secrets { command } => secrets::run(context.store.home(), command),
         Command::Service { command } => service::run(&context, command),
         Command::Adopt { apply, json } => adopt::run(&context, apply, json),

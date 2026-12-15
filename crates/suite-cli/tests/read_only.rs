@@ -8,7 +8,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use suite_catalog::store::file_digest;
 use tempfile::TempDir;
@@ -240,8 +240,10 @@ fn read_only_does_not_wait_for_the_secrets_lock() {
     f.seed();
     let lock = File::open(f.secrets.join(".lock")).unwrap();
     lock.lock().unwrap();
-    // Bound a regression that waits for a shared or exclusive lock.
+    // The holder's timeout only prevents a deadlock on regression. All eight
+    // invocations must finish well before it releases the lock.
     let (tx, rx) = mpsc::channel();
+    let started = Instant::now();
     let holder = thread::spawn(move || {
         let result = rx.recv_timeout(Duration::from_secs(20));
         drop(lock);
@@ -250,8 +252,14 @@ fn read_only_does_not_wait_for_the_secrets_lock() {
     f.check(false, 1, None);
     f.interrupted();
     f.check(true, 0, None);
-    tx.send(()).unwrap();
-    holder.join().unwrap().unwrap();
+    let elapsed = started.elapsed();
+    let _ = tx.send(());
+    let released = holder.join().unwrap();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "read-only diagnostics took {elapsed:?} with the secrets lock held"
+    );
+    released.expect("holder released the secrets lock before the checks finished");
 }
 
 #[test]

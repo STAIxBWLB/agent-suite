@@ -7,6 +7,8 @@ mod doctor;
 #[path = "cmd/govern.rs"]
 mod govern;
 mod home;
+#[path = "cmd/list.rs"]
+mod list;
 #[path = "cmd/mcp_shim.rs"]
 mod mcp_shim;
 #[path = "cmd/ps.rs"]
@@ -37,9 +39,9 @@ use suite_catalog::{
     Result,
     activate::{self, Activation},
     catalog::{Catalog, Kind, Tool},
-    compat::{self, Compatibility, State},
+    compat::{Compatibility, State},
     gc, npm,
-    process::{self, LiveProcess},
+    process::LiveProcess,
     release,
     store::Store,
 };
@@ -94,6 +96,9 @@ enum Command {
     List {
         #[arg(long)]
         json: bool,
+        /// Skip registry and release lookups and leave remote versions unknown.
+        #[arg(long)]
+        local: bool,
     },
     /// Remove inactive versions after checking running processes.
     Gc(Options),
@@ -289,7 +294,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
             install(&context, selected, None, false, true, options)
         }
         Command::Rollback { id, options } => rollback(&context, &id, options),
-        Command::List { json } => list(&context, json),
+        Command::List { json, local } => list::run(&context, json, local),
         Command::Gc(options) => gc_command(&context, options),
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
@@ -662,132 +667,6 @@ fn rollback(context: &Context, id: &str, options: Options) -> Result<()> {
         false,
         options.json,
     )
-}
-
-#[derive(Serialize)]
-struct ToolState {
-    id: String,
-    installed: Vec<Version>,
-    current: Option<Version>,
-    previous: Option<Version>,
-    latest: Option<Version>,
-    target: Option<Version>,
-    registry_fallback: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    registry_fallback_cause: Option<String>,
-    pin: Option<Version>,
-    held: bool,
-    live_processes: Vec<LiveProcess>,
-}
-
-#[derive(Serialize)]
-struct Status {
-    tools: Vec<ToolState>,
-    compatibility: Vec<Compatibility>,
-    inspection_warning: Option<String>,
-}
-
-fn list(context: &Context, json: bool) -> Result<()> {
-    let selected = activate::current_versions(&context.store)?;
-    let compatibility = compat::evaluate(&context.store, &context.catalog, &selected)?;
-    let (live, inspection_warning) = match process::inspect(&context.store) {
-        Ok(live) => (live, None),
-        Err(error) => (process::leases(&context.store)?, Some(error.to_string())),
-    };
-    let targets = resolve_targets(
-        context,
-        context
-            .catalog
-            .tools
-            .iter()
-            .filter(|tool| selected.contains_key(&tool.id)),
-    );
-    let tools = context
-        .catalog
-        .tools
-        .iter()
-        .map(|tool| {
-            let id = tool.id.as_str();
-            let installed = activate::installed_versions(&context.store, id)?;
-            let current = selected.get(id);
-            let pin = tool.pin.as_ref();
-            let resolved = targets.get(id).and_then(|target| target.as_ref().ok());
-            let target = resolved.map(|target| &target.version).or(pin);
-            let cause = resolved.and_then(|target| target.fallback.as_ref());
-            let registry_fallback = cause.is_some();
-            let held = !registry_fallback
-                && current
-                    .zip(target)
-                    .is_some_and(|(current, target)| current.cmp_precedence(target).is_gt());
-            let latest = current.into_iter().chain(target).max().cloned();
-            Ok(ToolState {
-                id: tool.id.clone(),
-                installed,
-                current: current.cloned(),
-                previous: activate::pointer(&context.store, id, "previous")?,
-                latest,
-                target: target.cloned(),
-                registry_fallback,
-                registry_fallback_cause: cause.cloned(),
-                pin: pin.cloned(),
-                held,
-                live_processes: live
-                    .iter()
-                    .filter(|process| process.id == id)
-                    .cloned()
-                    .collect(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let status = Status {
-        tools,
-        compatibility,
-        inspection_warning,
-    };
-    if json {
-        return write_json(&status);
-    }
-    let (mut report, color) = report();
-    report.section("Tools", None);
-    for tool in &status.tools {
-        let installed = tool
-            .installed
-            .iter()
-            .map(Version::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let latest = tool
-            .latest
-            .as_ref()
-            .map_or_else(|| "unknown".into(), Version::to_string);
-        let minimum = version_text(tool.pin.as_ref());
-        let mut disposition = format!("min {minimum}");
-        if tool.held {
-            disposition.push_str(&format!(
-                "  held (target {})",
-                version_text(tool.target.as_ref())
-            ));
-        }
-        report.note(
-            &format!(
-                "{}  installed [{}]  current {}  previous {}  latest {}  {}",
-                tool.id,
-                installed,
-                version_text(tool.current.as_ref()),
-                version_text(tool.previous.as_ref()),
-                latest,
-                disposition
-            ),
-            Some(Role::Value),
-        );
-        if let (Some(cause), Some(minimum)) = (&tool.registry_fallback_cause, &tool.pin) {
-            show_registry_fallback(&mut report, &tool.id, minimum, cause);
-        }
-        show_processes(&mut report, &tool.live_processes);
-    }
-    show_compatibility(&mut report, &status.compatibility);
-    show_inspection_warning(&mut report, status.inspection_warning.as_deref());
-    print_report(&report, color)
 }
 
 fn version_text(version: Option<&Version>) -> String {

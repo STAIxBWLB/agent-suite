@@ -94,7 +94,7 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite install` | Install and activate one or more tools. |
 | `asuite update` | Update selected tools or all active tools. |
 | `asuite rollback` | Activate a tool's previous version. |
-| `asuite list` | Inspect installed and active versions, live processes, and compatibility. |
+| `asuite list [--local] [--json]` | Inspect installed and active versions, live processes, and compatibility. Use `--local` to skip all registry and release lookups. |
 | `asuite gc` | Remove inactive versions after checking running processes. |
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
@@ -109,6 +109,10 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite govern` | Show quota and credits with `status [--json]`. Summarize token use and cost with `report [--since DATE] [--format md\|json]`. Propose launch settings with `plan` and disable the governor with `off`. |
 | `asuite help` | Show usage. |
 | `asuite version` | Print the installed CLI version. |
+
+## Local inventory
+
+Run `asuite list --local` to check installed versions, current and previous selections, running versions and compatibility offline. Process inspection still runs and reports any warnings. The catalog minimum stays visible. Each row shows `latest unknown`, and `asuite list --local --json` returns `null` for both `latest` and `target`. A skipped lookup sets `held` and `registry_fallback` to `false`. Run `asuite list` to check remote versions.
 
 ## Usage governor
 
@@ -262,6 +266,20 @@ address = "127.0.0.1:4317"
 ```
 
 `{address}`, `{host}` and `{port}` in `args` are replaced from `address`. The runner starts each service from the suite home, appends its output to `<suite home>/logs/service-<name>.log`, restarts it after an exit with a backoff from 1 s doubling to 60 s (reset after 60 s of uptime), and stops the services on SIGTERM.
+
+## Local inventory benchmark
+
+Run the release CLI against isolated synthetic stores on macOS or Linux with `/usr/bin/curl` available.
+
+```sh
+CARGO_BUILD_JOBS=2 cargo test --release --locked --offline -p suite-cli --test local_inventory benchmark_local_inventory -- --ignored --nocapture --test-threads=2
+```
+
+The benchmark alternates the two JSON commands with 1 or 13 active tools. The fixture substitutes both lookup clients and uses real loopback HTTP requests. Each cold run starts with an empty fixture cache. Warm runs reuse cached versions and attempt revalidation even when the port refuses connections. This exercises the fixture cache only. It does not flush the OS cache or change Bun's per-lookup cache.
+
+Each mode gets 3 warmups and 30 measured runs per condition. The output reports attempted and failed requests, nearest-rank p50 and p95 in microseconds for wall time, process inspection and registry resolution, and maximum RSS in bytes from `wait4`. The targets are at least 30% lower local p95 and at most 10% higher peak RSS in each condition.
+
+On macOS arm64, the 240 measured local runs made zero requests. The 240 default runs attempted 1,680 requests, including 840 refused connections. Local selections, live versions, compatibility and warnings matched in every pair. Peak RSS grew by at most 0.46%, within budget in all eight conditions. Local p95 ranged from 6.86% lower to 3.33% higher, missing the latency target in all eight. Process inspection dominated the run time, with a median of 373 to 468 ms across modes and conditions. Median default lookup time was 13 to 32 ms.
 
 ## Release dry run
 

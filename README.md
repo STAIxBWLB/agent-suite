@@ -277,6 +277,8 @@ CARGO_BUILD_JOBS=2 cargo test --release --locked --offline -p suite-cli --test l
 
 The benchmark alternates the two JSON commands with 1 or 13 active tools. The fixture substitutes both lookup clients and uses real loopback HTTP requests. Each cold run starts with an empty fixture cache. Warm runs reuse cached versions and attempt revalidation even when the port refuses connections. This exercises the fixture cache only. It does not flush the OS cache or change Bun's per-lookup cache.
 
+The benchmark enables an internal diagnostic with `ASUITE_LIST_PROFILE=1`. Each `asuite list` invocation writes one line to stderr in the format `asuite-list-profile <inspection_us> <registry_us>`. The two integers measure process inspection and registry resolution in microseconds. With `--local`, the second value is `0`. The diagnostic leaves stdout unchanged.
+
 Each mode gets 3 warmups and 30 measured runs per condition. The output reports attempted and failed requests, nearest-rank p50 and p95 in microseconds for wall time, process inspection and registry resolution, and maximum RSS in bytes from `wait4`. The targets are at least 30% lower local p95 and at most 10% higher peak RSS in each condition.
 
 On macOS arm64, the 240 measured local runs made zero requests. The 240 default runs attempted 1,680 requests, including 840 refused connections. Local selections, live versions, compatibility and warnings matched in every pair. Peak RSS grew by at most 0.46%, within budget in all eight conditions. Local p95 ranged from 6.86% lower to 3.33% higher, missing the latency target in all eight. Process inspection dominated the run time, with a median of 373 to 468 ms across modes and conditions. Median default lookup time was 13 to 32 ms.

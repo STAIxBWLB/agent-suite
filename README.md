@@ -78,7 +78,7 @@ if [ -x "$standalone" ]; then "$standalone" version; fi
 
 To take over that symlink, use the exact command printed by the install, for example `asuite install alean --version 0.5.0 --adopt`. This leaves the standalone data directory and optional engine untouched. Suite does not download the engine or enable a service, MCP server or hook.
 
-The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. Keep plugin migration on hold if the versions differ. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
+The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. Keep plugin migration on hold if the versions differ. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
 
 ### Switch the standalone bootstrap to Suite management
 

@@ -204,7 +204,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     } else if hosts.contains("launchers") {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
     }
-    let mut actions = Vec::new();
+    let mut alean_block = false;
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
     for &id in &tools {
@@ -220,17 +220,10 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             undo_servers.insert(id, server);
         }
         let manifest = context.store.read_receipt(id, version)?.manifest;
-        if id == "alean"
-            && hosts.contains("claude")
-            && !options.undo
-            && manifest
+        if id == "alean" {
+            alean_block = manifest
                 .as_ref()
-                .is_some_and(|m| m.instruction_block.is_some())
-        {
-            actions.push(Action::new("block:claude", id).skipped(
-                "plugin-block-unverified",
-                "Skipping the alean instruction block because the Claude plugin may already supply it at session start.".into(),
-            ));
+                .is_some_and(|m| m.instruction_block.is_some());
         }
         if let Some(mcp) = manifest
             .as_ref()
@@ -266,6 +259,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         BTreeMap::new()
     };
     let shim = context.store.home().join("bin/asuite");
+    let mut actions = Vec::new();
     let mut ordered_placements: Vec<_> = placements.iter().collect();
     if options.undo {
         ordered_placements.reverse();
@@ -407,7 +401,15 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 }
             }
         }
-        let root_missing = root.is_some_and(|root| missing(root).unwrap_or(false));
+        let root_state = root.map(|path| missing(path));
+        let root_missing = matches!(root_state, Some(Ok(true)));
+        if host == "claude" && alean_block && !options.undo && matches!(root_state, Some(Ok(false)))
+        {
+            actions.push(Action::new("block:claude", "alean").skipped(
+                "plugin-block-unverified",
+                "Skipping the alean instruction block because the Claude plugin may already supply it at session start.".into(),
+            ));
+        }
         let owned_here = owned.as_ref().is_some_and(|scan| {
             scan.receipts.iter().any(|receipt| {
                 receipt.target.host == host
@@ -417,13 +419,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         });
         let undo_visits = options.undo && owned_here;
         let may_skip = !explicit_hosts && !undo_visits;
-        if may_skip
-            && let Some(root) = paths
-                .roots
-                .get(host)
-                .and_then(|roots| roots.current.first())
-        {
-            match missing(root) {
+        if may_skip && let (Some(root), Some(state)) = (root, root_state) {
+            match state {
                 Ok(false) => {}
                 Ok(true) => {
                     // An undo never creates a root. It names the explicit

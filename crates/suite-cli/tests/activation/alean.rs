@@ -37,6 +37,7 @@ case "$url" in
   https://github.com/*/releases/latest)
     printf '200\n%s/tag/v0.5.0\n' "${url%/latest}" ;;
   https://github.com/STAIxBWLB/agent-lean/releases/download/v*/alean-v*.tar.gz)
+    [ -f "$HOME/archive" ] || { printf 404; exit 22; }
     cp "$HOME/archive" "$dest" ;;
   https://github.com/STAIxBWLB/agent-lean/releases/download/v*/alean-v*.sha256)
     digest=$(cat "$HOME/digest") || exit 22
@@ -243,12 +244,38 @@ fn standalone(f: &Fixture) -> PathBuf {
 }
 
 #[test]
+fn alean_block_skip_requires_an_installed_claude_host() {
+    let f = fixture();
+    archive(&f, "0.5.0", Some(MANIFEST), true, false);
+    f.checked(&["install", "alean", "--version", "0.5.0", "--json"]);
+    let preview = f.checked(&["sync", "--tools", "alean", "--json"]);
+    assert_eq!(find(&preview, "claude", "*")["code"], "host-not-installed");
+    for actions in [
+        preview,
+        f.checked(&["sync", "--hosts", "claude", "--tools", "alean", "--json"]),
+    ] {
+        assert!(
+            actions.as_array().unwrap().iter().all(|row| {
+                row["target"] != "block:claude" && row["code"] != "plugin-block-unverified"
+            }),
+            "{actions}"
+        );
+    }
+    let text = f.run(&["sync", "--tools", "alean"]);
+    assert!(text.status.success());
+    assert!(!String::from_utf8_lossy(&text.stdout).contains("plugin-block-unverified"));
+    assert!(!f.home.join(".claude").exists());
+    assert!(!f.home.join(".claude.json").exists());
+}
+
+#[test]
 fn alean_foreign_link_and_released_plugin_launcher() {
     let f = fixture();
     let original = standalone(&f);
     let before = file_digest(&original).unwrap();
     let engine = original.with_file_name("ripwire");
     fs::write(&engine, "optional engine").unwrap();
+    fs::create_dir(f.home.join(".claude")).unwrap();
     let host = f.home.join(".claude.json");
     fs::write(&host, "{}").unwrap();
     let plugin = f.home.join("plugin/bin/alean");
@@ -327,6 +354,62 @@ fn alean_foreign_link_and_released_plugin_launcher() {
     assert!(!f.home.join(".claude/settings.json").exists());
     assert_eq!(file_digest(&original).unwrap(), before);
     assert_eq!(fs::read_to_string(engine).unwrap(), "optional engine");
+}
+
+#[test]
+fn alean_download_errors_distinguish_missing_assets_from_other_failures() {
+    let f = fixture();
+    fs::write(
+        f.home.parent().unwrap().join("registry-bin/curl"),
+        r#"#!/bin/sh
+set -eu
+case "$*" in *'--write-out %{http_code}'*) printf '%s' "$HTTP_STATUS" ;; esac
+echo 'sensitive-fixture-stderr' >&2
+exit "$CURL_EXIT"
+"#,
+    )
+    .unwrap();
+    for (exit, status, cause) in [
+        (22, "404", "HTTP 404"),
+        (22, "429", "HTTP 429"),
+        (22, "", "HTTP error"),
+        (5, "000", "proxy"),
+        (6, "000", "resolve the release host"),
+        (60, "000", "TLS"),
+        (23, "200", "write"),
+    ] {
+        let out = f
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("CURL_EXIT", exit.to_string())
+            .env("HTTP_STATUS", status)
+            .args(["install", "alean", "--version", "0.5.0"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(cause), "{error}");
+        assert!(error.contains(std::env::consts::ARCH), "{error}");
+        assert!(!error.contains("sensitive-fixture-stderr"));
+        if status == "404" {
+            assert!(
+                error.contains("alean 0.5.0 release asset unavailable for "),
+                "{error}"
+            );
+            assert!(error.contains("Check the release"), "{error}");
+        } else {
+            assert!(!error.contains("asset unavailable"), "{error}");
+            assert!(
+                error.contains("alean 0.5.0 download failed for "),
+                "{error}"
+            );
+            assert!(error.contains("retry"), "{error}");
+            if exit == 23 {
+                assert!(error.contains("disk space and permissions"), "{error}");
+            } else {
+                assert!(error.contains("connectivity"), "{error}");
+            }
+        }
+        assert!(!f.store.package_dir("alean").join("0.5.0").exists());
+    }
 }
 
 #[test]

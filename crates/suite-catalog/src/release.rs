@@ -33,22 +33,7 @@ pub fn latest(source: &str) -> Result<Version> {
         .split_once('\n')
         .unwrap_or_default();
     if !output.status.success() {
-        let reason = match output.status.code() {
-            Some(5) => "could not resolve the proxy".into(),
-            Some(6) => "could not resolve the release host".into(),
-            Some(7) => "could not connect to the release host".into(),
-            Some(22) => match status.parse::<u16>() {
-                Ok(code) if (400..600).contains(&code) => {
-                    format!("release lookup returned HTTP {code}")
-                }
-                _ => "release lookup returned an HTTP error".into(),
-            },
-            Some(28) => "release lookup timed out".into(),
-            Some(35 | 60) => "TLS verification or connection failed".into(),
-            Some(code) => format!("curl release lookup failed (exit {code})"),
-            None => "curl release lookup was interrupted".into(),
-        };
-        return Err(reason.into());
+        return Err(curl_failure("release lookup", output.status.code(), status).into());
     }
     let prefix = format!("https://github.com/{source}/releases/tag/v");
     let version = resolved
@@ -56,6 +41,28 @@ pub fn latest(source: &str) -> Result<Version> {
         .strip_prefix(&prefix)
         .ok_or("no versioned latest release was returned")?;
     Version::parse(version).map_err(|_| "latest release tag is not a semantic version".into())
+}
+
+fn curl_failure(operation: &str, exit: Option<i32>, status: &str) -> String {
+    match exit {
+        Some(5) => "could not resolve the proxy".into(),
+        Some(6) => "could not resolve the release host".into(),
+        Some(7) => "could not connect to the release host".into(),
+        Some(22) => match status.parse::<u16>() {
+            Ok(code) if (400..600).contains(&code) => format!("{operation} returned HTTP {code}"),
+            _ => format!("{operation} returned an HTTP error"),
+        },
+        Some(28) => format!("{operation} timed out"),
+        Some(35 | 60) => "TLS verification or connection failed".into(),
+        Some(code) => format!("curl {operation} failed (exit {code})"),
+        None => format!("curl {operation} was interrupted"),
+    }
+}
+
+enum DownloadError {
+    NotFound,
+    Write,
+    Failed(String),
 }
 
 pub fn prepare<'a>(
@@ -74,7 +81,7 @@ fn prepare_for_target<'a>(
     tool: &'a Tool,
     version: &'a Version,
     target: &str,
-    fetch: impl Fn(&str, &Path) -> Result<()>,
+    fetch: impl Fn(&str, &Path) -> std::result::Result<(), DownloadError>,
 ) -> Result<PreparedInstall<'a>> {
     store.prepare_install(tool, version, |directory| {
         let assets = tempfile::tempdir_in(directory.parent().ok_or("missing staging parent")?)?;
@@ -86,11 +93,16 @@ fn prepare_for_target<'a>(
             tool.source
         );
         for (name, path) in [(&archive_name, &archive), (&checksum_name, &checksum)] {
-            fetch(&format!("{base}/{name}"), path).map_err(|error| {
-                format!(
-                    "{} {version} release asset unavailable for {target}: {error}",
-                    tool.id
-                )
+            fetch(&format!("{base}/{name}"), path).map_err(|error| match error {
+                DownloadError::NotFound => format!(
+                    "{} {version} release asset unavailable for {target} ({name}, HTTP 404). Check the release version and published targets.", tool.id
+                ),
+                DownloadError::Write => format!(
+                    "{} {version} download failed for {target}. Could not write {name}. Check disk space and permissions, then retry.", tool.id
+                ),
+                DownloadError::Failed(reason) => format!(
+                    "{} {version} download failed for {target} ({name}, {reason}). Check connectivity and retry.", tool.id
+                ),
             })?;
         }
         let digest = read_checksum(&checksum, &archive_name)?;
@@ -137,17 +149,27 @@ fn curl() -> Command {
     command
 }
 
-fn download(url: &str, path: &Path) -> Result<()> {
-    let output = curl().arg("--output").arg(path).arg(url).output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "download {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+fn download(url: &str, path: &Path) -> std::result::Result<(), DownloadError> {
+    let output = curl()
+        .args(["--write-out", "%{http_code}", "--output"])
+        .arg(path)
+        .arg(url)
+        .output()
+        .map_err(|e| DownloadError::Failed(format!("could not run curl ({e})")))?;
+    if output.status.success() {
+        return Ok(());
     }
-    Ok(())
+    // Exit 22 also covers authentication, rate limits and server failures.
+    let status = std::str::from_utf8(&output.stdout)
+        .unwrap_or_default()
+        .trim();
+    match output.status.code() {
+        Some(22) if status == "404" => Err(DownloadError::NotFound),
+        Some(23) => Err(DownloadError::Write),
+        exit => Err(DownloadError::Failed(curl_failure(
+            "download", exit, status,
+        ))),
+    }
 }
 
 fn read_checksum(path: &Path, archive_name: &str) -> Result<String> {
@@ -292,7 +314,7 @@ binaries = ["alean"]
         let target = target_for("macos", "x86_64").unwrap();
         let failed = prepare_for_target(&store, tool, &version, target, |url, _| {
             assert_eq!(url, "https://github.com/STAIxBWLB/agent-lean/releases/download/v0.5.0/alean-v0.5.0-x86_64-apple-darwin.tar.gz");
-            Err("download failed".into())
+            Err(DownloadError::NotFound)
         }).err().unwrap().to_string();
         assert!(failed.contains("alean 0.5.0 release asset unavailable for x86_64-apple-darwin"));
         assert!(!store.version_dir("alean", &version).exists());

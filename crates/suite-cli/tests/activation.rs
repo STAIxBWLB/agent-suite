@@ -1,7 +1,11 @@
 #[path = "activation/achan.rs"]
 mod achan;
+#[path = "activation/ajob.rs"]
+mod ajob;
 #[path = "activation/alean.rs"]
 mod alean;
+#[path = "activation/binary_release.rs"]
+mod binary_release;
 #[path = "activation/claude_amem.rs"]
 mod claude_amem;
 #[path = "activation/doctor_update.rs"]

@@ -119,3 +119,11 @@ source = "STAIxBWLB/agent-lean"
 pin = "0.5.0"
 binaries = ["alean"]
 include_in_all = false
+
+[[tools]]
+id = "achan"
+kind = "release"
+source = "STAIxBWLB/agent-channels"
+pin = "0.1.0"
+binaries = ["achan"]
+include_in_all = false

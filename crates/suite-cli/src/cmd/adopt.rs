@@ -7,14 +7,14 @@ use suite_catalog::activate;
 use suite_supervisor::adopt::{self, AdoptPlan, Paths};
 
 /// Pin the suggested takeover to the version the user just installed.
-pub(super) fn alean_takeover(result: &activate::Activation) -> Option<String> {
-    let change = result.changes.iter().find(|change| change.id == "alean")?;
+pub(super) fn takeover(result: &activate::Activation, id: &str) -> Option<String> {
+    let change = result.changes.iter().find(|change| change.id == id)?;
     result
         .preserved_links
         .iter()
-        .find(|path| path.ends_with("alean") && path.is_symlink())?;
+        .find(|path| path.ends_with(id) && path.is_symlink())?;
     Some(format!(
-        "asuite install alean --version {} --adopt",
+        "asuite install {id} --version {} --adopt",
         change.current
     ))
 }

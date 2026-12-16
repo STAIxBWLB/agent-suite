@@ -314,6 +314,17 @@ mod tests {
     }
 
     #[test]
+    fn achan_release_assets_match_the_published_checksums() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/agent-channels-v0.1.0");
+        for (os, arch) in SUPPORTED {
+            let target = target_for(os, arch).unwrap();
+            let (archive, checksum) = asset_names("achan", &Version::new(0, 1, 0), target);
+            read_checksum(&fixtures.join(checksum), &archive).unwrap();
+        }
+    }
+
+    #[test]
     fn unavailable_alean_target_does_not_fall_back() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().join("suite"));

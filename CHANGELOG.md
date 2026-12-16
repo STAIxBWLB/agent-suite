@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in `asuite install achan` for macOS and Linux (GNU) on arm64 and x86_64. Version 0.1.0 installs only the binary. Bulk installs skip achan and existing PATH links stay intact unless explicitly adopted. Use `asuite update achan` to upgrade and `asuite rollback achan` to return to the previous installed version.
+
 - Add `asuite gc --dry-run --estimate-size` to report logical bytes per removal candidate and in total. The scan skips symlinks and counts hard links once. In JSON, `size_estimate` uses `null` for unknown sizes. Actual disk savings can differ.
 
 - Add `asuite status --read-only` and `asuite doctor --read-only` to report pending secrets recovery without creating a lock file or replaying a write. Both commands still attempt recovery by default.

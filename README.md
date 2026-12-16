@@ -80,6 +80,22 @@ To take over that symlink, use the exact command printed by the install, for exa
 
 The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. Keep plugin migration on hold if the versions differ. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
 
+### Install achan on request
+
+Run `asuite install achan` to install the agent-channels CLI. The bundled catalog skips it in `asuite install --all`. The [0.1.0 release](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.0) supports arm64 and x86_64 on macOS and Linux (GNU). It ships no manifest, so Suite installs only the binary. It adds no MCP server, skills, instruction block, console plugin or service.
+
+```sh
+asuite install achan --version 0.1.0 --dry-run
+asuite install achan --version 0.1.0
+asuite list --local
+command -v achan
+achan --version
+```
+
+An existing `~/.local/bin/achan` stays in place. For a standalone symlink, review its target before using the version-specific `--adopt` command printed by the installer. Suite refuses to adopt a regular file.
+
+Without `--version`, Suite selects the latest release at or above 0.1.0. Run `asuite update achan` to upgrade. Once active, achan also participates in `asuite update`. After an upgrade, preview with `asuite rollback achan --dry-run` and run `asuite rollback achan` to switch new commands to the previous installed version. Running commands keep their original version.
+
 ### Switch the standalone bootstrap to Suite management
 
 An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.

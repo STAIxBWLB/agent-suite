@@ -134,21 +134,21 @@ Without `--version`, Suite selects the latest release at or above 0.1.0. Run `as
 
 ### Install atask on request
 
-Run `asuite install atask` to install the agent-tasks CLI for use in a task workspace. The bundled catalog skips `atask` in `asuite install --all`. The [0.1.0 release](https://github.com/STAIxBWLB/agent-tasks/releases/tag/v0.1.0) supports arm64 and x86_64 on macOS and Linux (GNU).
+Run `asuite install atask` to install the agent-tasks CLI for use in a task workspace. The bundled catalog skips `atask` in `asuite install --all`. The [0.2.0 release](https://github.com/STAIxBWLB/agent-tasks/releases/tag/v0.2.0) supports arm64 and x86_64 on macOS and Linux. Linux requires glibc 2.34 or newer.
 
 ```sh
-asuite install atask --version 0.1.0 --dry-run
-asuite install atask --version 0.1.0
+asuite install atask --version 0.2.0 --dry-run
+asuite install atask --version 0.2.0
 asuite list --local
 command -v atask
 atask --version
 ```
 
-Suite reads `atask manifest --json` during installation. The [0.1.0 manifest](contracts/agent-tasks-v0.1.0/manifest.json) declares only the name and version. Installation adds no MCP entry, skill, instruction block, console plugin or service.
+Installation leaves host settings unchanged. The [0.2.0 manifest](contracts/agent-tasks-v0.2.0/manifest.json) declares a non-shared `atask mcp` server for each workspace, with 13 tools and their read-only flags. Run `asuite sync --tools atask --hosts claude,codex` to preview the MCP entries. Add `--apply` to write them. This release declares no skills, instruction block or console plugin.
 
 An existing `~/.local/bin/atask` stays in place. For a standalone symlink, check its target before running the version-specific `--adopt` command in the install report (`atask_takeover` in JSON). Suite refuses to adopt a regular file.
 
-Without `--version`, Suite selects the latest release at or above 0.1.0. Upgrade with `asuite update atask`. Once active, atask also participates in `asuite update`. Preview a rollback with `asuite rollback atask --dry-run`, then run `asuite rollback atask` to switch new invocations to the previous installed version. Running processes keep their original version.
+Without `--version`, Suite selects the latest release at or above 0.2.0. Upgrade with `asuite update atask`. Once active, atask also participates in `asuite update`. Preview a rollback with `asuite rollback atask --dry-run`, then run `asuite rollback atask` to switch new invocations to the previous installed version. Running processes keep their original version.
 
 ### Switch the standalone bootstrap to Suite management
 

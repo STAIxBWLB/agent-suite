@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add opt-in `asuite install atask` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip atask. Version 0.1.0 declares no host integrations. Upgrade with `asuite update atask` and return to the previous installed version with `asuite rollback atask`.
+- Add opt-in `asuite install atask` with a minimum of 0.2.0 for macOS and Linux (glibc 2.34 or newer) on arm64 and x86_64. Bulk installs skip atask. Installation leaves host settings unchanged. `asuite sync` previews the per-workspace MCP entry for Claude and Codex and writes it only with `--apply`. Use `asuite update atask` to upgrade and `asuite rollback atask` to return to the previous installed version.
 
 - Add opt-in `asuite install abot` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip abot. Version 0.1.0 installs only the binary and leaves MCP settings untouched. Upgrade with `asuite update abot` and return to the previous installed version with `asuite rollback abot`.
 

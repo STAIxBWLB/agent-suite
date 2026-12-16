@@ -148,6 +148,6 @@ include_in_all = false
 id = "atask"
 kind = "release"
 source = "STAIxBWLB/agent-tasks"
-pin = "0.1.0"
+pin = "0.2.0"
 binaries = ["atask"]
 include_in_all = false

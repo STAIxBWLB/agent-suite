@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in `asuite install abot` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip abot. Version 0.1.0 installs only the binary and leaves MCP settings untouched. Upgrade with `asuite update abot` and return to the previous installed version with `asuite rollback abot`.
+
 - Add opt-in `asuite install ajob` for macOS and Linux (GNU) on arm64 and x86_64. Version 0.1.0 installs only the binary and leaves jobs and schedulers untouched. Bulk installs skip ajob. Upgrade with `asuite update ajob` and return to the previous installed version with `asuite rollback ajob`.
 
 - Add opt-in `asuite install achan` for macOS and Linux (GNU) on arm64 and x86_64. Version 0.1.0 installs only the binary. Bulk installs skip achan and existing PATH links stay intact unless explicitly adopted. Use `asuite update achan` to upgrade and `asuite rollback achan` to return to the previous installed version.

@@ -1,3 +1,5 @@
+#[path = "activation/abot.rs"]
+mod abot;
 #[path = "activation/achan.rs"]
 mod achan;
 #[path = "activation/ajob.rs"]

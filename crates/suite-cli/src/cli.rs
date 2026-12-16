@@ -753,6 +753,8 @@ fn show_activation(
             activation: &'a Activation,
             #[serde(skip_serializing_if = "Option::is_none")]
             alean_takeover: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            achan_takeover: Option<String>,
             console_warnings: &'a [String],
             held: &'a [&'a Hold],
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -760,7 +762,8 @@ fn show_activation(
         }
         return write_json(&ActivationOutput {
             activation: result,
-            alean_takeover: adopt::alean_takeover(result),
+            alean_takeover: adopt::takeover(result, "alean"),
+            achan_takeover: adopt::takeover(result, "achan"),
             console_warnings,
             held: &held,
             registry_fallbacks: &notes.registry_fallbacks,
@@ -807,12 +810,14 @@ fn add_activation_report(
             false,
         );
     }
-    if let Some(command) = adopt::alean_takeover(result) {
-        report.note(
-            "To replace the existing alean PATH symlink, run",
-            Some(Role::Hint),
-        );
-        report.line(&command)?;
+    for id in ["alean", "achan"] {
+        if let Some(command) = adopt::takeover(result, id) {
+            report.note(
+                &format!("To replace the existing {id} PATH symlink, run"),
+                Some(Role::Hint),
+            );
+            report.line(&command)?;
+        }
     }
     show_compatibility(report, &result.compatibility);
     for warning in console_warnings {

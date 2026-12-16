@@ -1,10 +1,9 @@
-//! #165 T1: a test catalog resolves the four pending release tools, and the
-//! production catalog exposes none of them until a producer release is verified.
+//! #165: exercise all four synthetic releases and check each bundled registration separately.
 
 use suite_catalog::catalog::{Catalog, DEFAULT_CATALOG, Kind};
 
 /// (tool id, producer repository, binary) from the #165 design table.
-const PENDING: [(&str, &str, &str); 4] = [
+const RELEASES: [(&str, &str, &str); 4] = [
     ("ajob", "STAIxBWLB/agent-jobs", "ajob"),
     ("achan", "STAIxBWLB/agent-channels", "achan"),
     ("atask", "STAIxBWLB/agent-tasks", "atask"),
@@ -19,7 +18,7 @@ fn entry(id: &str, source: &str, binary: &str) -> String {
 
 fn test_catalog() -> String {
     let mut text = String::from("version = 1\n\n");
-    for (id, source, binary) in PENDING {
+    for (id, source, binary) in RELEASES {
         text.push_str(&entry(id, source, binary));
     }
     text
@@ -28,8 +27,8 @@ fn test_catalog() -> String {
 #[test]
 fn test_catalog_resolves_four_release_tools() {
     let catalog = Catalog::parse(&test_catalog()).expect("test catalog parses");
-    assert_eq!(catalog.tools.len(), PENDING.len());
-    for (id, source, binary) in PENDING {
+    assert_eq!(catalog.tools.len(), RELEASES.len());
+    for (id, source, binary) in RELEASES {
         let tool = catalog.get(id).unwrap_or_else(|| panic!("{id} resolves"));
         assert_eq!(tool.kind, Kind::Release, "{id} kind");
         assert_eq!(tool.source, source, "{id} source");
@@ -54,9 +53,22 @@ fn bundled_alean_is_an_opt_in_release_without_host_defaults() {
 }
 
 #[test]
+fn bundled_achan_is_an_opt_in_release_without_host_defaults() {
+    let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+    let tool = catalog.get("achan").unwrap();
+    assert_eq!(tool.kind, Kind::Release);
+    assert_eq!(tool.source, "STAIxBWLB/agent-channels");
+    assert_eq!(tool.binaries, ["achan"]);
+    assert_eq!(tool.pin, Some(semver::Version::new(0, 1, 0)));
+    assert!(!tool.include_in_all);
+    assert!(tool.instruction_block.is_none());
+    assert!(tool.skills.is_empty() && tool.mcp.is_none() && tool.console_plugin.is_none());
+}
+
+#[test]
 fn production_catalog_exposes_no_unready_entry() {
     let catalog = Catalog::parse(DEFAULT_CATALOG).expect("production catalog parses");
-    for (id, _, binary) in PENDING {
+    for (id, _, binary) in RELEASES.into_iter().filter(|(id, _, _)| *id != "achan") {
         assert!(
             catalog.get(id).is_none(),
             "{id} must stay out of catalog/v1.toml"

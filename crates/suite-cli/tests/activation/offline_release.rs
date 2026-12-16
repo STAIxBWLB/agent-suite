@@ -2,7 +2,7 @@ use super::*;
 use suite_catalog::store::file_digest;
 
 #[path = "offline_release/lifecycle.rs"]
-mod lifecycle;
+pub(super) mod lifecycle;
 
 const TOOLS: [&str; 4] = ["ajob", "achan", "atask", "abot"];
 

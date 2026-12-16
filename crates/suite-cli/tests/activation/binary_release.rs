@@ -21,6 +21,14 @@ fn assert_calls(f: &Fixture, expected: &[&[&str]]) {
 }
 
 impl BinaryRelease {
+    // The published pin and a synthetic candidate for rejection tests.
+    fn versions(&self) -> (&'static str, &'static str) {
+        match self.id {
+            "atask" => ("0.2.0", "0.2.1"),
+            _ => ("0.1.0", "0.1.1"),
+        }
+    }
+
     fn fixture(&self) -> Fixture {
         let f = Fixture::new("");
         fs::remove_file(f.store.home().join("catalog.toml")).unwrap();
@@ -82,9 +90,65 @@ esac
         f
     }
 
-    // 0.1.1 is synthetic. Both stand-ins reject the manifest probe like v0.1.0.
+    fn assert_probe(&self, f: &Fixture, version: &str) {
+        if self.id == "atask" && version == "0.2.0" {
+            let snapshot =
+                suite_catalog::snapshot::load(&f.store, self.id, &version.parse().unwrap())
+                    .unwrap()
+                    .expect("expected an MCP snapshot");
+            assert!(snapshot.socket.is_none(), "non-shared server");
+            // Snapshot capture runs the backend once per protocol and pass.
+            let log = f.home.parent().unwrap().join("invocations");
+            let calls = fs::read_to_string(&log).unwrap();
+            let captures = calls.strip_prefix("2\nmanifest\n--json\n").unwrap();
+            assert!(
+                !captures.is_empty() && captures.trim_end_matches("1\nmcp\n").is_empty(),
+                "{calls}"
+            );
+            fs::write(log, "").unwrap();
+            return;
+        }
+        // A successful manifest probe must not fall back to --help.
+        let calls = if self.id == "atask" {
+            &PROBE[..1]
+        } else {
+            PROBE
+        };
+        assert_calls(f, calls);
+    }
+
     fn archive(&self, f: &Fixture, version: &str, files: &[&str]) {
+        let manifest = match (self.id, version) {
+            ("atask", "0.1.0") => Some(atask::OLDER_MANIFEST),
+            ("atask", "0.2.0") => Some(atask::MANIFEST),
+            _ => None,
+        };
+        self.archive_with_manifest(f, version, files, manifest);
+    }
+
+    fn archive_with_manifest(
+        &self,
+        f: &Fixture,
+        version: &str,
+        files: &[&str],
+        manifest: Option<&str>,
+    ) {
         let id = self.id;
+        let probe = match manifest {
+            Some(data) => {
+                let data = data.replace('\'', "'\\''");
+                let server = offline_release::lifecycle::SERVER.replace('\'', "'\\''");
+                format!(
+                    r#"  "manifest --json") printf '%s' '{data}' ;;
+  mcp) exec python3 -I -u -c '{server}' '{data}' ;;"#
+                )
+            }
+            // Both probes list mcp on stderr and exit 2 in abot v0.1.0.
+            None if id == "abot" => {
+                r#"  --help|"manifest --json") echo 'usage: abot mcp' >&2; exit 2 ;;"#.to_owned()
+            }
+            None => format!("  --help) echo '{id} Help' ;;"),
+        };
         let dir = f.home.parent().unwrap().join("assets");
         fs::create_dir_all(dir.join("extra")).unwrap();
         fs::write(dir.join("latest"), version).unwrap();
@@ -97,11 +161,7 @@ esac
 {LOG_ARGS}
 case "$*" in
   --version) echo '{id} {version}' ;;
-  --help|"manifest --json")
-    # Both probes list mcp on stderr and exit 2 in abot v0.1.0.
-    if [ "{id}" = abot ]; then echo 'usage: abot mcp' >&2; exit 2; fi
-    [ "$1" = --help ] || exit 2
-    echo '{id} Help' ;;
+{probe}
   hold) echo '{version}'; read -r line || exit 1; echo '{version}' ;;
   *) exit 2 ;;
 esac
@@ -136,8 +196,9 @@ esac
         let selected = all["activate"].as_object().unwrap();
         assert!(selected.contains_key("asuite") && !selected.contains_key(id));
         assert_eq!(home_snapshot(f._temp.path()), before);
-        let explicit = f.checked(&["install", id, "--version", "0.1.0", "--dry-run", "--json"]);
-        assert_eq!(explicit["activate"], json!({(id):"0.1.0"}));
+        let (pin, _) = self.versions();
+        let explicit = f.checked(&["install", id, "--version", pin, "--dry-run", "--json"]);
+        assert_eq!(explicit["activate"], json!({(id):pin}));
         assert_eq!(home_snapshot(f._temp.path()), before);
     }
 
@@ -147,13 +208,18 @@ esac
         assert_eq!(out.stdout, format!("{} {version}\n", self.id).as_bytes());
     }
 
-    fn assert_binary_only(&self, f: &Fixture, version: &str, previous: Option<&str>) {
+    fn assert_active(
+        &self,
+        f: &Fixture,
+        version: &str,
+        previous: Option<&str>,
+        check_preview: fn(Option<&Manifest>, &str, &Value),
+    ) {
         let id = self.id;
         let receipt = f.store.read_receipt(id, &version.parse().unwrap()).unwrap();
         assert_eq!(receipt.source, self.source);
         assert_eq!(receipt.binaries.len(), 1);
         assert_eq!(receipt.binaries[id], Path::new(id));
-        assert!(receipt.manifest.is_none());
         let inventory = f.checked(&["list", "--local", "--json"]);
         let tool = inventory["tools"]
             .as_array()
@@ -168,18 +234,21 @@ esac
             f.store.home().join("bin").join(id)
         );
         self.assert_version(f, &f.bin(id), version);
+        let before = home_snapshot(f._temp.path());
         assert_eq!(f.checked(&["blocks", "--json"]), json!([]));
-        assert_eq!(
-            f.checked(&[
-                "sync",
-                "--tools",
-                id,
-                "--hosts",
-                "claude,codex,console",
-                "--json"
-            ]),
-            json!([])
+        let actions = f.checked(&[
+            "sync",
+            "--tools",
+            id,
+            "--hosts",
+            "claude,codex,console",
+            "--json",
+        ]);
+        assert!(
+            home_snapshot(f._temp.path()) == before,
+            "preview wrote to the fixture"
         );
+        check_preview(receipt.manifest.as_ref(), version, &actions);
         assert!(!f._temp.path().join("hub/console").exists());
         assert!(!f.store.home().join("receipts").exists());
         assert_eq!(
@@ -189,15 +258,33 @@ esac
     }
 
     pub(super) fn binary_only_lifecycle(&self) {
+        let (pin, candidate) = self.versions();
+        self.lifecycle(pin, candidate, |manifest, _, actions| {
+            assert!(manifest.is_none());
+            assert_eq!(actions, &json!([]));
+        });
+    }
+
+    pub(super) fn lifecycle(
+        &self,
+        initial: &str,
+        update: &str,
+        check_preview: fn(Option<&Manifest>, &str, &Value),
+    ) {
         let id = self.id;
         let f = self.fixture();
-        self.archive(&f, "0.1.0", &[id]);
+        self.archive(&f, initial, &[id]);
         fs::create_dir_all(f.home.join(".local/bin")).unwrap();
         let before = home_snapshot(&f.home);
-        let installed = f.checked(&["install", id, "--json"]);
-        assert_calls(&f, PROBE);
+        // Explicit selection can install the older fixture below the current minimum.
+        let installed = if initial == self.versions().0 {
+            f.checked(&["install", id, "--json"])
+        } else {
+            f.checked(&["install", id, "--version", initial, "--json"])
+        };
+        self.assert_probe(&f, initial);
         assert!(installed.get("registry_fallbacks").is_none());
-        self.assert_binary_only(&f, "0.1.0", None);
+        self.assert_active(&f, initial, None, check_preview);
         let hosts = home_snapshot(&f.home);
         let mut without_launcher = hosts.clone();
         without_launcher.remove(&Path::new(".local/bin").join(id));
@@ -212,69 +299,89 @@ esac
                 .unwrap(),
         );
         let mut output = BufReader::new(old.0.stdout.take().unwrap()).lines();
-        assert_eq!(output.next().unwrap().unwrap(), "0.1.0");
+        assert_eq!(output.next().unwrap().unwrap(), initial);
         assert_calls(&f, &[&["--version"], &["hold"]]);
-        self.archive(&f, "0.1.1", &[id]);
+        self.archive(&f, update, &[id]);
         let updated = f.checked(&["update", id, "--json"]);
-        assert_calls(&f, PROBE);
+        self.assert_probe(&f, update);
         assert!(
             updated["live_older"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({"id":id,"version":"0.1.0","pid":old.0.id()})),
+                .contains(&json!({"id":id,"version":initial,"pid":old.0.id()})),
             "{updated}"
         );
-        self.assert_binary_only(&f, "0.1.1", Some("0.1.0"));
+        self.assert_active(&f, update, Some(initial), check_preview);
         assert_eq!(home_snapshot(&f.home), hosts);
         writeln!(old.0.stdin.take().unwrap(), "done").unwrap();
-        assert_eq!(output.next().unwrap().unwrap(), "0.1.0");
+        assert_eq!(output.next().unwrap().unwrap(), initial);
         assert!(old.0.wait().unwrap().success());
 
         assert_calls(&f, &[&["--version"]]);
         f.checked(&["rollback", id, "--json"]);
         assert_calls(&f, &[]);
-        self.assert_binary_only(&f, "0.1.0", Some("0.1.1"));
+        self.assert_active(&f, initial, Some(update), check_preview);
         assert_calls(&f, &[&["--version"]]);
         assert_eq!(home_snapshot(&f.home), hosts);
     }
 
-    pub(super) fn archive_refusals(&self) {
+    fn installed_fixture(&self) -> Fixture {
         let id = self.id;
         let f = self.fixture();
-        self.archive(&f, "0.1.0", &[id]);
-        f.checked(&["install", id, "--version", "0.1.0", "--json"]);
-        assert_calls(&f, PROBE);
+        let (pin, _) = self.versions();
+        self.archive(&f, pin, &[id]);
+        f.checked(&["install", id, "--version", pin, "--json"]);
+        self.assert_probe(&f, pin);
+        f
+    }
+
+    fn assert_refused(&self, f: &Fixture, reason: &str, expected_calls: &[&[&str]]) {
+        let id = self.id;
         let home = home_snapshot(&f.home);
         let active = home_snapshot(&f.store.package_dir(id));
         let links = home_snapshot(&f.store.home().join("bin"));
-        let refuse = |reason: &str| {
-            let out = f.run(&["install", id, "--version", "0.1.1", "--json"]);
-            let error = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success() && error.contains(reason), "{error}");
-            assert_eq!(home_snapshot(&f.store.package_dir(id)), active);
-            assert!(home_snapshot(&f.store.home().join("bin")) == links);
-            assert_eq!(home_snapshot(&f.home), home);
-            assert_calls(&f, &[]);
-            self.assert_version(&f, &f.bin(id), "0.1.0");
-            assert_calls(&f, &[&["--version"]]);
-        };
-        self.archive(&f, "0.1.1", &[id]);
+        let (pin, candidate) = self.versions();
+        let out = f.run(&["install", id, "--version", candidate, "--json"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(reason), "{error}");
+        assert_eq!(home_snapshot(&f.store.package_dir(id)), active);
+        assert!(home_snapshot(&f.store.home().join("bin")) == links);
+        assert_eq!(home_snapshot(&f.home), home);
+        assert_calls(f, expected_calls);
+        self.assert_version(f, &f.bin(id), pin);
+        assert_calls(f, &[&["--version"]]);
+    }
+
+    pub(super) fn manifest_refusal(&self, manifest: &str, reason: &str) {
+        let f = self.installed_fixture();
+        let (_, candidate) = self.versions();
+        self.archive_with_manifest(&f, candidate, &[self.id], Some(manifest));
+        self.assert_refused(&f, reason, &[&["manifest", "--json"]]);
+    }
+
+    pub(super) fn archive_refusals(&self) {
+        let id = self.id;
+        let f = self.installed_fixture();
+        let refuse = |reason: &str| self.assert_refused(&f, reason, &[]);
+        let (_, candidate) = self.versions();
+        self.archive(&f, candidate, &[id]);
         fs::write(
             f.home.parent().unwrap().join("assets/digest"),
             "0".repeat(64),
         )
         .unwrap();
         refuse("archive SHA-256 mismatch");
-        self.archive(&f, "0.1.1", &[]);
+        self.archive(&f, candidate, &[]);
         refuse(&format!("archive has no binary {id}"));
-        self.archive(&f, "0.1.1", &[id, &format!("extra/{id}")]);
+        self.archive(&f, candidate, &[id, &format!("extra/{id}")]);
         refuse(&format!("archive contains duplicate binary {id}"));
     }
 
     pub(super) fn foreign_link(&self) {
         let id = self.id;
         let f = self.fixture();
-        self.archive(&f, "0.1.0", &[id]);
+        let (pin, _) = self.versions();
+        self.archive(&f, pin, &[id]);
         let standalone = f.home.join("standalone");
         fs::write(
             &standalone,
@@ -289,8 +396,8 @@ esac
         let out = f.run(&["install", id]);
         assert!(out.status.success(), "{out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
-        assert_calls(&f, PROBE);
-        let command = format!("asuite install {id} --version 0.1.0 --adopt");
+        self.assert_probe(&f, pin);
+        let command = format!("asuite install {id} --version {pin} --adopt");
         assert!(
             text.contains("kept existing") && text.contains(&command),
             "{text}"
@@ -302,11 +409,11 @@ esac
         assert_calls(&f, &[]);
         assert_eq!(home_snapshot(&f.home), home);
         self.assert_version(&f, &link, "0.0.9");
-        self.assert_version(&f, &f.store.home().join("bin").join(id), "0.1.0");
+        self.assert_version(&f, &f.store.home().join("bin").join(id), pin);
         assert_calls(&f, &[&["--version"], &["--version"]]);
-        f.checked(&["install", id, "--version", "0.1.0", "--adopt", "--json"]);
+        f.checked(&["install", id, "--version", pin, "--adopt", "--json"]);
         assert_calls(&f, &[]);
-        self.assert_version(&f, &link, "0.1.0");
+        self.assert_version(&f, &link, pin);
         self.assert_version(&f, &standalone, "0.0.9");
         assert_calls(&f, &[&["--version"], &["--version"]]);
     }
@@ -314,14 +421,15 @@ esac
     pub(super) fn regular_file_is_not_adoptable(&self) {
         let id = self.id;
         let f = self.fixture();
-        self.archive(&f, "0.1.0", &[id]);
+        let (pin, _) = self.versions();
+        self.archive(&f, pin, &[id]);
         let bin = f.bin(id);
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         fs::write(&bin, "foreign").unwrap();
         let report = f.checked(&["install", id, "--json"]);
         assert_eq!(report["preserved_links"], json!([bin]));
         assert!(report.get(format!("{id}_takeover")).is_none());
-        assert_calls(&f, PROBE);
+        self.assert_probe(&f, pin);
         assert!(!f.run(&["install", id, "--adopt"]).status.success());
         assert_calls(&f, &[]);
         assert_eq!(fs::read_to_string(bin).unwrap(), "foreign");

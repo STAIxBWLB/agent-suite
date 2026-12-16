@@ -1,5 +1,6 @@
 //! #165: exercise all four synthetic releases and check each bundled registration separately.
 
+use semver::Version;
 use suite_catalog::catalog::{Catalog, DEFAULT_CATALOG, Kind};
 
 /// (tool id, producer repository, binary) from the #165 design table.
@@ -52,13 +53,13 @@ fn bundled_alean_is_an_opt_in_release_without_host_defaults() {
     assert!(tool.skills.is_empty() && tool.mcp.is_none() && tool.console_plugin.is_none());
 }
 
-fn assert_binary_release(id: &str, source: &str) {
+fn assert_binary_release(id: &str, source: &str, pin: Version) {
     let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
     let tool = catalog.get(id).unwrap();
     assert_eq!(tool.kind, Kind::Release);
     assert_eq!(tool.source, source);
     assert_eq!(tool.binaries, [id]);
-    assert_eq!(tool.pin, Some(semver::Version::new(0, 1, 0)));
+    assert_eq!(tool.pin, Some(pin));
     assert!(!tool.include_in_all);
     assert!(tool.instruction_block.is_none());
     assert!(tool.skills.is_empty() && tool.mcp.is_none() && tool.console_plugin.is_none());
@@ -66,38 +67,22 @@ fn assert_binary_release(id: &str, source: &str) {
 
 #[test]
 fn bundled_achan_is_an_opt_in_release_without_host_defaults() {
-    assert_binary_release("achan", "STAIxBWLB/agent-channels");
+    assert_binary_release("achan", "STAIxBWLB/agent-channels", Version::new(0, 1, 0));
 }
 
 #[test]
 fn bundled_ajob_is_an_opt_in_release_without_host_defaults() {
-    assert_binary_release("ajob", "STAIxBWLB/agent-jobs");
+    assert_binary_release("ajob", "STAIxBWLB/agent-jobs", Version::new(0, 1, 0));
 }
 
 #[test]
 fn bundled_abot_is_an_opt_in_release_without_host_defaults() {
-    assert_binary_release("abot", "STAIxBWLB/agent-bots");
+    assert_binary_release("abot", "STAIxBWLB/agent-bots", Version::new(0, 1, 0));
 }
 
 #[test]
-fn production_catalog_exposes_no_unready_entry() {
-    let catalog = Catalog::parse(DEFAULT_CATALOG).expect("production catalog parses");
-    for (id, _, binary) in RELEASES
-        .into_iter()
-        .filter(|(id, _, _)| !matches!(*id, "achan" | "ajob" | "abot"))
-    {
-        assert!(
-            catalog.get(id).is_none(),
-            "{id} must stay out of catalog/v1.toml"
-        );
-        assert!(
-            catalog
-                .tools
-                .iter()
-                .all(|tool| !tool.binaries.iter().any(|b| b == binary)),
-            "binary {binary} must not be claimed in catalog/v1.toml"
-        );
-    }
+fn bundled_atask_is_an_opt_in_release_without_host_defaults() {
+    assert_binary_release("atask", "STAIxBWLB/agent-tasks", Version::new(0, 2, 0));
 }
 
 #[test]

@@ -6,6 +6,8 @@ mod achan;
 mod ajob;
 #[path = "activation/alean.rs"]
 mod alean;
+#[path = "activation/atask.rs"]
+mod atask;
 #[path = "activation/binary_release.rs"]
 mod binary_release;
 #[path = "activation/claude_amem.rs"]

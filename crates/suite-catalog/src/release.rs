@@ -313,29 +313,34 @@ mod tests {
         }
     }
 
-    fn check_v010_assets(id: &str, producer: &str) {
+    fn check_release_assets(id: &str, producer: &str, version: Version) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../contracts/{producer}-v0.1.0"));
+            .join(format!("../../contracts/{producer}-v{version}"));
         for (os, arch) in SUPPORTED {
             let target = target_for(os, arch).unwrap();
-            let (archive, checksum) = asset_names(id, &Version::new(0, 1, 0), target);
+            let (archive, checksum) = asset_names(id, &version, target);
             read_checksum(&fixtures.join(checksum), &archive).unwrap();
         }
     }
 
     #[test]
     fn achan_release_assets_match_the_published_checksums() {
-        check_v010_assets("achan", "agent-channels");
+        check_release_assets("achan", "agent-channels", Version::new(0, 1, 0));
     }
 
     #[test]
     fn ajob_release_assets_match_the_published_checksums() {
-        check_v010_assets("ajob", "agent-jobs");
+        check_release_assets("ajob", "agent-jobs", Version::new(0, 1, 0));
     }
 
     #[test]
     fn abot_release_assets_match_the_published_checksums() {
-        check_v010_assets("abot", "agent-bots");
+        check_release_assets("abot", "agent-bots", Version::new(0, 1, 0));
+    }
+
+    #[test]
+    fn atask_release_assets_match_the_published_checksums() {
+        check_release_assets("atask", "agent-tasks", Version::new(0, 2, 0));
     }
 
     #[test]

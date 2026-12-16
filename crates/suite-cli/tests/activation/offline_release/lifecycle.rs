@@ -5,7 +5,7 @@ const FOREIGN_PLUGIN: &str = r#"{"tool":"foreign","api":1,"module":"keep.js","cu
 
 // Only synthetic tool-manifest-v1 capabilities. The packaged backend reports its
 // own version and PID so a restart cannot pass as a surviving session.
-const SERVER: &str = r#"
+pub(crate) const SERVER: &str = r#"
 import json, os, sys
 manifest = json.loads(sys.argv[1])
 tools = manifest["mcp"]["tools"]

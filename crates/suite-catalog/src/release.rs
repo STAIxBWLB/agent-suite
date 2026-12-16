@@ -107,7 +107,7 @@ fn prepare_for_target<'a>(
                     "{} {version} release asset unavailable for {target} ({name}, HTTP 404). Check the release version and published targets.", tool.id
                 ),
                 DownloadError::Access(status) => format!(
-                    "{} {version} download failed for {target} ({name}, HTTP {status}). The request was rate-limited or unauthorized. Wait and retry, or authenticate with a GitHub token.", tool.id
+                    "{} {version} download failed for {target} ({name}, HTTP {status}). The release host refused or rate-limited the request. Wait and retry later.", tool.id
                 ),
                 DownloadError::Write => format!(
                     "{} {version} download failed for {target}. Could not write {name}. Check disk space and permissions, then retry.", tool.id

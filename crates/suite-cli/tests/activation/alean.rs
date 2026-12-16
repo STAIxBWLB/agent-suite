@@ -423,11 +423,11 @@ exit "$CURL_EXIT"
             if exit == 23 {
                 assert!(error.contains("disk space and permissions"), "{error}");
             } else if matches!(status, "401" | "403" | "429") {
-                assert!(error.contains("rate-limited or unauthorized"), "{error}");
                 assert!(
-                    error.contains("Wait") && error.contains("GitHub token"),
+                    error.contains("The release host refused or rate-limited the request. Wait and retry later."),
                     "{error}"
                 );
+                assert!(!error.contains("token"), "{error}");
                 assert!(!error.contains("connectivity"), "{error}");
             } else {
                 assert!(error.contains("connectivity"), "{error}");

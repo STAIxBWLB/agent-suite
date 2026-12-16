@@ -375,18 +375,25 @@ fn alean_download_errors_distinguish_missing_assets_from_other_failures() {
         r#"#!/bin/sh
 set -eu
 case "$*" in *'--write-out %{http_code}'*) printf '%s' "$HTTP_STATUS" ;; esac
-echo 'sensitive-fixture-stderr' >&2
+case "$CURL_EXIT" in
+  56) echo 'connection reset by peer' >&2 ;;
+  *) echo 'sensitive-fixture-stderr' >&2 ;;
+esac
 exit "$CURL_EXIT"
 "#,
     )
     .unwrap();
     for (exit, status, cause) in [
         (22, "404", "HTTP 404"),
+        (22, "401", "HTTP 401"),
+        (22, "403", "HTTP 403"),
         (22, "429", "HTTP 429"),
+        (22, "500", "HTTP 500"),
         (22, "", "HTTP error"),
         (5, "000", "proxy"),
         (6, "000", "resolve the release host"),
         (60, "000", "TLS"),
+        (56, "000", "connection reset by peer"),
         (23, "200", "write"),
     ] {
         let out = f
@@ -415,6 +422,13 @@ exit "$CURL_EXIT"
             assert!(error.contains("retry"), "{error}");
             if exit == 23 {
                 assert!(error.contains("disk space and permissions"), "{error}");
+            } else if matches!(status, "401" | "403" | "429") {
+                assert!(error.contains("rate-limited or unauthorized"), "{error}");
+                assert!(
+                    error.contains("Wait") && error.contains("GitHub token"),
+                    "{error}"
+                );
+                assert!(!error.contains("connectivity"), "{error}");
             } else {
                 assert!(error.contains("connectivity"), "{error}");
             }

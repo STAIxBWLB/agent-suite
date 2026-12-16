@@ -33,7 +33,7 @@ pub fn latest(source: &str) -> Result<Version> {
         .split_once('\n')
         .unwrap_or_default();
     if !output.status.success() {
-        return Err(curl_failure("release lookup", output.status.code(), status).into());
+        return Err(curl_failure("release lookup", output.status.code(), status, &[]).into());
     }
     let prefix = format!("https://github.com/{source}/releases/tag/v");
     let version = resolved
@@ -43,7 +43,7 @@ pub fn latest(source: &str) -> Result<Version> {
     Version::parse(version).map_err(|_| "latest release tag is not a semantic version".into())
 }
 
-fn curl_failure(operation: &str, exit: Option<i32>, status: &str) -> String {
+fn curl_failure(operation: &str, exit: Option<i32>, status: &str, stderr: &[u8]) -> String {
     match exit {
         Some(5) => "could not resolve the proxy".into(),
         Some(6) => "could not resolve the release host".into(),
@@ -54,13 +54,22 @@ fn curl_failure(operation: &str, exit: Option<i32>, status: &str) -> String {
         },
         Some(28) => format!("{operation} timed out"),
         Some(35 | 60) => "TLS verification or connection failed".into(),
-        Some(code) => format!("curl {operation} failed (exit {code})"),
+        Some(code) => {
+            let mut reason = format!("curl {operation} failed (exit {code})");
+            let detail = String::from_utf8_lossy(stderr);
+            if !detail.trim().is_empty() {
+                reason.push_str(": ");
+                reason.push_str(detail.trim());
+            }
+            reason
+        }
         None => format!("curl {operation} was interrupted"),
     }
 }
 
 enum DownloadError {
     NotFound,
+    Access(String),
     Write,
     Failed(String),
 }
@@ -96,6 +105,9 @@ fn prepare_for_target<'a>(
             fetch(&format!("{base}/{name}"), path).map_err(|error| match error {
                 DownloadError::NotFound => format!(
                     "{} {version} release asset unavailable for {target} ({name}, HTTP 404). Check the release version and published targets.", tool.id
+                ),
+                DownloadError::Access(status) => format!(
+                    "{} {version} download failed for {target} ({name}, HTTP {status}). The request was rate-limited or unauthorized. Wait and retry, or authenticate with a GitHub token.", tool.id
                 ),
                 DownloadError::Write => format!(
                     "{} {version} download failed for {target}. Could not write {name}. Check disk space and permissions, then retry.", tool.id
@@ -165,9 +177,15 @@ fn download(url: &str, path: &Path) -> std::result::Result<(), DownloadError> {
         .trim();
     match output.status.code() {
         Some(22) if status == "404" => Err(DownloadError::NotFound),
+        Some(22) if matches!(status, "401" | "403" | "429") => {
+            Err(DownloadError::Access(status.to_owned()))
+        }
         Some(23) => Err(DownloadError::Write),
         exit => Err(DownloadError::Failed(curl_failure(
-            "download", exit, status,
+            "download",
+            exit,
+            status,
+            &output.stderr,
         ))),
     }
 }

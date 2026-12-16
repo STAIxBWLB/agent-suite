@@ -1,6 +1,9 @@
 use super::*;
 use suite_catalog::store::file_digest;
 
+#[path = "offline_release/lifecycle.rs"]
+mod lifecycle;
+
 const TOOLS: [&str; 4] = ["ajob", "achan", "atask", "abot"];
 
 fn fixture(id: &str) -> Fixture {
@@ -20,8 +23,13 @@ binaries = ["{id}"]
         r#"#!/bin/sh
 set -eu
 while [ "$1" != --output ]; do shift; done
-name=${3##*/}
+for url do :; done
+name=${url##*/}
 case "$name" in
+  latest)
+    version=$(cat "$HOME/latest") || exit 22
+    printf '200\n%s/tag/v%s\n' "${url%/latest}" "$version"
+    ;;
   *.tar.gz) cp "$HOME/archive" "$2" ;;
   *.sha256)
     digest=$(cat "$HOME/digest") || exit 22
@@ -36,6 +44,10 @@ esac
 }
 
 fn archive(f: &Fixture, binary: &str, manifest: Value) -> String {
+    archive_with_assets(f, binary, manifest, &[])
+}
+
+fn archive_with_assets(f: &Fixture, binary: &str, manifest: Value, assets: &[&str]) -> String {
     let path = f.home.join(binary);
     fs::write(
         &path,
@@ -44,6 +56,10 @@ fn archive(f: &Fixture, binary: &str, manifest: Value) -> String {
 case "$*" in
   "manifest --json") echo '{manifest}' ;;
   --version) echo '{}' ;;
+  mcp)
+    server="${{0%/*}}/server.py"
+    [ -f "$server" ] || exit 1
+    exec python3 -I -u "$server" '{manifest}' ;;
   *) exit 1 ;;
 esac
 "#,
@@ -53,10 +69,11 @@ esac
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
-        Command::new("tar")
+        f.command("tar")
             .current_dir(&f.home)
             .env("COPYFILE_DISABLE", "1")
             .args(["-czf", "archive", binary])
+            .args(assets)
             .status()
             .unwrap()
             .success()

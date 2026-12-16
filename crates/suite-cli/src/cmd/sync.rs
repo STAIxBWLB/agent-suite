@@ -204,6 +204,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     } else if hosts.contains("launchers") {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
     }
+    let mut alean_block = false;
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
     for &id in &tools {
@@ -219,6 +220,11 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             undo_servers.insert(id, server);
         }
         let manifest = context.store.read_receipt(id, version)?.manifest;
+        if id == "alean" {
+            alean_block = manifest
+                .as_ref()
+                .is_some_and(|m| m.instruction_block.is_some());
+        }
         if let Some(mcp) = manifest
             .as_ref()
             .and_then(|manifest| manifest.mcp.as_ref())
@@ -395,7 +401,15 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 }
             }
         }
-        let root_missing = root.is_some_and(|root| missing(root).unwrap_or(false));
+        let root_state = root.map(|path| missing(path));
+        let root_missing = matches!(root_state, Some(Ok(true)));
+        if host == "claude" && alean_block && !options.undo && matches!(root_state, Some(Ok(false)))
+        {
+            actions.push(Action::new("block:claude", "alean").skipped(
+                "plugin-block-unverified",
+                "Skipping the alean instruction block because the Claude plugin may already supply it at session start.".into(),
+            ));
+        }
         let owned_here = owned.as_ref().is_some_and(|scan| {
             scan.receipts.iter().any(|receipt| {
                 receipt.target.host == host
@@ -405,13 +419,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         });
         let undo_visits = options.undo && owned_here;
         let may_skip = !explicit_hosts && !undo_visits;
-        if may_skip
-            && let Some(root) = paths
-                .roots
-                .get(host)
-                .and_then(|roots| roots.current.first())
-        {
-            match missing(root) {
+        if may_skip && let (Some(root), Some(state)) = (root, root_state) {
+            match state {
                 Ok(false) => {}
                 Ok(true) => {
                     // An undo never creates a root. It names the explicit
@@ -940,15 +949,20 @@ fn config_label(action: &Action, home: Option<&Path>) -> Option<String> {
 }
 
 fn host_of(target: &str) -> &str {
-    target.strip_prefix("skill:").unwrap_or(target)
+    target
+        .strip_prefix("skill:")
+        .or_else(|| target.strip_prefix("block:"))
+        .unwrap_or(target)
 }
 
-/// Rows within a host: MCP entries, then skills, then console manifests.
+/// Sort MCP entries, skills, instruction blocks and console manifests within each host.
 fn kind_of(target: &str) -> (u8, &'static str) {
     if target.starts_with("skill:") {
         (1, "skill")
+    } else if target.starts_with("block:") {
+        (2, "block")
     } else if target == "console" {
-        (2, "console")
+        (3, "console")
     } else {
         (0, "mcp")
     }
@@ -1610,6 +1624,12 @@ mod tests {
         assert_eq!(shell_quote("/tmp/work-1/a_b.c"), "/tmp/work-1/a_b.c");
         assert_eq!(shell_quote("/tmp/my work"), "'/tmp/my work'");
         assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
+
+    #[test]
+    fn instruction_blocks_belong_to_their_host() {
+        assert_eq!(super::host_of("block:claude"), "claude");
+        assert_eq!(super::kind_of("block:claude").1, "block");
     }
 
     #[test]

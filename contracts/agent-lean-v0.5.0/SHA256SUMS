@@ -1,0 +1,7 @@
+e9a11ae725493a4c7c96268855ca39b1dc4a250d8c7ddbd2b46ef35b9f633342  LICENSE
+5cb9d9f61d6c39c937b728d914f6bffe00fe71d395484a8b343c46b58baa4b92  alean-block.md
+2e8177dacaffe13b132afc1364c00a1803f636a26ff74af989eabae35b8282c6  alean-v0.5.0-aarch64-apple-darwin.sha256
+5f96a89fa80164cc9f0893333b1c86c2c3e86e75ec72fdb55c370905e643fa3c  alean-v0.5.0-aarch64-unknown-linux-gnu.sha256
+f8d141f73f2a64c8ab47c536f1d9b5573019af5e920cb0b69452a7cd1d638f4b  alean-v0.5.0-x86_64-unknown-linux-gnu.sha256
+a6dcf8e87b9b12d0b14074f97ce3e2228a8b05d110d6de1c95b33fa8176da3cc  manifest.json
+674dca541dfcc180b128cf384e4cf66d4564ff3e52dcadf2daaeefc576cb6383  plugin/bin/alean

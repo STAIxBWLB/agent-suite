@@ -31,6 +31,9 @@ pub struct Tool {
     pub source: String,
     /// Minimum version for implicit installs and updates.
     pub pin: Option<Version>,
+    /// Include this tool when expanding an explicit install --all.
+    #[serde(default = "default_true")]
+    pub include_in_all: bool,
     pub binaries: Vec<String>,
     pub mcp: Option<Mcp>,
     /// Server name written by a previous catalog and reachable only for undo.
@@ -45,7 +48,7 @@ pub struct Tool {
     pub skill_handover: Option<String>,
     #[serde(default)]
     pub idle_stop: bool,
-    #[serde(default = "shim_enabled")]
+    #[serde(default = "default_true")]
     pub shim: bool,
     pub instruction_block: Option<String>,
     #[serde(default)]
@@ -59,7 +62,7 @@ impl Tool {
     }
 }
 
-const fn shim_enabled() -> bool {
+const fn default_true() -> bool {
     true
 }
 

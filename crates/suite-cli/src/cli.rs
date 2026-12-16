@@ -71,6 +71,7 @@ enum Command {
             conflicts_with = "all"
         )]
         ids: Vec<String>,
+        /// Select all catalog tools except those marked include_in_all = false.
         #[arg(long)]
         all: bool,
         #[arg(long, value_name = "X.Y.Z")]
@@ -284,6 +285,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
                     .catalog
                     .tools
                     .iter()
+                    .filter(|tool| tool.include_in_all)
                     .map(|tool| tool.id.to_owned())
                     .collect()
             } else {
@@ -749,6 +751,8 @@ fn show_activation(
         struct ActivationOutput<'a> {
             #[serde(flatten)]
             activation: &'a Activation,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            alean_takeover: Option<String>,
             console_warnings: &'a [String],
             held: &'a [&'a Hold],
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -756,6 +760,7 @@ fn show_activation(
         }
         return write_json(&ActivationOutput {
             activation: result,
+            alean_takeover: adopt::alean_takeover(result),
             console_warnings,
             held: &held,
             registry_fallbacks: &notes.registry_fallbacks,
@@ -801,6 +806,13 @@ fn add_activation_report(
             &format!("kept existing {}", path.display()),
             false,
         );
+    }
+    if let Some(command) = adopt::alean_takeover(result) {
+        report.note(
+            "To replace the existing alean PATH symlink, run",
+            Some(Role::Hint),
+        );
+        report.line(&command)?;
     }
     show_compatibility(report, &result.compatibility);
     for warning in console_warnings {

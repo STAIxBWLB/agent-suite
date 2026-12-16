@@ -34,9 +34,23 @@ fn test_catalog_resolves_four_release_tools() {
         assert_eq!(tool.kind, Kind::Release, "{id} kind");
         assert_eq!(tool.source, source, "{id} source");
         assert_eq!(tool.binaries, [binary], "{id} binaries");
+        assert!(tool.include_in_all, "old entries remain in bulk installs");
         assert!(tool.pin.is_none(), "{id} carries no placeholder pin");
         assert!(tool.mcp.is_none() && tool.console_plugin.is_none() && tool.skills.is_empty());
     }
+}
+
+#[test]
+fn bundled_alean_is_an_opt_in_release_without_host_defaults() {
+    let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+    let tool = catalog.get("alean").unwrap();
+    assert_eq!(tool.kind, Kind::Release);
+    assert_eq!(tool.source, "STAIxBWLB/agent-lean");
+    assert_eq!(tool.binaries, ["alean"]);
+    assert_eq!(tool.pin, Some(semver::Version::new(0, 5, 0)));
+    assert!(!tool.include_in_all);
+    assert!(tool.instruction_block.is_none());
+    assert!(tool.skills.is_empty() && tool.mcp.is_none() && tool.console_plugin.is_none());
 }
 
 #[test]

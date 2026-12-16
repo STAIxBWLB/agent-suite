@@ -96,6 +96,24 @@ An existing `~/.local/bin/achan` stays in place. For a standalone symlink, revie
 
 Without `--version`, Suite selects the latest release at or above 0.1.0. Run `asuite update achan` to upgrade. Once active, achan also participates in `asuite update`. After an upgrade, preview with `asuite rollback achan --dry-run` and run `asuite rollback achan` to switch new commands to the previous installed version. Running commands keep their original version.
 
+### Install ajob on request
+
+The [agent-jobs 0.1.0 release](https://github.com/STAIxBWLB/agent-jobs/releases/tag/v0.1.0) supports arm64 and x86_64 on macOS and Linux (GNU). The bundled catalog excludes `ajob` from `asuite install --all`.
+
+```sh
+asuite install ajob --version 0.1.0 --dry-run
+asuite install ajob --version 0.1.0
+asuite list --local
+command -v ajob
+ajob --version
+```
+
+On a fresh install, Suite checks `ajob manifest --json` and then `ajob --help`. Version 0.1.0 has no manifest, so Suite installs only the binary. Installation runs no job command, registers no scheduler or service, and leaves job workspaces and host settings untouched.
+
+An existing `~/.local/bin/ajob` stays in place. To switch a standalone symlink to Suite, check its target before running the version-specific `--adopt` command printed by the installer. The JSON report includes that command in `ajob_takeover`. Suite refuses to adopt a regular file.
+
+Without `--version`, `asuite install ajob` selects the latest release at or above 0.1.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
+
 ### Switch the standalone bootstrap to Suite management
 
 An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.

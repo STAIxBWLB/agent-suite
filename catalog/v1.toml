@@ -127,3 +127,11 @@ source = "STAIxBWLB/agent-channels"
 pin = "0.1.0"
 binaries = ["achan"]
 include_in_all = false
+
+[[tools]]
+id = "ajob"
+kind = "release"
+source = "STAIxBWLB/agent-jobs"
+pin = "0.1.0"
+binaries = ["ajob"]
+include_in_all = false

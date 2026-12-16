@@ -313,15 +313,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn achan_release_assets_match_the_published_checksums() {
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/agent-channels-v0.1.0");
+    fn check_v010_assets(id: &str, producer: &str) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../contracts/{producer}-v0.1.0"));
         for (os, arch) in SUPPORTED {
             let target = target_for(os, arch).unwrap();
-            let (archive, checksum) = asset_names("achan", &Version::new(0, 1, 0), target);
+            let (archive, checksum) = asset_names(id, &Version::new(0, 1, 0), target);
             read_checksum(&fixtures.join(checksum), &archive).unwrap();
         }
+    }
+
+    #[test]
+    fn achan_release_assets_match_the_published_checksums() {
+        check_v010_assets("achan", "agent-channels");
+    }
+
+    #[test]
+    fn ajob_release_assets_match_the_published_checksums() {
+        check_v010_assets("ajob", "agent-jobs");
     }
 
     #[test]

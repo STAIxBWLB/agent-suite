@@ -135,3 +135,11 @@ source = "STAIxBWLB/agent-jobs"
 pin = "0.1.0"
 binaries = ["ajob"]
 include_in_all = false
+
+[[tools]]
+id = "abot"
+kind = "release"
+source = "STAIxBWLB/agent-bots"
+pin = "0.1.0"
+binaries = ["abot"]
+include_in_all = false

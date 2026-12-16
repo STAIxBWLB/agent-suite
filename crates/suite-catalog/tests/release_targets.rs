@@ -75,11 +75,16 @@ fn bundled_ajob_is_an_opt_in_release_without_host_defaults() {
 }
 
 #[test]
+fn bundled_abot_is_an_opt_in_release_without_host_defaults() {
+    assert_binary_release("abot", "STAIxBWLB/agent-bots");
+}
+
+#[test]
 fn production_catalog_exposes_no_unready_entry() {
     let catalog = Catalog::parse(DEFAULT_CATALOG).expect("production catalog parses");
     for (id, _, binary) in RELEASES
         .into_iter()
-        .filter(|(id, _, _)| !matches!(*id, "achan" | "ajob"))
+        .filter(|(id, _, _)| !matches!(*id, "achan" | "ajob" | "abot"))
     {
         assert!(
             catalog.get(id).is_none(),

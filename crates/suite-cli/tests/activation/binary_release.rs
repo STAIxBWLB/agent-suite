@@ -97,7 +97,11 @@ esac
 {LOG_ARGS}
 case "$*" in
   --version) echo '{id} {version}' ;;
-  --help) echo '{id} Help' ;;
+  --help|"manifest --json")
+    # Both probes list mcp on stderr and exit 2 in abot v0.1.0.
+    if [ "{id}" = abot ]; then echo 'usage: abot mcp' >&2; exit 2; fi
+    [ "$1" = --help ] || exit 2
+    echo '{id} Help' ;;
   hold) echo '{version}'; read -r line || exit 1; echo '{version}' ;;
   *) exit 2 ;;
 esac

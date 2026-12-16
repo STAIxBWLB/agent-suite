@@ -229,6 +229,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             .as_ref()
             .and_then(|manifest| manifest.mcp.as_ref())
             .or(tool.mcp.as_ref())
+            .filter(|_| tool.include_in_all || options.tools != "all" || options.undo)
         {
             let binary = mcp_binary(tool, mcp).ok_or("tool has no launcher")?;
             placements.insert(

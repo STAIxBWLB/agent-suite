@@ -140,7 +140,7 @@ include_in_all = false
 id = "abot"
 kind = "release"
 source = "STAIxBWLB/agent-bots"
-pin = "0.1.0"
+pin = "0.1.1"
 binaries = ["abot"]
 include_in_all = false
 

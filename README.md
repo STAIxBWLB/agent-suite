@@ -132,6 +132,24 @@ An existing `~/.local/bin/abot` stays in place. For a standalone symlink, check 
 
 Without `--version`, Suite selects the latest release at or above 0.1.0. Run `asuite update abot` to upgrade. Once active, abot also participates in `asuite update`. Preview a rollback with `asuite rollback abot --dry-run`, then run `asuite rollback abot` to switch new invocations to the previous installed version. Running processes keep their original version.
 
+### Install atask on request
+
+Run `asuite install atask` to install the agent-tasks CLI for use in a task workspace. The bundled catalog skips `atask` in `asuite install --all`. The [0.1.0 release](https://github.com/STAIxBWLB/agent-tasks/releases/tag/v0.1.0) supports arm64 and x86_64 on macOS and Linux (GNU).
+
+```sh
+asuite install atask --version 0.1.0 --dry-run
+asuite install atask --version 0.1.0
+asuite list --local
+command -v atask
+atask --version
+```
+
+Suite reads `atask manifest --json` during installation. The [0.1.0 manifest](contracts/agent-tasks-v0.1.0/manifest.json) declares only the name and version. Installation adds no MCP entry, skill, instruction block, console plugin or service.
+
+An existing `~/.local/bin/atask` stays in place. For a standalone symlink, check its target before running the version-specific `--adopt` command in the install report (`atask_takeover` in JSON). Suite refuses to adopt a regular file.
+
+Without `--version`, Suite selects the latest release at or above 0.1.0. Upgrade with `asuite update atask`. Once active, atask also participates in `asuite update`. Preview a rollback with `asuite rollback atask --dry-run`, then run `asuite rollback atask` to switch new invocations to the previous installed version. Running processes keep their original version.
+
 ### Switch the standalone bootstrap to Suite management
 
 An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.

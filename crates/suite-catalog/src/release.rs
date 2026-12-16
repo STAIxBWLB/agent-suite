@@ -339,6 +339,11 @@ mod tests {
     }
 
     #[test]
+    fn atask_release_assets_match_the_published_checksums() {
+        check_v010_assets("atask", "agent-tasks");
+    }
+
+    #[test]
     fn unavailable_alean_target_does_not_fall_back() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().join("suite"));

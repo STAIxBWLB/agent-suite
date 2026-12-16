@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in `asuite install atask` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip atask. Version 0.1.0 declares no host integrations. Upgrade with `asuite update atask` and return to the previous installed version with `asuite rollback atask`.
+
 - Add opt-in `asuite install abot` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip abot. Version 0.1.0 installs only the binary and leaves MCP settings untouched. Upgrade with `asuite update abot` and return to the previous installed version with `asuite rollback abot`.
 
 - Add opt-in `asuite install ajob` for macOS and Linux (GNU) on arm64 and x86_64. Version 0.1.0 installs only the binary and leaves jobs and schedulers untouched. Bulk installs skip ajob. Upgrade with `asuite update ajob` and return to the previous installed version with `asuite rollback ajob`.

@@ -143,3 +143,11 @@ source = "STAIxBWLB/agent-bots"
 pin = "0.1.0"
 binaries = ["abot"]
 include_in_all = false
+
+[[tools]]
+id = "atask"
+kind = "release"
+source = "STAIxBWLB/agent-tasks"
+pin = "0.1.0"
+binaries = ["atask"]
+include_in_all = false

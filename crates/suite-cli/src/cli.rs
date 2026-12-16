@@ -759,6 +759,8 @@ fn show_activation(
             ajob_takeover: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             abot_takeover: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            atask_takeover: Option<String>,
             console_warnings: &'a [String],
             held: &'a [&'a Hold],
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -770,6 +772,7 @@ fn show_activation(
             achan_takeover: adopt::takeover(result, "achan"),
             ajob_takeover: adopt::takeover(result, "ajob"),
             abot_takeover: adopt::takeover(result, "abot"),
+            atask_takeover: adopt::takeover(result, "atask"),
             console_warnings,
             held: &held,
             registry_fallbacks: &notes.registry_fallbacks,
@@ -816,7 +819,7 @@ fn add_activation_report(
             false,
         );
     }
-    for id in ["alean", "achan", "ajob", "abot"] {
+    for id in ["alean", "achan", "ajob", "abot", "atask"] {
         if let Some(command) = adopt::takeover(result, id) {
             report.note(
                 &format!("To replace the existing {id} PATH symlink, run"),

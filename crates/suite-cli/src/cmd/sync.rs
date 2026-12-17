@@ -24,6 +24,8 @@ use suite_supervisor::status::{host_entry, mcp_binary};
 mod hooks;
 #[path = "sync_launchers.rs"]
 mod launchers;
+#[path = "sync_undo.rs"]
+mod undo;
 
 const OWNER: &str = "asuite";
 
@@ -335,8 +337,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             }
         };
         let directory = paths.suite_receipts.as_deref();
-        // The broad receipt scan belongs to an all-tools undo only; a named
-        // --tools undo never depends on unrelated receipts.
+        // Only an all-tools undo reports unattributed receipts.
         let walk = options.undo && options.tools == "all";
         // Every undo reads the receipts to decide whether a rootless host is
         // still visited; only an all-tools undo reports unrelated failures.
@@ -381,10 +382,23 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 && root.is_none_or(|root| !file.starts_with(root))
                 && file.exists()
         };
-        let selected = |name: &str| {
-            walk || placements.values().any(|(_, mcp, _)| mcp.server == name)
-                || undo_servers.values().any(|server| *server == name)
+        let entries = if options.undo {
+            let declared = placements
+                .iter()
+                .map(|(&id, (_, mcp, _))| (id, mcp.server.as_str()))
+                .chain(undo_servers.iter().map(|(&id, &server)| (id, server)));
+            undo::entries(
+                declared,
+                (!walk).then_some(&tools),
+                owned.as_ref().filter(|_| directory.is_some()),
+                host,
+                &host_files,
+                context,
+            )
+        } else {
+            Vec::new()
         };
+        let selected = |name: &str| walk || entries.iter().any(|(_, server)| server == name);
         // An undo refuses an invalid receipt of a selected tool (every tool
         // for --tools all) once, before the host may be skipped. Only
         // receipts for this profile's files count: another profile's corrupt
@@ -493,68 +507,10 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 .to_owned())
         };
         if options.undo {
-            // Undo in reverse apply order. Apply visits tools by ID, so each
-            // operation is keyed by (tool ID, server); an entry reached only
-            // through its receipt takes the tool ID its recorded launcher names.
-            let mut entries: BTreeMap<(String, String), (String, String)> = placements
-                .iter()
-                .map(|(&id, (_, mcp, _))| {
-                    (
-                        (id.to_owned(), mcp.server.clone()),
-                        (id.to_owned(), mcp.server.clone()),
-                    )
-                })
-                .collect();
-            for (&id, &server) in &undo_servers {
-                entries.insert(
-                    (id.to_owned(), server.to_owned()),
-                    (id.to_owned(), server.to_owned()),
-                );
+            if walk && directory.is_none() {
+                actions.push(Action::new(host, "*").refused(suite_path_error(&paths).as_ref()));
             }
-            if walk {
-                match (directory, owned.as_ref()) {
-                    (None, _) => {
-                        actions.push(
-                            Action::new(host, "*").refused(suite_path_error(&paths).as_ref()),
-                        );
-                    }
-                    (Some(_), Some(scan)) => {
-                        let known: BTreeSet<_> =
-                            entries.values().map(|(_, server)| server.clone()).collect();
-                        let files: Vec<_> = paths
-                            .paths
-                            .get(host)
-                            .into_iter()
-                            .chain(paths.legacy_paths.get(host))
-                            .flatten()
-                            .collect();
-                        for (name, tool) in scan.entries(host, &files, context) {
-                            if !known.contains(name) {
-                                // Reported by server name, as the receipt records it.
-                                let label = name.to_owned();
-                                entries.insert(
-                                    (tool.unwrap_or_else(|| name.to_owned()), name.to_owned()),
-                                    (label, name.to_owned()),
-                                );
-                            }
-                        }
-                    }
-                    (Some(_), None) => {}
-                }
-            }
-            // Reverse application order: a receipt whose before image is
-            // another receipt's after image in the same file was applied
-            // later (one tool renamed across versions), whatever its name.
-            let mut ordered: Vec<_> = entries.into_iter().rev().collect();
-            if let Some(scan) = owned.as_ref().filter(|_| walk) {
-                let depths: BTreeMap<String, usize> = ordered
-                    .iter()
-                    .map(|(_, (_, server))| (server.clone(), scan.depth(host, server)))
-                    .collect();
-                // Stable sort keeps the descending (tool, server) tie-break.
-                ordered.sort_by_key(|(_, (_, server))| std::cmp::Reverse(depths[server]));
-            }
-            for (_, (label, server)) in ordered {
+            for (label, server) in entries {
                 // Already refused once for its invalid receipt.
                 if reported_invalid.contains(&server) {
                     continue;

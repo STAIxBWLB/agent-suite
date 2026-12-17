@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Raise the opt-in achan minimum to 0.1.1. Set `tools.achan.workspace` in `config.toml` to register its read-only MCP server during default sync, or use `asuite sync --tools achan` for the host's launch directory when the setting is absent. The console plugin stays unregistered until the console can pass `ACHAN_WORKSPACE` per plugin.
+- Raise the opt-in achan minimum to 0.1.1. `asuite sync --tools achan` registers its read-only MCP server, with `mcp --workspace <path>` when `tools.achan.workspace` is set in `config.toml` and the host's launch directory otherwise. Default sync never reads the setting and leaves achan entries alone; in 0.1.29 it also registered achan when the setting was present, and entries it wrote stay until the next `asuite sync --tools achan`. A config error in that named sync fails before any host write and names the file, line and cause. The console plugin stays unregistered until the console can pass `ACHAN_WORKSPACE` per plugin.
 
 - `asuite sync --tools <id> --undo` now restores the selected tool's MCP entries after a rollback to a version that no longer declares a server. Other tools' entries stay in place.
 

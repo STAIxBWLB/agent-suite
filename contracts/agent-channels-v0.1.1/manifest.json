@@ -1,0 +1,1 @@
+{"consolePlugin":{"api":1,"path":"console/plugin.ts"},"mcp":{"server":"achan","tools":[{"name":"achan_status","readOnly":true},{"name":"achan_pending","readOnly":true},{"name":"achan_inspect","readOnly":true}]},"name":"achan","version":"0.1.1"}

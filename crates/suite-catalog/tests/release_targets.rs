@@ -66,8 +66,25 @@ fn assert_binary_release(id: &str, source: &str, pin: Version) {
 }
 
 #[test]
-fn bundled_achan_is_an_opt_in_release_without_host_defaults() {
-    assert_binary_release("achan", "STAIxBWLB/agent-channels", Version::new(0, 1, 0));
+fn bundled_achan_matches_the_published_manifest() {
+    let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+    let tool = catalog.get("achan").unwrap();
+    let manifest = suite_catalog::manifest::Manifest::parse(include_bytes!(
+        "../../../contracts/agent-channels-v0.1.1/manifest.json"
+    ))
+    .unwrap();
+    assert_eq!(tool.kind, Kind::Release);
+    assert_eq!(tool.source, "STAIxBWLB/agent-channels");
+    assert_eq!(tool.binaries, ["achan"]);
+    assert!(!tool.include_in_all && !tool.uses_mcp_shim());
+    assert!(tool.skills.is_empty() && tool.instruction_block.is_none());
+    assert_eq!(manifest.name.as_deref(), Some(tool.id.as_str()));
+    assert_eq!(tool.pin.as_ref(), Some(&manifest.version));
+    assert_eq!(serde_json::json!(tool.mcp), serde_json::json!(manifest.mcp));
+    assert_eq!(
+        serde_json::json!(tool.console_plugin),
+        serde_json::json!(manifest.console_plugin)
+    );
 }
 
 #[test]

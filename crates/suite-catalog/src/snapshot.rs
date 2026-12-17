@@ -72,8 +72,8 @@ pub fn backend(
         .manifest
         .as_ref()
         .and_then(|manifest| manifest.mcp.as_ref());
-    let mcp = installed_mcp
-        .or(tool.mcp.as_ref())
+    let mcp = tool
+        .mcp_for(receipt.manifest.as_ref())
         .ok_or_else(|| format!("{} {version} does not declare an MCP server", tool.id))?;
     let shared_env = installed_mcp
         .filter(|mcp| mcp.shared)
@@ -141,13 +141,7 @@ pub fn ensure(
 ) -> Result<()> {
     let locked = store.lock()?;
     let receipt = store.read_receipt(&tool.id, version)?;
-    let declares_mcp = receipt
-        .manifest
-        .as_ref()
-        .and_then(|manifest| manifest.mcp.as_ref())
-        .or(tool.mcp.as_ref())
-        .is_some();
-    if !declares_mcp {
+    if tool.mcp_for(receipt.manifest.as_ref()).is_none() {
         return Ok(());
     }
     let lease = process::lease(&locked, &tool.id, version)?;

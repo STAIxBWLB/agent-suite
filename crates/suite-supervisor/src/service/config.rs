@@ -1,4 +1,4 @@
-//! `<suite home>/config.toml`: the declared services.
+//! Read-only Suite settings and declared services in `<suite home>/config.toml`.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,9 +13,23 @@ use suite_catalog::{Result, catalog::Catalog};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawConfig {
-    version: u32,
+    version: Option<u32>,
     #[serde(default)]
     services: Vec<RawService>,
+    #[serde(default)]
+    tools: Tools,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tools {
+    achan: Option<Achan>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Achan {
+    workspace: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -59,18 +73,37 @@ pub(super) fn valid_name(name: &str) -> bool {
 /// Read `<suite home>/config.toml`. A missing file declares no services.
 pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>> {
     let file = suite_home.join("config.toml");
+    parse_config(&file, &read_config(&file)?, suite_home, catalog)
+}
+
+pub fn load_achan_workspace(suite_home: &Path) -> Result<Option<String>> {
+    let file = suite_home.join("config.toml");
+    let (_, workspace) = settings(&file, &read_config(&file)?)?;
+    // A moved or unmounted achan workspace must not disable unrelated services.
+    if let Some(dir) = workspace.as_deref().map(Path::new)
+        && (!dir.is_absolute() || !dir.is_dir())
+    {
+        return Err(config_error(
+            &file,
+            "tools.achan.workspace must be an absolute path to an existing directory",
+        ));
+    }
+    Ok(workspace)
+}
+
+fn read_config(file: &Path) -> Result<String> {
     // A non-blocking open, then a file-type check on the descriptor, so a
     // FIFO at the path cannot stall the read.
     let opened = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&file);
+        .open(file);
     let mut handle = match opened {
         Ok(handle) => handle,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(config_error(&file, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(config_error(file, error)),
     };
-    let text = (|| -> io::Result<String> {
+    (|| -> io::Result<String> {
         if !handle.metadata()?.file_type().is_file() {
             return Err(io::Error::other("is not a regular file"));
         }
@@ -78,8 +111,30 @@ pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>>
         io::Read::read_to_string(&mut handle, &mut text)?;
         Ok(text)
     })()
-    .map_err(|error| config_error(&file, error))?;
-    parse_config(&file, &text, suite_home, catalog)
+    .map_err(|error| config_error(file, error))
+}
+
+fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<String>)> {
+    let raw: RawConfig = toml::from_str(text).map_err(|error| config_error(file, error))?;
+    match raw.version {
+        Some(1) => {}
+        None if raw.services.is_empty() => {}
+        None => return Err(config_error(file, "missing version = 1 for services")),
+        Some(version) => {
+            return Err(config_error(
+                file,
+                format!("unsupported version {version}; use version = 1"),
+            ));
+        }
+    }
+    let workspace = match raw.tools.achan.and_then(|a| a.workspace) {
+        None => None,
+        Some(toml::Value::String(dir)) => Some(dir),
+        Some(_) => {
+            return Err(config_error(file, "tools.achan.workspace must be a string"));
+        }
+    };
+    Ok((raw.services, workspace))
 }
 
 pub(super) fn parse_config(
@@ -88,17 +143,11 @@ pub(super) fn parse_config(
     suite_home: &Path,
     catalog: &Catalog,
 ) -> Result<Vec<Service>> {
-    let raw: RawConfig = toml::from_str(text).map_err(|error| config_error(file, error))?;
-    if raw.version != 1 {
-        return Err(config_error(
-            file,
-            format!("unsupported version {}; use version = 1", raw.version),
-        ));
-    }
+    let (declared, _) = settings(file, text)?;
     let mut names = BTreeSet::new();
     let mut addresses = BTreeSet::new();
     let mut services = Vec::new();
-    for service in raw.services {
+    for service in declared {
         let key = format!("services.{}", service.name);
         if !valid_name(&service.name) {
             return Err(config_error(
@@ -244,6 +293,33 @@ binaries = ["asuite"]
             Path::new("/s"),
             &catalog(),
         )
+    }
+
+    #[test]
+    fn achan_workspace_coexists_with_services() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.toml");
+        let workspace = home.path().to_str().unwrap();
+        let services = "version = 1\n[[services]]\nname = \"console\"\ntool = \"acon\"\n";
+        fs::write(&file, services).unwrap();
+        let original = load_config(home.path(), &catalog()).unwrap();
+        assert!(load_achan_workspace(home.path()).unwrap().is_none());
+        let combined = format!("{services}[tools.achan]\nworkspace = {workspace:?}\n");
+        fs::write(&file, &combined).unwrap();
+        assert_eq!(
+            load_achan_workspace(home.path()).unwrap().as_deref(),
+            Some(workspace)
+        );
+        let updated = load_config(home.path(), &catalog()).unwrap();
+        assert_eq!(serde_json::json!(updated), serde_json::json!(original));
+        assert_eq!(fs::read_to_string(&file).unwrap(), combined);
+        for invalid in [
+            "[tools.achan]\nworkspace = 1",
+            "[tools.achan]\nworkdir = 1",
+            "[tools.other]",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    manifest::{ConsolePlugin, Mcp, Requirement},
+    manifest::{ConsolePlugin, Manifest, Mcp, Requirement},
 };
 use semver::Version;
 use serde::Deserialize;
@@ -56,6 +56,27 @@ pub struct Tool {
 }
 
 impl Tool {
+    pub fn uses_achan_workspace(&self) -> bool {
+        self.id == "achan" && self.source == "STAIxBWLB/agent-channels"
+    }
+
+    pub fn mcp_for<'a>(&'a self, manifest: Option<&'a Manifest>) -> Option<&'a Mcp> {
+        // The binary-only achan 0.1.0 can still be selected or rolled back to.
+        manifest
+            .and_then(|m| m.mcp.as_ref())
+            .or_else(|| self.mcp.as_ref().filter(|_| !self.uses_achan_workspace()))
+    }
+
+    pub fn plugin_for<'a>(&'a self, manifest: Option<&'a Manifest>) -> Option<&'a ConsolePlugin> {
+        // The console registration contract cannot pass ACHAN_WORKSPACE.
+        if self.uses_achan_workspace() {
+            return None;
+        }
+        manifest
+            .and_then(|m| m.console_plugin.as_ref())
+            .or(self.console_plugin.as_ref())
+    }
+
     pub fn uses_mcp_shim(&self) -> bool {
         // An explicit ahub MCP entry in an older catalog override remains direct.
         self.shim && self.id != "ahub"

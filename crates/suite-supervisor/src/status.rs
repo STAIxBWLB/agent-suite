@@ -172,12 +172,14 @@ pub fn status(
                 .ok()
                 .and_then(|receipt| receipt.manifest)
         });
-        let mcp = manifest
-            .as_ref()
-            .and_then(|manifest| manifest.mcp.as_ref())
-            .or(tool.mcp.as_ref());
+        let mcp = tool.mcp_for(manifest.as_ref());
         let mut hosts = Vec::new();
         if current_valid && let Some(mcp) = mcp {
+            let achan_workspace = if tool.uses_achan_workspace() {
+                crate::doctor::achan_workspace(store.home(), &mut findings)
+            } else {
+                None
+            };
             if current.is_some() {
                 active_servers.insert(mcp.server.clone());
             }
@@ -221,6 +223,7 @@ pub fn status(
                         pending_files: &pending_files,
                         store_refusal: store_refusal.as_deref(),
                         mcp,
+                        achan_workspace: achan_workspace.as_deref(),
                         manifest_known,
                         receipt_invalid,
                     },
@@ -230,10 +233,7 @@ pub fn status(
                 }
             }
         }
-        let plugin = manifest
-            .as_ref()
-            .and_then(|manifest| manifest.console_plugin.as_ref())
-            .or(tool.console_plugin.as_ref());
+        let plugin = tool.plugin_for(manifest.as_ref());
         let console = current.as_ref().zip(plugin).and_then(|(version, plugin)| {
             let slot = plugin
                 .tool
@@ -485,6 +485,7 @@ struct HostContext<'a> {
     pending_files: &'a BTreeSet<PathBuf>,
     store_refusal: Option<&'a str>,
     mcp: &'a Mcp,
+    achan_workspace: Option<&'a str>,
     manifest_known: bool,
     receipt_invalid: bool,
 }
@@ -559,7 +560,10 @@ fn host_alignment(
                         .binaries
                         .iter()
                         .any(|binary| executable == bin.join(binary))
-                        && *args == ["mcp"])
+                        && match context.achan_workspace {
+                            Some(dir) => *args == ["mcp", "--workspace", dir],
+                            None => *args == ["mcp"],
+                        })
             });
         let Some((executable, args)) = executable.zip(arguments).filter(|_| stable) else {
             return Ok(Some("host-entry-skew"));
@@ -1128,6 +1132,7 @@ mod tests {
                 pending_files: &BTreeSet::new(),
                 store_refusal: None,
                 mcp: tool.mcp.as_ref().unwrap(),
+                achan_workspace: None,
                 manifest_known: true,
                 receipt_invalid: false,
             },

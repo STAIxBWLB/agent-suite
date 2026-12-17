@@ -20,6 +20,8 @@ use suite_hosts::{
 };
 use suite_supervisor::status::{host_entry, mcp_binary};
 
+#[path = "sync_achan.rs"]
+mod achan;
 #[path = "sync_hooks.rs"]
 mod hooks;
 #[path = "sync_launchers.rs"]
@@ -207,6 +209,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
     }
     let mut alean_block = false;
+    let mut channels = None;
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
     for &id in &tools {
@@ -227,12 +230,14 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 .as_ref()
                 .is_some_and(|m| m.instruction_block.is_some());
         }
-        if let Some(mcp) = manifest
-            .as_ref()
-            .and_then(|manifest| manifest.mcp.as_ref())
-            .or(tool.mcp.as_ref())
-            .filter(|_| tool.include_in_all || options.tools != "all" || options.undo)
-        {
+        if let Some(mcp) = tool.mcp_for(manifest.as_ref()) {
+            if !options.undo && tool.uses_achan_workspace() {
+                channels = Some(achan::Registration::load(context, mcp)?);
+                continue;
+            }
+            if !options.undo && !tool.include_in_all && options.tools == "all" {
+                continue;
+            }
             let binary = mcp_binary(tool, mcp).ok_or("tool has no launcher")?;
             placements.insert(
                 id,
@@ -500,12 +505,6 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             .get(host)
             .and_then(|files| files.first())
             .cloned();
-        let change_name = |change: suite_hosts::entry::Change| -> Result<String> {
-            Ok(serde_json::to_value(change)?
-                .as_str()
-                .ok_or("change is not a string")?
-                .to_owned())
-        };
         if options.undo {
             if walk && directory.is_none() {
                 actions.push(Action::new(host, "*").refused(suite_path_error(&paths).as_ref()));
@@ -542,6 +541,11 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 }
                 actions.push(action);
             }
+        }
+        if let Some(channels) = &channels
+            && let Some(action) = channels.sync(&paths, host, &options, &variables)
+        {
+            actions.push(action);
         }
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             if options.undo {
@@ -649,6 +653,13 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+fn change_name(change: suite_hosts::entry::Change) -> Result<String> {
+    Ok(serde_json::to_value(change)?
+        .as_str()
+        .ok_or("change is not a string")?
+        .to_owned())
 }
 
 /// Whether `path` is absent. Only `NotFound` counts; any other error (for
@@ -1152,9 +1163,7 @@ fn plugin_metadata<'a>(
         .get(id)
         .ok_or_else(|| format!("unknown tool {id}"))?;
     let manifest = context.store.read_receipt(id, version)?.manifest;
-    let metadata = manifest
-        .and_then(|manifest| manifest.console_plugin)
-        .or_else(|| tool.console_plugin.clone());
+    let metadata = tool.plugin_for(manifest.as_ref()).cloned();
     Ok((tool, metadata))
 }
 

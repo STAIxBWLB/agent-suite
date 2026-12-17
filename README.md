@@ -86,13 +86,21 @@ suite=${AGENT_SUITE_HOME:-${AGENTHUB_HOME:-$HOME/.agenthub}/suite}
 case ${XDG_DATA_HOME:-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
 data=$data/alean/bin
 if [ ! -L "$data/alean" ] && [ ! -e "$data/alean.pre-suite" ]; then
-  mv "$data/alean" "$data/alean.pre-suite" && ln -s "$suite/bin/alean" "$data/alean"
+  mv "$data/alean" "$data/alean.pre-suite" &&
+    { ln -s "$suite/bin/alean" "$data/alean" || mv "$data/alean.pre-suite" "$data/alean"; }
 fi
-ls -l "$data/alean"
-alean engine status
+[ -L "$data/alean" ] && "$data/alean" engine status
 ```
 
-The launcher ignores a relative `XDG_DATA_HOME`, and so does the block. Running the block again changes nothing once the link exists. To undo, run `rm "$data/alean" && mv "$data/alean.pre-suite" "$data/alean"`. Run that before you use the standalone installer again. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
+Use the same `AGENT_SUITE_HOME` and `AGENTHUB_HOME` as the install. The launcher ignores a relative `XDG_DATA_HOME`, and so does the block. Running the block again changes nothing once the link exists. If the link cannot be made, the block puts the binary back and exits non-zero. To undo, run the first three lines of the block, then the following. Do this before you use the standalone installer again.
+
+```sh
+if [ -L "$data/alean" ] && [ -f "$data/alean.pre-suite" ]; then
+  rm "$data/alean" && mv "$data/alean.pre-suite" "$data/alean"
+fi
+```
+
+The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
 
 ### Install achan on request
 

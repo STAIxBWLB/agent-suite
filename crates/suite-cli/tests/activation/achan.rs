@@ -179,30 +179,88 @@ fn achan_workspace_sync() {
 }
 
 #[test]
-fn achan_preserves_foreign_entries_and_rejects_invalid_settings() {
+fn achan_invalid_workspace_skips_only_achan() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let workspace = f.home.join("project");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        &file,
+        format!("[tools.achan]\nworkspace = {}\n", json!(workspace)),
+    )
+    .unwrap();
+    sync(&f, &["--apply"]);
+
+    let catalog = super::Catalog::load(f.store.home()).unwrap();
+    let version = catalog
+        .get("ares")
+        .unwrap()
+        .pin
+        .as_ref()
+        .unwrap()
+        .to_string();
+    f.stage("ares", &version, "exit 0", None);
+    f.checked(&["install", "ares", "--version", &version, "--json"]);
+    fs::remove_dir(&workspace).unwrap();
+
+    // A broken setting must not retire the last valid registration.
+    for (value, expected) in [
+        (json!(workspace), "add"),
+        (json!("relative"), "unchanged"),
+        (json!(file), "unchanged"),
+        (json!(1), "unchanged"),
+    ] {
+        fs::write(&file, format!("[tools.achan]\nworkspace = {value}\n")).unwrap();
+        let before = home_snapshot(&f.home);
+        let preview = sync(&f, &[]);
+        assert_eq!(home_snapshot(&f.home), before);
+        let skipped = find(&preview, "config", "achan");
+        assert_eq!(skipped["change"], "skipped");
+        assert_eq!(skipped["code"], "achan-workspace-invalid");
+        assert_eq!(skipped["file"], json!(file));
+        let reason = skipped["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("tools.achan.workspace")
+                && reason.contains("existing directory")
+                && reason.contains("asuite sync"),
+            "{reason}"
+        );
+        assert_eq!(preview.as_array().unwrap().len(), 3);
+        for host in ["claude", "codex"] {
+            assert_eq!(find(&preview, host, "ares")["change"], expected);
+        }
+        assert_eq!(sync(&f, &["--apply"]), preview);
+        assert_entries(&f, json!(["mcp", "--workspace", workspace]));
+    }
+    let claude: Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
+    let codex: Value =
+        toml::from_str(&fs::read_to_string(f.home.join(".codex/config.toml")).unwrap()).unwrap();
+    for entry in [&claude["mcpServers"]["ares"], &codex["mcp_servers"]["ares"]] {
+        assert_eq!(entry["args"], json!(["mcp-shim", "ares"]));
+    }
+    let output = f.run(&["sync"]);
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success()
+            && report.contains("config.toml")
+            && report.contains("tools.achan.workspace"),
+        "{report}"
+    );
+    let undo = sync(&f, &["--tools", "achan", "--undo"]);
+    for host in ["claude", "codex"] {
+        assert_eq!(find(&undo, host, "achan")["change"], "removed");
+    }
+}
+
+#[test]
+fn achan_preserves_foreign_entries() {
     let f = installed();
     let file = f.store.home().join("config.toml");
     let claude = f.home.join(".claude.json");
     let foreign = br#"{ "mcpServers": { "achan": {"command":"someone-else"} } }"#;
     fs::write(&claude, foreign).unwrap();
     let before = home_snapshot(&f.home);
-    for value in [
-        json!("relative"),
-        json!(f.home.join("missing")),
-        json!(claude),
-        json!(1),
-    ] {
-        fs::write(&file, format!("[tools.achan]\nworkspace = {value}\n")).unwrap();
-        let out = f.run(&["sync", "--apply"]);
-        let message = String::from_utf8(out.stderr).unwrap();
-        assert!(
-            !out.status.success()
-                && message.contains("config.toml")
-                && message.contains("tools.achan.workspace"),
-            "{message}"
-        );
-        assert_eq!(home_snapshot(&f.home), before);
-    }
     for dir in [&f.home, f.store.home()] {
         fs::write(
             &file,
@@ -254,8 +312,7 @@ fn achan_missing_workspace_does_not_block_services() {
     assert_eq!(fs::read_to_string(file).unwrap(), config);
 }
 
-#[test]
-fn achan_named_sync_reports_existing_entry() {
+fn blocked_registrations() -> Fixture {
     use suite_hosts::receipt::{self, Target};
 
     let f = installed();
@@ -295,6 +352,31 @@ fn achan_named_sync_reports_existing_entry() {
     fs::write(&target.file, entry).unwrap();
     stored.as_mut().unwrap().after = receipt::Image::new(entry, 0o600);
     receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
+    f
+}
+
+#[test]
+fn achan_default_sync_reports_existing_entry() {
+    let f = blocked_registrations();
+    let receipts = f.store.home().join("receipts");
+    let before = (home_snapshot(&f.home), home_snapshot(&receipts));
+    assert_eq!(sync(&f, &[]), json!([]));
+    fs::write(
+        f.store.home().join("config.toml"),
+        format!("[tools.achan]\nworkspace = {}\n", json!(f.home)),
+    )
+    .unwrap();
+    let named = sync(&f, &["--tools", "achan"]);
+    assert_eq!(named.as_array().unwrap().len(), 3);
+    assert_eq!(sync(&f, &[]), named);
+    assert_eq!(sync(&f, &["--apply"]), named);
+    assert_eq!((home_snapshot(&f.home), home_snapshot(&receipts)), before);
+}
+
+#[test]
+fn achan_named_sync_reports_existing_entry() {
+    let f = blocked_registrations();
+    let receipts = f.store.home().join("receipts");
     let before = (home_snapshot(&f.home), home_snapshot(&receipts));
     for args in [&["--tools", "achan"][..], &["--tools", "achan", "--apply"]] {
         let actions = sync(&f, args);

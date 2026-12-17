@@ -208,6 +208,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     } else if hosts.contains("launchers") {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
     }
+    let mut actions = Vec::new();
     let mut alean_block = false;
     let mut channels = None;
     let mut placements = BTreeMap::new();
@@ -232,7 +233,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         }
         if let Some(mcp) = tool.mcp_for(manifest.as_ref()) {
             if !options.undo && tool.uses_achan_workspace() {
-                channels = Some(achan::Registration::load(context, mcp)?);
+                channels = achan::Registration::load(context, mcp, &mut actions);
                 continue;
             }
             if !options.undo && !tool.include_in_all && options.tools == "all" {
@@ -267,7 +268,6 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         BTreeMap::new()
     };
     let shim = context.store.home().join("bin/asuite");
-    let mut actions = Vec::new();
     let mut ordered_placements: Vec<_> = placements.iter().collect();
     if options.undo {
         ordered_placements.reverse();

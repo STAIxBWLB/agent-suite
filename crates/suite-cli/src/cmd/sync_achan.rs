@@ -25,12 +25,22 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    pub(super) fn load(context: &Context, mcp: &Mcp) -> Result<Self> {
+    pub(super) fn load(context: &Context, mcp: &Mcp, actions: &mut Vec<Action>) -> Option<Self> {
         let home = context.store.home();
-        Ok(Self {
+        // An unreadable or invalid setting must never retire an existing entry.
+        let Ok(workspace) = load_achan_workspace(home) else {
+            let mut action = Action::new("config", "achan").skipped(
+                "achan-workspace-invalid",
+                "Suite could not load tools.achan.workspace. Check that config.toml is readable and the setting is an absolute path to an existing directory, then rerun asuite sync.".into(),
+            );
+            action.file = Some(home.join("config.toml"));
+            actions.push(action);
+            return None;
+        };
+        Some(Self {
             launcher: home.join("bin/achan"),
             mcp: mcp.clone(),
-            workspace: load_achan_workspace(home)?,
+            workspace,
         })
     }
 
@@ -98,8 +108,9 @@ impl Registration {
         let server = &self.mcp.server;
         let receipt = read_entry_receipt(paths, host, server, directory)?;
         let previous = self.previous(receipt.as_ref())?;
+        let register = self.workspace.is_some() || options.tools != "all";
         let blocked = |reason: &str| {
-            (options.tools != "all").then(|| Action::new(host, "achan").skipped(
+            register.then(|| Action::new(host, "achan").skipped(
                 "existing-mcp-entry",
                 format!(
                     "Suite preserved the existing {server} MCP entry because {reason}. Review the entry in the host configuration before retrying."
@@ -114,7 +125,7 @@ impl Registration {
             action.change = change_name(change)?;
             Ok(Some(action))
         };
-        if self.workspace.is_none() && options.tools == "all" {
+        if !register {
             // Removing the setting retires only our workspace-bound entry.
             // A named placement without the flag must survive default sync.
             if previous != Previous::Workspace {

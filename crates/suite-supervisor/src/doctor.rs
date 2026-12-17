@@ -32,7 +32,7 @@ pub(crate) fn achan_workspace(home: &Path, findings: &mut Vec<Finding>) -> Optio
             findings.push(finding(
                 "achan-workspace-unset",
                 "Default sync skips achan MCP and the console plugin is unregistered. Named sync uses the host launch directory.",
-                format!("For a fixed MCP workspace, add this to {} and preview with asuite sync:\n[tools.achan]\nworkspace = \"/absolute/path/to/workspace\"", home.join("config.toml").display()),
+                format!("For a fixed MCP workspace, add this to {} and preview with asuite sync --tools achan:\n[tools.achan]\nworkspace = \"/absolute/path/to/workspace\"", home.join("config.toml").display()),
             ));
             None
         }

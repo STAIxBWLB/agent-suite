@@ -232,7 +232,9 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         }
         if let Some(mcp) = tool.mcp_for(manifest.as_ref()) {
             if !options.undo && tool.uses_achan_workspace() {
-                channels = Some(achan::Registration::load(context, mcp)?);
+                if options.tools != "all" {
+                    channels = Some(achan::Registration::load(context, mcp)?);
+                }
                 continue;
             }
             if !options.undo && !tool.include_in_all && options.tools == "all" {
@@ -542,10 +544,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 actions.push(action);
             }
         }
-        if let Some(channels) = &channels
-            && let Some(action) = channels.sync(&paths, host, &options, &variables)
-        {
-            actions.push(action);
+        if let Some(channels) = &channels {
+            actions.push(channels.sync(&paths, host, &options, &variables));
         }
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             if options.undo {

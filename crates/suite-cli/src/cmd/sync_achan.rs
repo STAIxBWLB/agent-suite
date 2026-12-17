@@ -1,10 +1,9 @@
-//! An explicit achan selection can use the host's launch directory. Default
-//! sync manages only registrations with a workspace supplied by Suite.
+//! Named achan sync uses the configured workspace or the host's launch directory.
 use super::{Action, Context, OWNER, Options, change_name, host_entry, suite_path_error};
 use std::path::PathBuf;
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
-    entry::{Change, apply_entry, inspect_entry, plan_entry, read_entry_receipt, undo_entry},
+    entry::{Change, apply_entry, inspect_entry, plan_entry, read_entry_receipt},
     paths::{Environment, HostPaths},
     receipt::Receipt,
 };
@@ -13,8 +12,7 @@ use suite_supervisor::service::load_achan_workspace;
 #[derive(PartialEq)]
 enum Previous {
     Absent,
-    LaunchDirectory,
-    Workspace,
+    Owned,
     Foreign(&'static str),
 }
 
@@ -27,10 +25,28 @@ pub(super) struct Registration {
 impl Registration {
     pub(super) fn load(context: &Context, mcp: &Mcp) -> Result<Self> {
         let home = context.store.home();
+        let workspace = load_achan_workspace(home).map_err(|error| {
+            // The settings loader has already formatted the TOML error. Only
+            // the lines after the caret are safe to show with the location.
+            let message = error.to_string();
+            let Some((location, detail)) = message.split_once('\n') else {
+                return error;
+            };
+            let mut lines = detail.lines();
+            if !lines.any(|line| {
+                line.trim_start()
+                    .strip_prefix('|')
+                    .is_some_and(|marker| marker.trim_start().starts_with('^'))
+            }) {
+                return format!("{location}. Correct the file and retry.").into();
+            }
+            let cause = lines.collect::<Vec<_>>().join("\n").replace("\n;", ";");
+            format!("{location}: {cause}").into()
+        })?;
         Ok(Self {
             launcher: home.join("bin/achan"),
             mcp: mcp.clone(),
-            workspace: load_achan_workspace(home)?,
+            workspace,
         })
     }
 
@@ -40,9 +56,9 @@ impl Registration {
         host: &str,
         options: &Options,
         variables: &Environment,
-    ) -> Option<Action> {
+    ) -> Action {
         let mut action = match self.reconcile(paths, host, options, variables) {
-            Ok(action) => action?,
+            Ok(action) => action,
             Err(error) => Action::new(host, "achan").refused(error.as_ref()),
         };
         if action.file.is_none() {
@@ -52,11 +68,11 @@ impl Registration {
                 .and_then(|files| files.first())
                 .cloned();
         }
-        Some(action)
+        action
     }
 
     // Another tool could have used this server name. Check the recorded
-    // launcher as well as the owner before changing or retiring an entry.
+    // launcher as well as the owner before changing an entry.
     fn previous(&self, receipt: Option<&Receipt>) -> Result<Previous> {
         let Some(r) = receipt else {
             return Ok(Previous::Absent);
@@ -78,8 +94,8 @@ impl Registration {
             return Ok(Previous::Foreign("the recorded launcher differs"));
         }
         Ok(match args {
-            [mcp] if mcp == "mcp" => Previous::LaunchDirectory,
-            [mcp, flag, _] if mcp == "mcp" && flag == "--workspace" => Previous::Workspace,
+            [mcp] if mcp == "mcp" => Previous::Owned,
+            [mcp, flag, _] if mcp == "mcp" && flag == "--workspace" => Previous::Owned,
             _ => Previous::Foreign("the recorded launcher arguments differ"),
         })
     }
@@ -90,7 +106,7 @@ impl Registration {
         host: &str,
         options: &Options,
         variables: &Environment,
-    ) -> Result<Option<Action>> {
+    ) -> Result<Action> {
         let directory = paths
             .suite_receipts
             .as_deref()
@@ -99,32 +115,15 @@ impl Registration {
         let receipt = read_entry_receipt(paths, host, server, directory)?;
         let previous = self.previous(receipt.as_ref())?;
         let blocked = |reason: &str| {
-            (options.tools != "all").then(|| Action::new(host, "achan").skipped(
+            Action::new(host, "achan").skipped(
                 "existing-mcp-entry",
                 format!(
                     "Suite preserved the existing {server} MCP entry because {reason}. Review the entry in the host configuration before retrying."
                 ),
-            ))
+            )
         };
         if let Previous::Foreign(reason) = previous {
             return Ok(blocked(reason));
-        }
-        let changed = |change| -> Result<Option<Action>> {
-            let mut action = Action::new(host, "achan");
-            action.change = change_name(change)?;
-            Ok(Some(action))
-        };
-        if self.workspace.is_none() && options.tools == "all" {
-            // Removing the setting retires only our workspace-bound entry.
-            // A named placement without the flag must survive default sync.
-            if previous != Previous::Workspace {
-                return Ok(None);
-            }
-            return changed(if options.apply {
-                undo_entry(paths, host, server, directory, Some(OWNER))?.change
-            } else {
-                plan_entry(paths, host, server, None, Some(OWNER))?.change
-            });
         }
         let mut args = vec!["mcp"];
         if let Some(dir) = self.workspace.as_deref() {
@@ -142,10 +141,12 @@ impl Registration {
             // Never adopt an existing entry, even if it already matches.
             return Ok(blocked("there is no Suite receipt"));
         }
-        changed(if options.apply {
+        let mut action = Action::new(host, "achan");
+        action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change
         } else {
             plan.change
-        })
+        })?;
+        Ok(action)
     }
 }

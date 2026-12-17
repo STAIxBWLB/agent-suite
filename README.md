@@ -118,7 +118,7 @@ An existing `~/.local/bin/achan` stays in place. For a standalone symlink, revie
 
 Without `--version`, Suite selects the latest release at or above 0.1.1. Run `asuite update achan` to upgrade. Once active, achan also participates in `asuite update`. Before rolling back to the CLI-only 0.1.0, undo registration with `asuite sync --tools achan --undo`. Preview with `asuite rollback achan --dry-run` and run `asuite rollback achan` to switch new commands to the previous installed version. Running commands keep their original version.
 
-The [0.1.1 manifest](contracts/agent-channels-v0.1.1/manifest.json) declares three read-only MCP tools, `achan_status`, `achan_pending` and `achan_inspect`. Choose the workspace according to how the host starts achan.
+The [0.1.1 manifest](contracts/agent-channels-v0.1.1/manifest.json) declares three read-only MCP tools, `achan_status`, `achan_pending` and `achan_inspect`. Suite registers achan only when you name it. Preview with `asuite sync --tools achan` and register with `asuite sync --tools achan --apply`. Default sync ignores the workspace setting and preserves existing achan entries, including those written by Suite 0.1.29.
 
 - **Use one workspace across hosts.** Add the following table by hand to `<suite home>/config.toml`. Replace the example with an absolute path to an existing directory. Keep any `version = 1` and `[[services]]` declarations. Suite only reads this file.
 
@@ -127,11 +127,13 @@ The [0.1.1 manifest](contracts/agent-channels-v0.1.1/manifest.json) declares thr
   workspace = "/absolute/path/to/workspace"
   ```
 
-  Preview with `asuite sync` and write with `asuite sync --apply`. Hosts run the stable `<suite home>/bin/achan mcp --workspace <path>` launcher. Repeat after editing the path. Removing the setting and running default sync with `--apply` restores the previous host settings for Suite-owned workspace entries.
+  Hosts run the stable `<suite home>/bin/achan mcp --workspace <path>` launcher.
 
-- **Use the host's launch directory.** Leave the setting out. Default sync skips registration. Preview with `asuite sync --tools achan` and add `--apply` to register `<suite home>/bin/achan mcp`. A later default sync preserves this entry.
+- **Use the host's launch directory.** Leave the setting out. Hosts run `<suite home>/bin/achan mcp`.
 
-Both modes leave foreign entries alone. The archive includes the API 1 console plugin at `console/plugin.ts`. It needs `ACHAN_WORKSPACE`, which the console registration format cannot pass to an individual plugin. Suite leaves the plugin unregistered in both modes. Run `asuite doctor` for setup guidance.
+After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools achan --undo`.
+
+The archive includes the API 1 console plugin at `console/plugin.ts`. It needs `ACHAN_WORKSPACE`, which the console registration format cannot pass to an individual plugin. Suite leaves the plugin unregistered in both modes. Run `asuite doctor` for setup guidance.
 
 ### Install ajob on request
 
@@ -352,7 +354,7 @@ With `--dry-run --estimate-size --json`, `size_estimate.logical_bytes` gives the
 
 ## Host sync
 
-`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Default sync (`--tools all`) skips MCP entries for opt-in tools (`include_in_all = false`) except [achan with a configured workspace](#install-achan-on-request). Name a tool with `--tools` to manage its entry. A later default `--apply` preserves named registrations that use the host's launch directory. A default `--undo` restores the previous configuration for all owned entries, including opt-in tools.
+`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Default sync (`--tools all`) skips MCP entries for opt-in tools (`include_in_all = false`), including [achan](#install-achan-on-request) with or without a configured workspace. Name a tool with `--tools` to manage its entry. A later default `--apply` preserves those registrations. A default `--undo` restores the previous configuration for all owned entries, including opt-in tools.
 
 Use `asuite sync --tools <id> --undo` to undo a single tool's integration. For example, `asuite sync --tools atask --undo` restores the host settings that preceded the atask registration. Suite uses the launcher recorded when it applied each MCP entry, so it can restore the previous settings even after a rollback to a version without an MCP server. Entries owned by other tools stay in place.
 

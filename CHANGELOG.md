@@ -4,7 +4,7 @@
 
 - Add opt-in `asuite install atask` with a minimum of 0.2.0 for macOS and Linux (glibc 2.34 or newer) on arm64 and x86_64. Bulk installs skip atask. Installation leaves host settings unchanged. Default sync skips MCP entries for opt-in tools and preserves existing entries on apply. Use `asuite sync --tools atask` to preview its per-workspace MCP entry for Claude and Codex. Add `--apply` to write it. Default `--undo` still restores owned entries. Use `asuite update atask` to upgrade and `asuite rollback atask` to return to the previous installed version.
 
-- Add opt-in `asuite install abot` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip abot. Version 0.1.0 installs only the binary and leaves MCP settings untouched. Upgrade with `asuite update abot` and return to the previous installed version with `asuite rollback abot`.
+- Add opt-in `asuite install abot` for macOS and Linux (GNU) on arm64 and x86_64. Bulk installs skip abot. The minimum version is 0.1.1, with Developer ID signed and notarized binaries for both macOS targets. Suite installs only the binary and leaves MCP settings untouched. Upgrade with `asuite update abot` and return to the previous installed version with `asuite rollback abot`.
 
 - Add opt-in `asuite install ajob` for macOS and Linux (GNU) on arm64 and x86_64. Version 0.1.0 installs only the binary and leaves jobs and schedulers untouched. Bulk installs skip ajob. Upgrade with `asuite update ajob` and return to the previous installed version with `asuite rollback ajob`.
 

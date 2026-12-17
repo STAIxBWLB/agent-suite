@@ -116,21 +116,21 @@ Without `--version`, `asuite install ajob` selects the latest release at or abov
 
 ### Install abot on request
 
-Run `asuite install abot` to install the agent-bots CLI. The bundled catalog skips `abot` in `asuite install --all`. The [0.1.0 release](https://github.com/STAIxBWLB/agent-bots/releases/tag/v0.1.0) supports arm64 and x86_64 on macOS and Linux (GNU). On macOS, the arm64 binary has an ad-hoc signature and the x86_64 binary is unsigned. Neither has Developer ID signing or notarization.
+Run `asuite install abot` to install the agent-bots CLI. The bundled catalog skips `abot` in `asuite install --all`. The [0.1.1 release](https://github.com/STAIxBWLB/agent-bots/releases/tag/v0.1.1) supports arm64 and x86_64 on macOS and Linux (GNU). Both macOS binaries are Developer ID signed and notarized.
 
 ```sh
-asuite install abot --version 0.1.0 --dry-run
-asuite install abot --version 0.1.0
+asuite install abot --version 0.1.1 --dry-run
+asuite install abot --version 0.1.1
 asuite list --local
 command -v abot
 abot --version
 ```
 
-Version 0.1.0 offers an `abot mcp` command but ships no tool manifest. Suite installs only the binary. It adds no MCP entry, skills, instruction block, console plugin or service.
+Version 0.1.1 offers an `abot mcp` command but ships no tool manifest. Suite installs only the binary. It adds no MCP entry, skills, instruction block, console plugin or service.
 
 An existing `~/.local/bin/abot` stays in place. For a standalone symlink, check its target before running the version-specific `--adopt` command in the install report (`abot_takeover` in JSON). Suite refuses to adopt a regular file.
 
-Without `--version`, Suite selects the latest release at or above 0.1.0. Run `asuite update abot` to upgrade. Once active, abot also participates in `asuite update`. Preview a rollback with `asuite rollback abot --dry-run`, then run `asuite rollback abot` to switch new invocations to the previous installed version. Running processes keep their original version.
+Without `--version`, Suite selects the latest release at or above 0.1.1. Run `asuite update abot` to upgrade. Once active, abot also participates in `asuite update`. Preview a rollback with `asuite rollback abot --dry-run`, then run `asuite rollback abot` to switch new invocations to the previous installed version. Running processes keep their original version.
 
 ### Install atask on request
 

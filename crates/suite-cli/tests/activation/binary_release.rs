@@ -24,6 +24,7 @@ impl BinaryRelease {
     // The published pin and a synthetic candidate for rejection tests.
     fn versions(&self) -> (&'static str, &'static str) {
         match self.id {
+            "abot" => ("0.1.1", "0.1.2"),
             "atask" => ("0.2.0", "0.2.1"),
             _ => ("0.1.0", "0.1.1"),
         }
@@ -143,7 +144,7 @@ esac
   mcp) exec python3 -I -u -c '{server}' '{data}' ;;"#
                 )
             }
-            // Both probes list mcp on stderr and exit 2 in abot v0.1.0.
+            // Both probes list mcp on stderr and exit 2 in abot v0.1.1.
             None if id == "abot" => {
                 r#"  --help|"manifest --json") echo 'usage: abot mcp' >&2; exit 2 ;;"#.to_owned()
             }

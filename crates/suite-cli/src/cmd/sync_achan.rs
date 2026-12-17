@@ -15,7 +15,7 @@ enum Previous {
     Absent,
     LaunchDirectory,
     Workspace,
-    Foreign,
+    Foreign(&'static str),
 }
 
 pub(super) struct Registration {
@@ -41,32 +41,18 @@ impl Registration {
         options: &Options,
         variables: &Environment,
     ) -> Option<Action> {
-        let mut action = Action::new(host, "achan");
-        action.file = paths
-            .paths
-            .get(host)
-            .and_then(|files| files.first())
-            .cloned();
-        match self
-            .reconcile(paths, host, options, variables)
-            .and_then(|change| change.map(change_name).transpose())
-        {
-            // Only default sync can omit an unselected entry. For a named
-            // selection, no change here means an existing entry blocked it.
-            Ok(None) if options.tools != "all" => Some(action.skipped(
-                "existing-mcp-entry",
-                format!(
-                    "Suite could not verify ownership of the existing {} MCP entry and left it untouched. Review the entry in the host configuration before retrying.",
-                    self.mcp.server
-                ),
-            )),
-            Ok(None) => None,
-            Ok(Some(change)) => {
-                action.change = change;
-                Some(action)
-            }
-            Err(error) => Some(action.refused(error.as_ref())),
+        let mut action = match self.reconcile(paths, host, options, variables) {
+            Ok(action) => action?,
+            Err(error) => Action::new(host, "achan").refused(error.as_ref()),
+        };
+        if action.file.is_none() {
+            action.file = paths
+                .paths
+                .get(host)
+                .and_then(|files| files.first())
+                .cloned();
         }
+        Some(action)
     }
 
     // Another tool could have used this server name. Check the recorded
@@ -76,10 +62,10 @@ impl Registration {
             return Ok(Previous::Absent);
         };
         if r.owner.as_deref() != Some(OWNER) {
-            return Ok(Previous::Foreign);
+            return Ok(Previous::Foreign("the receipt belongs to another owner"));
         }
         let Some(entry) = inspect_entry(&r.target, Some(&r.after))? else {
-            return Ok(Previous::Foreign);
+            return Ok(Previous::Foreign("the receipt lacks an installed entry"));
         };
         let (program, args) = match entry["command"].as_array().and_then(|a| a.split_first()) {
             Some((program, args)) => (program, args),
@@ -89,12 +75,12 @@ impl Registration {
             ),
         };
         if program.as_str().map(std::path::Path::new) != Some(self.launcher.as_path()) {
-            return Ok(Previous::Foreign);
+            return Ok(Previous::Foreign("the recorded launcher differs"));
         }
         Ok(match args {
             [mcp] if mcp == "mcp" => Previous::LaunchDirectory,
             [mcp, flag, _] if mcp == "mcp" && flag == "--workspace" => Previous::Workspace,
-            _ => Previous::Foreign,
+            _ => Previous::Foreign("the recorded launcher arguments differ"),
         })
     }
 
@@ -104,7 +90,7 @@ impl Registration {
         host: &str,
         options: &Options,
         variables: &Environment,
-    ) -> Result<Option<Change>> {
+    ) -> Result<Option<Action>> {
         let directory = paths
             .suite_receipts
             .as_deref()
@@ -112,23 +98,33 @@ impl Registration {
         let server = &self.mcp.server;
         let receipt = read_entry_receipt(paths, host, server, directory)?;
         let previous = self.previous(receipt.as_ref())?;
-        if previous == Previous::Foreign {
-            return Ok(None);
+        let blocked = |reason: &str| {
+            (options.tools != "all").then(|| Action::new(host, "achan").skipped(
+                "existing-mcp-entry",
+                format!(
+                    "Suite preserved the existing {server} MCP entry because {reason}. Review the entry in the host configuration before retrying."
+                ),
+            ))
+        };
+        if let Previous::Foreign(reason) = previous {
+            return Ok(blocked(reason));
         }
+        let changed = |change| -> Result<Option<Action>> {
+            let mut action = Action::new(host, "achan");
+            action.change = change_name(change)?;
+            Ok(Some(action))
+        };
         if self.workspace.is_none() && options.tools == "all" {
             // Removing the setting retires only our workspace-bound entry.
             // A named placement without the flag must survive default sync.
             if previous != Previous::Workspace {
                 return Ok(None);
             }
-            if options.apply {
-                return Ok(Some(
-                    undo_entry(paths, host, server, directory, Some(OWNER))?.change,
-                ));
-            }
-            return Ok(Some(
-                plan_entry(paths, host, server, None, Some(OWNER))?.change,
-            ));
+            return changed(if options.apply {
+                undo_entry(paths, host, server, directory, Some(OWNER))?.change
+            } else {
+                plan_entry(paths, host, server, None, Some(OWNER))?.change
+            });
         }
         let mut args = vec!["mcp"];
         if let Some(dir) = self.workspace.as_deref() {
@@ -144,11 +140,12 @@ impl Registration {
         let plan = plan_entry(paths, host, server, Some(entry), Some(OWNER))?;
         if previous == Previous::Absent && plan.change != Change::Add {
             // Never adopt an existing entry, even if it already matches.
-            return Ok(None);
+            return Ok(blocked("there is no Suite receipt"));
         }
-        if options.apply {
-            return Ok(Some(apply_entry(&plan, directory, variables)?.change));
-        }
-        Ok(Some(plan.change))
+        changed(if options.apply {
+            apply_entry(&plan, directory, variables)?.change
+        } else {
+            plan.change
+        })
     }
 }

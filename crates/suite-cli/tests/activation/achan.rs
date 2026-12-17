@@ -218,6 +218,43 @@ fn achan_preserves_foreign_entries_and_rejects_invalid_settings() {
 }
 
 #[test]
+fn achan_missing_workspace_does_not_block_services() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let workspace = f.home.join("project");
+    fs::create_dir(&workspace).unwrap();
+    let config = format!(
+        "version = 1\n[[services]]\nname = \"console\"\ntool = \"acon\"\n[tools.achan]\nworkspace = {}\n",
+        json!(workspace)
+    );
+    fs::write(&file, &config).unwrap();
+    // The release fixture supplies fake launchctl and systemctl commands.
+    let status = || f.checked(&["service", "status", "--json"]);
+    let original = status();
+    assert_eq!(original["services"][0]["name"], "console");
+    fs::remove_dir(&workspace).unwrap();
+    assert_eq!(status()["services"], original["services"]);
+    let preview = f.checked(&["service", "enable", "--json"]);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["change"], "add");
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    assert!(
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["code"] == "achan-workspace-invalid"
+                    && finding["detail"].as_str().is_some_and(|detail| {
+                        detail.contains("config.toml") && detail.contains("tools.achan.workspace")
+                    })
+            }),
+        "{doctor}"
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), config);
+}
+
+#[test]
 fn achan_named_sync_reports_existing_entry() {
     use suite_hosts::receipt::{self, Target};
 
@@ -228,7 +265,13 @@ fn achan_named_sync_reports_existing_entry() {
         r#"{ "mcpServers": { "achan": {"command":"keep"} } }"#,
     )
     .unwrap();
-    sync(&f, &["--hosts", "codex", "--tools", "achan", "--apply"]);
+    let opencode = f.home.join(".config/opencode/opencode.json");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(&opencode, r#"{"mcp":{}}"#).unwrap();
+    sync(
+        &f,
+        &["--hosts", "codex,opencode", "--tools", "achan", "--apply"],
+    );
     let target = Target {
         host: "codex".into(),
         file: f.home.join(".codex/config.toml"),
@@ -239,18 +282,36 @@ fn achan_named_sync_reports_existing_entry() {
     let (image, mut stored) = receipt::read_receipt(&path, &target).unwrap();
     stored.as_mut().unwrap().owner = Some("other".into());
     receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
+
+    // Suite recorded a different launcher for the same OpenCode server name.
+    let target = Target {
+        host: "opencode".into(),
+        file: opencode,
+        name: "achan".into(),
+    };
+    let path = receipt::receipt_path(&receipts, &target).unwrap();
+    let (image, mut stored) = receipt::read_receipt(&path, &target).unwrap();
+    let entry = br#"{"mcp":{"achan":{"command":["other","mcp"],"type":"local"}}}"#;
+    fs::write(&target.file, entry).unwrap();
+    stored.as_mut().unwrap().after = receipt::Image::new(entry, 0o600);
+    receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
     let before = (home_snapshot(&f.home), home_snapshot(&receipts));
     for args in [&["--tools", "achan"][..], &["--tools", "achan", "--apply"]] {
         let actions = sync(&f, args);
-        for host in ["claude", "codex"] {
+        for (host, cause) in [
+            ("claude", "no Suite receipt"),
+            ("codex", "another owner"),
+            ("opencode", "recorded launcher differs"),
+        ] {
             let action = find(&actions, host, "achan");
             assert_eq!(action["change"], "skipped");
             assert_eq!(action["code"], "existing-mcp-entry");
+            let reason = action["reason"].as_str().unwrap();
             assert!(
-                action["reason"]
-                    .as_str()
-                    .unwrap()
-                    .contains("existing achan MCP entry")
+                reason.contains("existing achan MCP entry")
+                    && reason.contains(cause)
+                    && reason.contains("Review the entry"),
+                "{reason}"
             );
         }
     }

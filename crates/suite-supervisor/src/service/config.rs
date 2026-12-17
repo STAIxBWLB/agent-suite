@@ -323,29 +323,6 @@ binaries = ["asuite"]
     }
 
     #[test]
-    fn achan_missing_workspace_does_not_block_services() {
-        let home = tempfile::tempdir().unwrap();
-        let file = home.path().join("config.toml");
-        let workspace = home.path().join("project");
-        fs::create_dir(&workspace).unwrap();
-        let config = format!(
-            "version = 1\n[[services]]\nname = \"console\"\ntool = \"acon\"\n[tools.achan]\nworkspace = {workspace:?}\n"
-        );
-        fs::write(&file, &config).unwrap();
-        let original = load_config(home.path(), &catalog()).unwrap();
-        fs::remove_dir(&workspace).unwrap();
-
-        let services = load_config(home.path(), &catalog()).unwrap();
-        assert_eq!(serde_json::json!(services), serde_json::json!(original));
-        let error = load_achan_workspace(home.path()).unwrap_err().to_string();
-        assert!(
-            error.contains("config.toml") && error.contains("tools.achan.workspace"),
-            "{error}"
-        );
-        assert_eq!(fs::read_to_string(&file).unwrap(), config);
-    }
-
-    #[test]
     fn declared_address_is_substituted_and_kept() {
         let services = parse(
             r#"version = 1

@@ -106,9 +106,11 @@ fn achan_without_workspace() {
     let doctor = f.checked(&["doctor", "--read-only", "--json"]);
     assert!(
         doctor["findings"].as_array().unwrap().iter().any(|x| {
-            x["repair"]
-                .as_str()
-                .is_some_and(|s| s.contains("[tools.achan]\nworkspace ="))
+            x["code"] == "achan-workspace-unset"
+                && x["repair"].as_str().is_some_and(|s| {
+                    s.contains("asuite sync --tools achan")
+                        && s.contains("[tools.achan]\nworkspace =")
+                })
         }),
         "{doctor}"
     );
@@ -247,6 +249,25 @@ fn achan_invalid_workspace_does_not_block_default_sync() {
     assert_eq!(home_snapshot(&f.home), before);
     assert!(!f.store.home().join("receipts").exists());
     assert_eq!(sync(&f, &["--apply"]), preview);
+}
+
+#[test]
+fn achan_named_sync_reports_toml_cause() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    fs::write(&file, "[tools.achan]\nworkdir = \"private-parse-input\"\n").unwrap();
+    let out = f.run(&["sync", "--tools", "achan", "--apply"]);
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        message.contains(file.to_str().unwrap())
+            && message.contains("line 2, column 1")
+            && message.contains("unknown field `workdir`, expected `workspace`")
+            && !message.contains("workdir =")
+            && !message.contains("private-parse-input")
+            && !message.contains('^'),
+        "{message}"
+    );
 }
 
 #[test]

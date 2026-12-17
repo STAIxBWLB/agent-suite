@@ -26,11 +26,22 @@ impl Registration {
     pub(super) fn load(context: &Context, mcp: &Mcp) -> Result<Self> {
         let home = context.store.home();
         let workspace = load_achan_workspace(home).map_err(|error| {
-            // The TOML diagnostic includes the source line after the parse location.
-            match error.to_string().split_once('\n') {
-                Some((location, _)) => format!("{location}. Correct the file and retry.").into(),
-                None => error,
+            // The settings loader has already formatted the TOML error. Only
+            // the lines after the caret are safe to show with the location.
+            let message = error.to_string();
+            let Some((location, detail)) = message.split_once('\n') else {
+                return error;
+            };
+            let mut lines = detail.lines();
+            if !lines.any(|line| {
+                line.trim_start()
+                    .strip_prefix('|')
+                    .is_some_and(|marker| marker.trim_start().starts_with('^'))
+            }) {
+                return format!("{location}. Correct the file and retry.").into();
             }
+            let cause = lines.collect::<Vec<_>>().join("\n").replace("\n;", ";");
+            format!("{location}: {cause}").into()
         })?;
         Ok(Self {
             launcher: home.join("bin/achan"),

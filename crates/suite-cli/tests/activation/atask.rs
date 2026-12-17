@@ -143,6 +143,38 @@ fn named_undo_ignores_unselected_receipts() {
 }
 
 #[test]
+fn named_undo_keeps_declared_server_after_binary_rename() {
+    let catalog = super::tool_catalog("1.0.0");
+    let f = Fixture::new(&catalog);
+    f.stage(
+        "fixture",
+        "1.0.0",
+        "exit 0",
+        Some(json!({"version":"1.0.0","mcp":{"server":"stable-server"}})),
+    );
+    f.checked(&["install", "fixture", "--version", "1.0.0", "--json"]);
+    let config = f.home.join(".claude.json");
+    let original = b"{ \"custom\": true }\r\n";
+    fs::write(&config, original).unwrap();
+    let sync = ["sync", "--hosts", "claude", "--tools", "fixture", "--json"];
+    f.checked(&[&sync[..], &["--direct", "--apply"]].concat());
+    let applied: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        applied["mcpServers"]["stable-server"]["command"],
+        json!(f.store.home().join("bin/fixture"))
+    );
+
+    // The manifest still declares the server, but the old direct launcher
+    // can no longer be mapped to a tool by the current catalog.
+    let renamed = catalog.replace(r#"binaries = ["fixture"]"#, r#"binaries = ["renamed"]"#);
+    assert_ne!(renamed, catalog);
+    f.set_catalog(&renamed);
+    let undo = f.checked(&[&sync[..], &["--undo"]].concat());
+    assert_eq!(super::find(&undo, "claude", "fixture")["change"], "removed");
+    assert_eq!(fs::read(config).unwrap(), original);
+}
+
+#[test]
 fn atask_opt_in_sync() {
     let f = Fixture::new(DEFAULT_CATALOG);
     install_atask_with_mcp(&f);

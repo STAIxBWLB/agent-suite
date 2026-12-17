@@ -30,7 +30,9 @@ pub(super) fn entries<'a>(
                     owners.entry(name).or_insert(tool);
                 }
             }
-            entries.retain(|(_, name), _| !owners.contains_key(name.as_str()));
+            entries.retain(|(id, name), _| {
+                !matches!(owners.get(name.as_str()), Some(Some(owner)) if owner != id)
+            });
             for (name, tool) in owners {
                 if let Some(id) = tool
                     && tools.contains(id.as_str())

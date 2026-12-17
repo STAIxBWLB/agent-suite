@@ -89,14 +89,14 @@ if [ ! -L "$data/alean" ] && [ ! -e "$data/alean.pre-suite" ]; then
   mv "$data/alean" "$data/alean.pre-suite" &&
     { ln -s "$suite/bin/alean" "$data/alean" || mv "$data/alean.pre-suite" "$data/alean"; }
 fi
-[ -L "$data/alean" ] && "$data/alean" engine status
+[ "$(readlink "$data/alean")" = "$suite/bin/alean" ] && "$data/alean" version
 ```
 
-Use the same `AGENT_SUITE_HOME` and `AGENTHUB_HOME` as the install. The launcher ignores a relative `XDG_DATA_HOME`, and so does the block. Running the block again changes nothing once the link exists. If the link cannot be made, the block puts the binary back and exits non-zero. To undo, run the first three lines of the block, then the following. Do this before you use the standalone installer again.
+Use the same `AGENT_SUITE_HOME` and `AGENTHUB_HOME` as the install. Skip the migration when the Suite home lies inside a Git repository: the plugin launcher refuses a binary reached through the repository it runs in, and the session would lose its rules. The last line fails when the data path links anywhere else. `alean engine status` still reports the optional engine. The launcher ignores a relative `XDG_DATA_HOME`, and so does the block. Running the block again changes nothing once the link exists. If the link cannot be made, the block puts the binary back and exits non-zero. To undo, run the first three lines of the block, then the following. Do this before you use the standalone installer again.
 
 ```sh
-if [ -L "$data/alean" ] && [ -f "$data/alean.pre-suite" ]; then
-  rm "$data/alean" && mv "$data/alean.pre-suite" "$data/alean"
+if [ -f "$data/alean.pre-suite" ] && { [ -L "$data/alean" ] || [ ! -e "$data/alean" ]; }; then
+  rm -f "$data/alean" && mv "$data/alean.pre-suite" "$data/alean"
 fi
 ```
 

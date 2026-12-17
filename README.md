@@ -72,13 +72,35 @@ An existing standalone symlink in `~/.local/bin/alean` stays in place. Compare t
 ```sh
 suite=${AGENT_SUITE_HOME:-${AGENTHUB_HOME:-$HOME/.agenthub}/suite}
 "$suite/bin/alean" version
-standalone=${XDG_DATA_HOME:-$HOME/.local/share}/alean/bin/alean
+case ${XDG_DATA_HOME:-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+standalone=$data/alean/bin/alean
 if [ -x "$standalone" ]; then "$standalone" version; fi
 ```
 
 To take over that symlink, use the exact command printed by the install, for example `asuite install alean --version 0.5.0 --adopt`. This leaves the standalone data directory and optional engine untouched. Suite does not download the engine or enable a service, MCP server or hook.
 
-The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. Keep plugin migration on hold if the versions differ. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
+The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. To give the plugin the version Suite activates, link the data-directory path to the Suite launcher by hand. Suite never makes this change itself. The optional engine stays in the data directory, and alean still finds it there.
+
+```sh
+suite=${AGENT_SUITE_HOME:-${AGENTHUB_HOME:-$HOME/.agenthub}/suite}
+case ${XDG_DATA_HOME:-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+data=$data/alean/bin
+if [ ! -L "$data/alean" ] && [ ! -e "$data/alean.pre-suite" ]; then
+  mv "$data/alean" "$data/alean.pre-suite" &&
+    { ln -s "$suite/bin/alean" "$data/alean" || mv "$data/alean.pre-suite" "$data/alean"; }
+fi
+[ "$(readlink "$data/alean")" = "$suite/bin/alean" ] && "$data/alean" version
+```
+
+Use the same `AGENT_SUITE_HOME` and `AGENTHUB_HOME` as the install. Skip the migration when the Suite home lies inside a Git repository: the plugin launcher refuses a binary reached through the repository it runs in, and the session would lose its rules. The last line fails when the data path links anywhere else. `alean engine status` still reports the optional engine. The launcher ignores a relative `XDG_DATA_HOME`, and so does the block. Running the block again changes nothing once the link exists. If the link cannot be made, the block puts the binary back and exits non-zero. To undo, run the first three lines of the block, then the following. Do this before you use the standalone installer again.
+
+```sh
+if [ -f "$data/alean.pre-suite" ] && { [ -L "$data/alean" ] || [ ! -e "$data/alean" ]; }; then
+  rm -f "$data/alean" && mv "$data/alean.pre-suite" "$data/alean"
+fi
+```
+
+The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
 
 ### Install achan on request
 

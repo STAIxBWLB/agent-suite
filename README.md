@@ -72,7 +72,8 @@ An existing standalone symlink in `~/.local/bin/alean` stays in place. Compare t
 ```sh
 suite=${AGENT_SUITE_HOME:-${AGENTHUB_HOME:-$HOME/.agenthub}/suite}
 "$suite/bin/alean" version
-standalone=${XDG_DATA_HOME:-$HOME/.local/share}/alean/bin/alean
+case ${XDG_DATA_HOME:-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+standalone=$data/alean/bin/alean
 if [ -x "$standalone" ]; then "$standalone" version; fi
 ```
 
@@ -81,13 +82,17 @@ To take over that symlink, use the exact command printed by the install, for exa
 The [v0.5.0 Claude plugin launcher](contracts/agent-lean-v0.5.0/) checks the data directory first, then PATH. A standalone copy can still supply an older version after adoption. To give the plugin the version Suite activates, link the data-directory path to the Suite launcher by hand. Suite never makes this change itself. The optional engine stays in the data directory, and alean still finds it there.
 
 ```sh
-data=${XDG_DATA_HOME:-$HOME/.local/share}/alean/bin
-mv "$data/alean" "$data/alean.pre-suite"
-ln -s "$suite/bin/alean" "$data/alean"
+suite=${AGENT_SUITE_HOME:-${AGENTHUB_HOME:-$HOME/.agenthub}/suite}
+case ${XDG_DATA_HOME:-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+data=$data/alean/bin
+if [ ! -L "$data/alean" ] && [ ! -e "$data/alean.pre-suite" ]; then
+  mv "$data/alean" "$data/alean.pre-suite" && ln -s "$suite/bin/alean" "$data/alean"
+fi
+ls -l "$data/alean"
 alean engine status
 ```
 
-To undo, remove the link and move `alean.pre-suite` back. Running the standalone installer again also restores the binary. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
+The launcher ignores a relative `XDG_DATA_HOME`, and so does the block. Running the block again changes nothing once the link exists. To undo, run `rm "$data/alean" && mv "$data/alean.pre-suite" "$data/alean"`. Run that before you use the standalone installer again. The plugin supplies session rules. `asuite blocks --json` displays the packaged block when declared. When the Claude config directory exists, `asuite sync --hosts claude --tools alean` reports the block as skipped because Suite cannot verify whether the plugin already delivers it.
 
 ### Install achan on request
 

@@ -131,12 +131,14 @@ fn achan_workspace_sync() {
         let config = format!("version = 1\n[tools.achan]\nworkspace = {}\n", json!(root));
         fs::write(&file, &config).unwrap();
         let previous = home_snapshot(&f.home);
-        let preview = sync(&f, &[]);
+        assert_eq!(sync(&f, &[]), json!([]));
+        assert_eq!(sync(&f, &["--apply"]), json!([]));
+        let preview = sync(&f, &["--tools", "achan"]);
         assert_eq!(home_snapshot(&f.home), previous);
         for host in ["claude", "codex"] {
             assert_eq!(find(&preview, host, "achan")["change"], change);
         }
-        assert_eq!(sync(&f, &["--apply"]), preview);
+        assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), preview);
         assert_entries(&f, json!(["mcp", "--workspace", root]));
         let config_json: Value = serde_json::from_slice(&fs::read(&opencode).unwrap()).unwrap();
         assert_eq!(
@@ -144,7 +146,7 @@ fn achan_workspace_sync() {
             json!([f.store.home().join("bin/achan"), "mcp", "--workspace", root])
         );
         let after = home_snapshot(&f.home);
-        let repeated = sync(&f, &["--apply"]);
+        let repeated = sync(&f, &["--tools", "achan", "--apply"]);
         for host in ["claude", "codex"] {
             assert_eq!(find(&repeated, host, "achan")["change"], "unchanged");
         }
@@ -167,19 +169,19 @@ fn achan_workspace_sync() {
     }
     fs::write(&file, "version = 1\n").unwrap();
     let installed = home_snapshot(&f.home);
-    let preview = sync(&f, &[]);
+    let preview = sync(&f, &["--tools", "achan"]);
     assert_eq!(home_snapshot(&f.home), installed);
     for host in ["claude", "codex"] {
-        assert_eq!(find(&preview, host, "achan")["change"], "remove");
+        assert_eq!(find(&preview, host, "achan")["change"], "replace");
     }
-    sync(&f, &["--apply"]);
-    assert_eq!(home_snapshot(&f.home), before);
-    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), preview);
+    assert_entries(&f, json!(["mcp"]));
+    sync(&f, &["--tools", "achan", "--undo"]);
     assert_eq!(home_snapshot(&f.home), before);
 }
 
 #[test]
-fn achan_invalid_workspace_skips_only_achan() {
+fn achan_default_sync_preserves_owned_entry() {
     let f = installed();
     let file = f.store.home().join("config.toml");
     let workspace = f.home.join("project");
@@ -189,8 +191,34 @@ fn achan_invalid_workspace_skips_only_achan() {
         format!("[tools.achan]\nworkspace = {}\n", json!(workspace)),
     )
     .unwrap();
-    sync(&f, &["--apply"]);
+    // 0.1.29 used the same launcher, arguments and receipt for default and named sync.
+    sync(&f, &["--tools", "achan", "--apply"]);
+    assert_entries(&f, json!(["mcp", "--workspace", workspace]));
+    let receipts = f.store.home().join("receipts");
+    let snapshot = || (home_snapshot(&f.home), home_snapshot(&receipts));
+    let before = snapshot();
+    for config in [
+        format!("[tools.achan]\nworkspace = {}\n", json!(f.home)),
+        "version = 1\n".into(),
+        "[tools.achan]\nworkspace = 1\n".into(),
+        "[broken".into(),
+    ] {
+        fs::write(&file, &config).unwrap();
+        assert_eq!(sync(&f, &[]), json!([]));
+        assert_eq!(sync(&f, &["--tools", "all", "--apply"]), json!([]));
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs::read_to_string(&file).unwrap(), config);
+    }
+    // Explicit undo still uses the receipt even if the settings cannot be parsed.
+    let undo = sync(&f, &["--tools", "achan", "--undo"]);
+    for host in ["claude", "codex"] {
+        assert_eq!(find(&undo, host, "achan")["change"], "removed");
+    }
+}
 
+#[test]
+fn achan_invalid_workspace_does_not_block_default_sync() {
+    let f = installed();
     let catalog = super::Catalog::load(f.store.home()).unwrap();
     let version = catalog
         .get("ares")
@@ -201,78 +229,63 @@ fn achan_invalid_workspace_skips_only_achan() {
         .to_string();
     f.stage("ares", &version, "exit 0", None);
     f.checked(&["install", "ares", "--version", &version, "--json"]);
-    fs::remove_dir(&workspace).unwrap();
-
-    // A broken setting must not retire the last valid registration.
-    for (value, expected) in [
-        (json!(workspace), "add"),
-        (json!("relative"), "unchanged"),
-        (json!(file), "unchanged"),
-        (json!(1), "unchanged"),
-    ] {
-        fs::write(&file, format!("[tools.achan]\nworkspace = {value}\n")).unwrap();
-        let before = home_snapshot(&f.home);
-        let preview = sync(&f, &[]);
-        assert_eq!(home_snapshot(&f.home), before);
-        let skipped = find(&preview, "config", "achan");
-        assert_eq!(skipped["change"], "skipped");
-        assert_eq!(skipped["code"], "achan-workspace-invalid");
-        assert_eq!(skipped["file"], json!(file));
-        let reason = skipped["reason"].as_str().unwrap();
-        assert!(
-            reason.contains("tools.achan.workspace")
-                && reason.contains("existing directory")
-                && reason.contains("asuite sync"),
-            "{reason}"
-        );
-        assert_eq!(preview.as_array().unwrap().len(), 3);
-        for host in ["claude", "codex"] {
-            assert_eq!(find(&preview, host, "ares")["change"], expected);
-        }
-        assert_eq!(sync(&f, &["--apply"]), preview);
-        assert_entries(&f, json!(["mcp", "--workspace", workspace]));
-    }
-    let claude: Value =
-        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
-    let codex: Value =
-        toml::from_str(&fs::read_to_string(f.home.join(".codex/config.toml")).unwrap()).unwrap();
-    for entry in [&claude["mcpServers"]["ares"], &codex["mcp_servers"]["ares"]] {
-        assert_eq!(entry["args"], json!(["mcp-shim", "ares"]));
-    }
-    let output = f.run(&["sync"]);
-    let report = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        output.status.success()
-            && report.contains("config.toml")
-            && report.contains("tools.achan.workspace"),
-        "{report}"
-    );
-    let undo = sync(&f, &["--tools", "achan", "--undo"]);
+    fs::write(
+        f.store.home().join("config.toml"),
+        "[tools.achan]\nworkspace = \"relative\"\n",
+    )
+    .unwrap();
+    let before = home_snapshot(&f.home);
+    let preview = sync(&f, &[]);
+    assert_eq!(preview.as_array().unwrap().len(), 2);
     for host in ["claude", "codex"] {
-        assert_eq!(find(&undo, host, "achan")["change"], "removed");
+        assert_eq!(find(&preview, host, "ares")["change"], "add");
     }
+    // Explicit selection must fail before even the other tool writes.
+    let named = f.run(&["sync", "--tools", "ares,achan", "--apply"]);
+    assert!(!named.status.success());
+    assert!(String::from_utf8_lossy(&named.stderr).contains("tools.achan.workspace"));
+    assert_eq!(home_snapshot(&f.home), before);
+    assert!(!f.store.home().join("receipts").exists());
+    assert_eq!(sync(&f, &["--apply"]), preview);
 }
 
 #[test]
-fn achan_preserves_foreign_entries() {
+fn achan_named_sync_rejects_invalid_config() {
     let f = installed();
     let file = f.store.home().join("config.toml");
-    let claude = f.home.join(".claude.json");
-    let foreign = br#"{ "mcpServers": { "achan": {"command":"someone-else"} } }"#;
-    fs::write(&claude, foreign).unwrap();
     let before = home_snapshot(&f.home);
-    for dir in [&f.home, f.store.home()] {
-        fs::write(
-            &file,
-            format!("[tools.achan]\nworkspace = {}\n", json!(dir)),
-        )
-        .unwrap();
-        sync(&f, &["--apply"]);
-        assert_eq!(fs::read(&claude).unwrap(), foreign);
+    for setting in [
+        json!("relative"),
+        json!(f.home.join("missing")),
+        json!(file),
+        json!(1),
+    ] {
+        fs::write(&file, format!("[tools.achan]\nworkspace = {setting}\n")).unwrap();
+        assert_invalid_config(&f, "tools.achan.workspace");
     }
-    fs::remove_file(file).unwrap();
-    sync(&f, &["--apply"]);
+    fs::write(&file, "[[services]]\nname = \"console\"\ntool = \"acon\"\n").unwrap();
+    assert_invalid_config(&f, "missing version = 1 for services");
+    fs::write(&file, "[tools.achan]\nworkspace = \"private-parse-input").unwrap();
+    assert_invalid_config(&f, "TOML parse error");
     assert_eq!(home_snapshot(&f.home), before);
+    assert!(!f.store.home().join("receipts").exists());
+}
+
+fn assert_invalid_config(f: &Fixture, cause: &str) {
+    for args in [
+        &["sync", "--tools", "achan"][..],
+        &["sync", "--tools", "achan", "--apply"],
+    ] {
+        let out = f.run(args);
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success()
+                && message.contains("config.toml")
+                && message.contains(cause)
+                && !message.contains("private-parse-input"),
+            "{args:?}: {message}"
+        );
+    }
 }
 
 #[test]
@@ -356,7 +369,7 @@ fn blocked_registrations() -> Fixture {
 }
 
 #[test]
-fn achan_default_sync_reports_existing_entry() {
+fn achan_configured_sync_preserves_foreign_entries() {
     let f = blocked_registrations();
     let receipts = f.store.home().join("receipts");
     let before = (home_snapshot(&f.home), home_snapshot(&receipts));
@@ -368,8 +381,11 @@ fn achan_default_sync_reports_existing_entry() {
     .unwrap();
     let named = sync(&f, &["--tools", "achan"]);
     assert_eq!(named.as_array().unwrap().len(), 3);
-    assert_eq!(sync(&f, &[]), named);
-    assert_eq!(sync(&f, &["--apply"]), named);
+    assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), named);
+    assert_eq!(sync(&f, &[]), json!([]));
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    fs::remove_file(f.store.home().join("config.toml")).unwrap();
+    assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), named);
     assert_eq!((home_snapshot(&f.home), home_snapshot(&receipts)), before);
 }
 

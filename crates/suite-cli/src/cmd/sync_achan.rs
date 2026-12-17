@@ -51,6 +51,15 @@ impl Registration {
             .reconcile(paths, host, options, variables)
             .and_then(|change| change.map(change_name).transpose())
         {
+            // Only default sync can omit an unselected entry. For a named
+            // selection, no change here means an existing entry blocked it.
+            Ok(None) if options.tools != "all" => Some(action.skipped(
+                "existing-mcp-entry",
+                format!(
+                    "Suite could not verify ownership of the existing {} MCP entry and left it untouched. Review the entry in the host configuration before retrying.",
+                    self.mcp.server
+                ),
+            )),
             Ok(None) => None,
             Ok(Some(change)) => {
                 action.change = change;

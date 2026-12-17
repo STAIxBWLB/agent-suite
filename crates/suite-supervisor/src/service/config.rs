@@ -79,6 +79,15 @@ pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>>
 pub fn load_achan_workspace(suite_home: &Path) -> Result<Option<String>> {
     let file = suite_home.join("config.toml");
     let (_, workspace) = settings(&file, &read_config(&file)?)?;
+    // A moved or unmounted achan workspace must not disable unrelated services.
+    if let Some(dir) = workspace.as_deref().map(Path::new)
+        && (!dir.is_absolute() || !dir.is_dir())
+    {
+        return Err(config_error(
+            &file,
+            "tools.achan.workspace must be an absolute path to an existing directory",
+        ));
+    }
     Ok(workspace)
 }
 
@@ -120,16 +129,9 @@ fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<String>)
     }
     let workspace = match raw.tools.achan.and_then(|a| a.workspace) {
         None => None,
-        Some(toml::Value::String(dir))
-            if Path::new(&dir).is_absolute() && Path::new(&dir).is_dir() =>
-        {
-            Some(dir)
-        }
+        Some(toml::Value::String(dir)) => Some(dir),
         Some(_) => {
-            return Err(config_error(
-                file,
-                "tools.achan.workspace must be an absolute path to an existing directory",
-            ));
+            return Err(config_error(file, "tools.achan.workspace must be a string"));
         }
     };
     Ok((raw.services, workspace))
@@ -318,6 +320,29 @@ binaries = ["asuite"]
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn achan_missing_workspace_does_not_block_services() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.toml");
+        let workspace = home.path().join("project");
+        fs::create_dir(&workspace).unwrap();
+        let config = format!(
+            "version = 1\n[[services]]\nname = \"console\"\ntool = \"acon\"\n[tools.achan]\nworkspace = {workspace:?}\n"
+        );
+        fs::write(&file, &config).unwrap();
+        let original = load_config(home.path(), &catalog()).unwrap();
+        fs::remove_dir(&workspace).unwrap();
+
+        let services = load_config(home.path(), &catalog()).unwrap();
+        assert_eq!(serde_json::json!(services), serde_json::json!(original));
+        let error = load_achan_workspace(home.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("config.toml") && error.contains("tools.achan.workspace"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), config);
     }
 
     #[test]

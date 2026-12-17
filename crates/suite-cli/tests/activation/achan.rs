@@ -218,6 +218,53 @@ fn achan_preserves_foreign_entries_and_rejects_invalid_settings() {
 }
 
 #[test]
+fn achan_named_sync_reports_existing_entry() {
+    use suite_hosts::receipt::{self, Target};
+
+    let f = installed();
+    // Claude has a hand-written entry. Codex has a different owner's receipt.
+    fs::write(
+        f.home.join(".claude.json"),
+        r#"{ "mcpServers": { "achan": {"command":"keep"} } }"#,
+    )
+    .unwrap();
+    sync(&f, &["--hosts", "codex", "--tools", "achan", "--apply"]);
+    let target = Target {
+        host: "codex".into(),
+        file: f.home.join(".codex/config.toml"),
+        name: "achan".into(),
+    };
+    let receipts = f.store.home().join("receipts");
+    let path = receipt::receipt_path(&receipts, &target).unwrap();
+    let (image, mut stored) = receipt::read_receipt(&path, &target).unwrap();
+    stored.as_mut().unwrap().owner = Some("other".into());
+    receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
+    let before = (home_snapshot(&f.home), home_snapshot(&receipts));
+    for args in [&["--tools", "achan"][..], &["--tools", "achan", "--apply"]] {
+        let actions = sync(&f, args);
+        for host in ["claude", "codex"] {
+            let action = find(&actions, host, "achan");
+            assert_eq!(action["change"], "skipped");
+            assert_eq!(action["code"], "existing-mcp-entry");
+            assert!(
+                action["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("existing achan MCP entry")
+            );
+        }
+    }
+    let output = f.run(&["sync", "--tools", "achan", "--hosts", "claude,codex"]);
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && report.contains("existing achan MCP entry"),
+        "{report}"
+    );
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    assert_eq!((home_snapshot(&f.home), home_snapshot(&receipts)), before);
+}
+
+#[test]
 fn achan_archive_refusals() {
     ACHAN.archive_refusals();
 }

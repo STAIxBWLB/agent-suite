@@ -124,9 +124,19 @@ include_in_all = false
 id = "achan"
 kind = "release"
 source = "STAIxBWLB/agent-channels"
-pin = "0.1.0"
+pin = "0.1.1"
 binaries = ["achan"]
 include_in_all = false
+shim = false
+console_plugin = { path = "console/plugin.ts", api = 1 }
+
+[tools.mcp]
+server = "achan"
+tools = [
+    { name = "achan_status", readOnly = true },
+    { name = "achan_pending", readOnly = true },
+    { name = "achan_inspect", readOnly = true },
+]
 
 [[tools]]
 id = "ajob"

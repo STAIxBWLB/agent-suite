@@ -24,7 +24,7 @@ impl BinaryRelease {
     // The published pin and a synthetic candidate for rejection tests.
     fn versions(&self) -> (&'static str, &'static str) {
         match self.id {
-            "abot" => ("0.1.1", "0.1.2"),
+            "abot" | "achan" => ("0.1.1", "0.1.2"),
             "atask" => ("0.2.0", "0.2.1"),
             _ => ("0.1.0", "0.1.1"),
         }
@@ -110,7 +110,7 @@ esac
             return;
         }
         // A successful manifest probe must not fall back to --help.
-        let calls = if self.id == "atask" {
+        let calls = if self.id == "atask" || (self.id == "achan" && version == "0.1.1") {
             &PROBE[..1]
         } else {
             PROBE
@@ -120,6 +120,7 @@ esac
 
     fn archive(&self, f: &Fixture, version: &str, files: &[&str]) {
         let manifest = match (self.id, version) {
+            ("achan", "0.1.1") => Some(achan::MANIFEST),
             ("atask", "0.1.0") => Some(atask::OLDER_MANIFEST),
             ("atask", "0.2.0") => Some(atask::MANIFEST),
             _ => None,
@@ -172,6 +173,12 @@ esac
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         fs::copy(&binary, dir.join("extra").join(id)).unwrap();
+        let mut files = files.to_vec();
+        if id == "achan" && version == "0.1.1" {
+            fs::create_dir_all(dir.join("console")).unwrap();
+            fs::write(dir.join("console/plugin.ts"), "// fixture\n").unwrap();
+            files.push("console/plugin.ts");
+        }
         assert!(
             f.command("tar")
                 .current_dir(&dir)
@@ -326,7 +333,7 @@ esac
         assert_eq!(home_snapshot(&f.home), hosts);
     }
 
-    fn installed_fixture(&self) -> Fixture {
+    pub(super) fn installed_fixture(&self) -> Fixture {
         let id = self.id;
         let f = self.fixture();
         let (pin, _) = self.versions();

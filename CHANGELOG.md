@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise the opt-in achan minimum to 0.1.1. Set `tools.achan.workspace` in `config.toml` to register its read-only MCP server during default sync, or use `asuite sync --tools achan` for the host's launch directory when the setting is absent. The console plugin stays unregistered until the console can pass `ACHAN_WORKSPACE` per plugin.
+
 - `asuite sync --tools <id> --undo` now restores the selected tool's MCP entries after a rollback to a version that no longer declares a server. Other tools' entries stay in place.
 
 - Add opt-in `asuite install atask` with a minimum of 0.2.0 for macOS and Linux (glibc 2.34 or newer) on arm64 and x86_64. Bulk installs skip atask. Installation leaves host settings unchanged. Default sync skips MCP entries for opt-in tools and preserves existing entries on apply. Use `asuite sync --tools atask` to preview its per-workspace MCP entry for Claude and Codex. Add `--apply` to write it. Default `--undo` still restores owned entries. Use `asuite update atask` to upgrade and `asuite rollback atask` to return to the previous installed version.

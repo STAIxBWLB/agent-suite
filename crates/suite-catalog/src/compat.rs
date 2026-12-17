@@ -74,11 +74,7 @@ pub fn evaluate(
             });
         }
 
-        let plugin = entry
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.console_plugin.as_ref())
-            .or(entry.tool.console_plugin.as_ref());
+        let plugin = entry.tool.plugin_for(entry.manifest.as_ref());
         if let Some(plugin) = plugin {
             let console = active.get("acon");
             let api = console.and_then(|entry| {

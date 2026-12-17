@@ -17,6 +17,36 @@ use suite_hosts::paths::HostEnvironment;
 // agent-hub#1781 shipped the preview-only default in this release.
 const AHUB_RELEASES_PRUNE_MIN_VERSION: Version = Version::new(0, 51, 0);
 
+/// Use the same setting for host alignment and the diagnostic shown by doctor.
+pub(crate) fn achan_workspace(home: &Path, findings: &mut Vec<Finding>) -> Option<String> {
+    match crate::service::load_achan_workspace(home) {
+        Ok(Some(dir)) => {
+            findings.push(finding(
+                "achan-console-unavailable",
+                "The achan console plugin is unregistered. Console registrations cannot pass ACHAN_WORKSPACE to a single plugin.",
+                "Use the read-only achan MCP tools or run achan status in the configured workspace.",
+            ));
+            Some(dir)
+        }
+        Ok(None) => {
+            findings.push(finding(
+                "achan-workspace-unset",
+                "Default sync skips achan MCP and the console plugin is unregistered. Named sync uses the host launch directory.",
+                format!("For a fixed MCP workspace, add this to {} and preview with asuite sync:\n[tools.achan]\nworkspace = \"/absolute/path/to/workspace\"", home.join("config.toml").display()),
+            ));
+            None
+        }
+        Err(error) => {
+            findings.push(finding(
+                "achan-workspace-invalid",
+                error.to_string(),
+                "Correct tools.achan.workspace and rerun asuite doctor.",
+            ));
+            None
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Doctor {
     pub findings: Vec<Finding>,

@@ -1,4 +1,8 @@
-use super::binary_release::BinaryRelease;
+use super::{Fixture, Value, binary_release::BinaryRelease, find, home_snapshot, json};
+use std::fs;
+
+pub(super) const MANIFEST: &str =
+    include_str!("../../../../contracts/agent-channels-v0.1.1/manifest.json");
 
 const ACHAN: BinaryRelease = BinaryRelease {
     id: "achan",
@@ -11,8 +15,206 @@ fn achan_bundled_preview() {
 }
 
 #[test]
-fn achan_binary_only_lifecycle() {
-    ACHAN.binary_only_lifecycle();
+fn achan_manifest_lifecycle() {
+    ACHAN.lifecycle("0.1.0", "0.1.1", |manifest, version, actions| {
+        if version == "0.1.0" {
+            assert!(manifest.is_none());
+            assert_eq!(actions, &json!([]));
+            return;
+        }
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest.name.as_deref(), Some("achan"));
+        assert_eq!(
+            manifest.console_plugin.as_ref().unwrap().path,
+            "console/plugin.ts"
+        );
+        assert_eq!(manifest.mcp.as_ref().unwrap().tools.len(), 3);
+        assert_eq!(actions.as_array().unwrap().len(), 2);
+        for host in ["claude", "codex"] {
+            assert_eq!(find(actions, host, "achan")["change"], "add");
+        }
+    });
+}
+
+fn installed() -> Fixture {
+    let f = ACHAN.installed_fixture();
+    fs::create_dir(f.home.join(".claude")).unwrap();
+    fs::create_dir_all(f._temp.path().join("hub/console")).unwrap();
+    assert!(
+        f.store
+            .version_dir("achan", &"0.1.1".parse().unwrap())
+            .join("console/plugin.ts")
+            .is_file()
+    );
+    f
+}
+
+fn sync(f: &Fixture, args: &[&str]) -> Value {
+    let mut actions = f.checked(&[&["sync", "--json"][..], args].concat());
+    actions
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["code"] != "host-not-installed");
+    assert!(
+        !f._temp
+            .path()
+            .join("hub/console/plugins/achan.json")
+            .exists()
+    );
+    actions
+}
+
+fn assert_entries(f: &Fixture, args: Value) {
+    let claude: Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
+    let codex: Value =
+        toml::from_str(&fs::read_to_string(f.home.join(".codex/config.toml")).unwrap()).unwrap();
+    assert_eq!(claude["mcpServers"]["foreign"]["command"], "keep");
+    for entry in [
+        &claude["mcpServers"]["achan"],
+        &codex["mcp_servers"]["achan"],
+    ] {
+        assert_eq!(entry["command"], json!(f.store.home().join("bin/achan")));
+        assert_eq!(entry["args"], args);
+    }
+    let grants = codex["mcp_servers"]["achan"]["tools"].as_object().unwrap();
+    assert_eq!(grants.len(), 3);
+    for name in ["achan_status", "achan_pending", "achan_inspect"] {
+        assert_eq!(grants[name]["approval_mode"], "approve");
+    }
+}
+
+#[test]
+fn achan_without_workspace() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    fs::remove_file(&file).unwrap();
+    let before = home_snapshot(&f.home);
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    let preview = sync(&f, &["--tools", "achan"]);
+    assert_eq!(preview.as_array().unwrap().len(), 2);
+    assert_eq!(home_snapshot(&f.home), before);
+    assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), preview);
+    assert_entries(&f, json!(["mcp"]));
+    let after = home_snapshot(&f.home);
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    let repeated = sync(&f, &["--tools", "achan", "--apply"]);
+    for host in ["claude", "codex"] {
+        assert_eq!(find(&repeated, host, "achan")["change"], "unchanged");
+    }
+    assert_eq!(home_snapshot(&f.home), after);
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    assert!(
+        doctor["findings"].as_array().unwrap().iter().any(|x| {
+            x["repair"]
+                .as_str()
+                .is_some_and(|s| s.contains("[tools.achan]\nworkspace ="))
+        }),
+        "{doctor}"
+    );
+    sync(&f, &["--tools", "achan", "--undo"]);
+    assert_eq!(home_snapshot(&f.home), before);
+    assert!(!file.exists());
+}
+
+#[test]
+fn achan_workspace_sync() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let opencode = f.home.join(".config/opencode/opencode.json");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(&opencode, b"{ \"mcp\": {} }\n").unwrap();
+    let before = home_snapshot(&f.home);
+    for (dir, change) in [("first workspace", "add"), ("second", "replace")] {
+        let root = f._temp.path().join(dir);
+        fs::create_dir(&root).unwrap();
+        let config = format!("version = 1\n[tools.achan]\nworkspace = {}\n", json!(root));
+        fs::write(&file, &config).unwrap();
+        let previous = home_snapshot(&f.home);
+        let preview = sync(&f, &[]);
+        assert_eq!(home_snapshot(&f.home), previous);
+        for host in ["claude", "codex"] {
+            assert_eq!(find(&preview, host, "achan")["change"], change);
+        }
+        assert_eq!(sync(&f, &["--apply"]), preview);
+        assert_entries(&f, json!(["mcp", "--workspace", root]));
+        let config_json: Value = serde_json::from_slice(&fs::read(&opencode).unwrap()).unwrap();
+        assert_eq!(
+            config_json["mcp"]["achan"]["command"],
+            json!([f.store.home().join("bin/achan"), "mcp", "--workspace", root])
+        );
+        let after = home_snapshot(&f.home);
+        let repeated = sync(&f, &["--apply"]);
+        for host in ["claude", "codex"] {
+            assert_eq!(find(&repeated, host, "achan")["change"], "unchanged");
+        }
+        assert_eq!(home_snapshot(&f.home), after);
+        let doctor = f.checked(&["doctor", "--json"]);
+        let findings = doctor["findings"].as_array().unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|x| x["code"] == "achan-console-unavailable"
+                    && x["detail"].as_str().unwrap().contains("ACHAN_WORKSPACE"))
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|x| x["code"].as_str().unwrap().starts_with("host-entry")),
+            "{doctor}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), config);
+    }
+    fs::write(&file, "version = 1\n").unwrap();
+    let installed = home_snapshot(&f.home);
+    let preview = sync(&f, &[]);
+    assert_eq!(home_snapshot(&f.home), installed);
+    for host in ["claude", "codex"] {
+        assert_eq!(find(&preview, host, "achan")["change"], "remove");
+    }
+    sync(&f, &["--apply"]);
+    assert_eq!(home_snapshot(&f.home), before);
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    assert_eq!(home_snapshot(&f.home), before);
+}
+
+#[test]
+fn achan_preserves_foreign_entries_and_rejects_invalid_settings() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let claude = f.home.join(".claude.json");
+    let foreign = br#"{ "mcpServers": { "achan": {"command":"someone-else"} } }"#;
+    fs::write(&claude, foreign).unwrap();
+    let before = home_snapshot(&f.home);
+    for value in [
+        json!("relative"),
+        json!(f.home.join("missing")),
+        json!(claude),
+        json!(1),
+    ] {
+        fs::write(&file, format!("[tools.achan]\nworkspace = {value}\n")).unwrap();
+        let out = f.run(&["sync", "--apply"]);
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success()
+                && message.contains("config.toml")
+                && message.contains("tools.achan.workspace"),
+            "{message}"
+        );
+        assert_eq!(home_snapshot(&f.home), before);
+    }
+    for dir in [&f.home, f.store.home()] {
+        fs::write(
+            &file,
+            format!("[tools.achan]\nworkspace = {}\n", json!(dir)),
+        )
+        .unwrap();
+        sync(&f, &["--apply"]);
+        assert_eq!(fs::read(&claude).unwrap(), foreign);
+    }
+    fs::remove_file(file).unwrap();
+    sync(&f, &["--apply"]);
+    assert_eq!(home_snapshot(&f.home), before);
 }
 
 #[test]

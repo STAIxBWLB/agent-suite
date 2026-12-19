@@ -1,6 +1,6 @@
 {
   "name": "@staix/vault-mem",
-  "version": "0.19.2",
+  "version": "0.26.0",
   "mcp": {
     "server": "vmem",
     "shared": true,

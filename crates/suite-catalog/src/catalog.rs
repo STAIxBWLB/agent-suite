@@ -265,7 +265,7 @@ mod tests {
             .filter(|tool| tool.compiled.is_some())
             .map(|tool| tool.id.as_str())
             .collect();
-        assert_eq!(enrolled, ["ahub", "arev"]);
+        assert_eq!(enrolled, ["ahub", "vmem", "arev"]);
     }
 
     #[test]

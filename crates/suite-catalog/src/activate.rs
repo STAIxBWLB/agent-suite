@@ -12,7 +12,7 @@ use std::{
     fs, io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{PermissionsExt, symlink},
+        fs::{MetadataExt, PermissionsExt, symlink},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -186,21 +186,37 @@ pub fn activate_with_previous(
         let tool = catalog
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
-        let alias = (tool.id == "asuite" && !catalog_owns_alias(catalog)).then_some(ASUITE_ALIAS);
+        let alias =
+            (tool.id == "asuite" && !catalog_owns_alias(catalog, &bin)).then_some(ASUITE_ALIAS);
         for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
             let stable = bin.join(binary);
-            if Some(binary) == alias {
-                provision_alias(&bin)?;
-            } else if binary.eq_ignore_ascii_case(ASUITE_ALIAS) {
-                // A catalog tool now owns the name: take back the alias script.
-                release_alias(&stable)?;
-            }
-            if Some(binary) != alias && !link(&stable, Path::new(LAUNCHER), false)? {
-                return Err(format!("foreign suite launcher {}", stable.display()).into());
-            }
             fs::create_dir_all(user_bin)?;
             let user = user_bin.join(binary);
-            if user == stable {
+            let shared = same_entry_dir(user_bin, &bin);
+            if Some(binary) == alias {
+                let dotfiles = user_bin.parent().map(|local| local.join(DOTFILES_ASUITE));
+                match provision_alias(&bin, dotfiles.as_deref())? {
+                    AliasState::Written => {}
+                    AliasState::Repointed if shared => {
+                        repointed_links.push(user);
+                        continue;
+                    }
+                    AliasState::Repointed => {}
+                    AliasState::Foreign => {
+                        preserved_links.push(stable);
+                        continue;
+                    }
+                }
+            } else {
+                if binary.eq_ignore_ascii_case(ASUITE_ALIAS) {
+                    // A catalog tool now owns the name: take back the alias script.
+                    release_alias(&stable)?;
+                }
+                if !link(&stable, Path::new(LAUNCHER), false)? {
+                    return Err(format!("foreign suite launcher {}", stable.display()).into());
+                }
+            }
+            if shared {
                 continue;
             }
             // `--adopt` names the catalog binaries, never the alias.
@@ -320,20 +336,44 @@ pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether a catalog tool lists the alias name. Case is ignored because the
-/// Suite home may sit on a case-insensitive file system.
-fn catalog_owns_alias(catalog: &Catalog) -> bool {
+/// Whether a catalog tool owns the alias name: it lists `ast`, or lists
+/// another case of it that the file system resolves to the same `bin` entry.
+fn catalog_owns_alias(catalog: &Catalog, bin: &Path) -> bool {
+    let alias = fs::symlink_metadata(bin.join(ASUITE_ALIAS)).ok();
     catalog
         .tools
         .iter()
         .flat_map(|tool| &tool.binaries)
-        .any(|name| name.eq_ignore_ascii_case(ASUITE_ALIAS))
+        .any(|name| {
+            name == ASUITE_ALIAS
+                || name.eq_ignore_ascii_case(ASUITE_ALIAS)
+                    && alias.as_ref().is_some_and(|alias| {
+                        fs::symlink_metadata(bin.join(name)).is_ok_and(|entry| {
+                            (entry.dev(), entry.ino()) == (alias.dev(), alias.ino())
+                        })
+                    })
+        })
+}
+
+/// Whether two directories are the same one, as when the Suite home is
+/// `~/.local` and its `bin` is the PATH directory.
+fn same_entry_dir(left: &Path, right: &Path) -> bool {
+    matches!(
+        (left.canonicalize(), right.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+enum AliasState {
+    Written,
+    Repointed,
+    Foreign,
 }
 
 /// Write `bin/ast` as a script that runs `bin/asuite`. The launcher then sees
 /// the name `asuite`, so a launcher copied by a release without the alias
-/// still serves it. A file this function did not write is refused.
-fn provision_alias(bin: &Path) -> Result<()> {
+/// still serves it. Another file or link is reported as foreign and kept.
+fn provision_alias(bin: &Path, dotfiles: Option<&Path>) -> Result<AliasState> {
     let path = bin.join(ASUITE_ALIAS);
     let target = bin.canonicalize()?.join("asuite");
     let mut script = ALIAS_HEADER.to_vec();
@@ -350,21 +390,34 @@ fn provision_alias(bin: &Path) -> Result<()> {
         Ok(metadata) if metadata.is_file() => {
             let current = fs::read(&path)?;
             if current == script {
-                return Ok(());
+                return Ok(AliasState::Written);
             }
             if !current.starts_with(ALIAS_HEADER) {
-                return Err(format!("foreign suite launcher {}", path.display()).into());
+                return Ok(AliasState::Foreign);
             }
         }
         // A launcher link left by a catalog tool that no longer lists the name.
         Ok(metadata)
             if metadata.file_type().is_symlink() && link_matches(&path, Path::new(LAUNCHER)) => {}
-        Ok(_) => return Err(format!("foreign suite launcher {}", path.display()).into()),
+        // The dotfiles alias, when the Suite home's bin is the PATH directory.
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                && dotfiles.is_some_and(|dotfiles| link_matches(&path, dotfiles)) =>
+        {
+            write_alias(bin, &path, &script)?;
+            return Ok(AliasState::Repointed);
+        }
+        Ok(_) => return Ok(AliasState::Foreign),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    write_alias(bin, &path, &script)?;
+    Ok(AliasState::Written)
+}
+
+fn write_alias(bin: &Path, path: &Path, script: &[u8]) -> Result<()> {
     let temporary = Builder::new().prefix(".alias-").tempfile_in(bin)?;
-    fs::write(temporary.path(), &script)?;
+    fs::write(temporary.path(), script)?;
     temporary
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o755))?;
@@ -593,16 +646,22 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_binary_in_any_case_owns_the_alias() {
+    fn a_catalog_binary_owns_the_alias_by_file_system_entry() {
         let catalog = |binaries: &str| {
             Catalog::parse(&format!(
                 "version = 1\n[[tools]]\nid = \"asuite\"\nkind = \"release\"\nsource = \"example/fixture\"\npin = \"1.0.0\"\nbinaries = [\"asuite\"]\n\n[[tools]]\nid = \"other\"\nkind = \"release\"\nsource = \"example/other\"\npin = \"1.0.0\"\nbinaries = [{binaries}]\n"
             ))
             .unwrap()
         };
-        assert!(!catalog_owns_alias(&catalog("\"other\"")));
-        assert!(catalog_owns_alias(&catalog("\"ast\"")));
-        assert!(catalog_owns_alias(&catalog("\"AST\"")));
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path();
+        assert!(!catalog_owns_alias(&catalog("\"other\""), bin));
+        assert!(catalog_owns_alias(&catalog("\"ast\""), bin));
+        // Another case owns it only where the file system folds case.
+        assert!(!catalog_owns_alias(&catalog("\"AST\""), bin));
+        symlink(LAUNCHER, bin.join("AST")).unwrap();
+        let folded = fs::symlink_metadata(bin.join(ASUITE_ALIAS)).is_ok();
+        assert_eq!(catalog_owns_alias(&catalog("\"AST\""), bin), folded);
     }
 
     #[test]

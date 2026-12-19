@@ -365,6 +365,60 @@ binaries = ["asuite"]
 }
 
 #[test]
+fn asuite_activation_manages_the_ast_alias() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/fixture"
+pin = "1.0.0"
+binaries = ["asuite"]
+"#,
+    );
+    fixture.set_release_latest("1.0.0");
+    fixture.stage(
+        "asuite",
+        "1.0.0",
+        "printf 'staged asuite %s\\n' \"$*\"",
+        None,
+    );
+    let alias = fixture.bin("ast");
+    let dotfiles = fixture.home.join(".local/share/dotfiles/asuite/bin/asuite");
+    fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+    fs::write(&dotfiles, "dotfiles copy").unwrap();
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    let stable = fixture.store.home().join("bin/ast");
+
+    symlink(&dotfiles, &alias).unwrap();
+    let report = fixture.checked(&["install", "asuite", "--version", "1.0.0", "--json"]);
+    assert_eq!(report["repointed_links"], json!([alias]));
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    assert_eq!(fs::read_link(&alias).unwrap(), stable);
+    assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "dotfiles copy");
+
+    let output = fixture.command(&alias).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"staged asuite --version\n");
+
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, "foreign").unwrap();
+    let report = fixture.checked(&[
+        "install",
+        "asuite",
+        "--version",
+        "1.0.0",
+        "--adopt",
+        "--json",
+    ]);
+    assert_eq!(report["preserved_links"], json!([alias]));
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "foreign");
+}
+
+#[test]
 fn implicit_targets_follow_the_registry_above_the_minimum() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.set_release_latest("1.1.0");

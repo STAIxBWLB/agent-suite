@@ -20,6 +20,8 @@ use std::{
 use tempfile::Builder;
 
 pub const LAUNCHER: &str = ".asuite-launcher";
+/// Short name `asuite` owns beside its catalog binaries. The launcher runs it as `asuite`.
+pub const ASUITE_ALIAS: &str = "ast";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VersionChange {
@@ -182,7 +184,8 @@ pub fn activate_with_previous(
         let tool = catalog
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
-        for binary in &tool.binaries {
+        let alias = (tool.id == "asuite").then_some(ASUITE_ALIAS);
+        for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
             let stable = bin.join(binary);
             if !link(&stable, Path::new(LAUNCHER), false)? {
                 return Err(format!("foreign suite launcher {}", stable.display()).into());
@@ -192,7 +195,8 @@ pub fn activate_with_previous(
             if user == stable {
                 continue;
             }
-            match user_link(&user, &stable, adopt)? {
+            // `--adopt` names the catalog binaries, never the alias.
+            match user_link(&user, &stable, adopt && Some(binary) != alias)? {
                 UserLink::Linked => {}
                 UserLink::Repointed => repointed_links.push(user),
                 UserLink::Preserved => preserved_links.push(user),
@@ -421,7 +425,8 @@ fn same_target(path: &Path, left: &Path, right: &Path) -> bool {
 
 /// Where `dot ai suite install` keeps its own asuite copy, relative to the
 /// parent of the user's bin directory (`~/.local`). That copy never follows
-/// `asuite update`, so activation takes over a PATH link that names it.
+/// `asuite update`, so activation takes over an `asuite` or `ast` PATH link
+/// that names it.
 const DOTFILES_ASUITE: &str = "share/dotfiles/asuite/bin/asuite";
 
 #[derive(Debug, PartialEq)]
@@ -432,7 +437,8 @@ enum UserLink {
 }
 
 fn user_link(user: &Path, stable: &Path, adopt: bool) -> Result<UserLink> {
-    let dotfiles = user.file_name() == Some("asuite".as_ref())
+    let dotfiles = [Some("asuite".as_ref()), Some(ASUITE_ALIAS.as_ref())]
+        .contains(&user.file_name())
         && user
             .parent()
             .and_then(Path::parent)
@@ -533,6 +539,15 @@ mod tests {
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&asuite).unwrap(), stable);
+
+        let alias = user_bin.join(ASUITE_ALIAS);
+        symlink(&dotfiles, &alias).unwrap();
+        let stable_alias = temp.path().join("suite/bin").join(ASUITE_ALIAS);
+        assert_eq!(
+            user_link(&alias, &stable_alias, false).unwrap(),
+            UserLink::Repointed
+        );
+        assert_eq!(fs::read_link(&alias).unwrap(), stable_alias);
 
         let other = user_bin.join("ahub");
         symlink(&dotfiles, &other).unwrap();

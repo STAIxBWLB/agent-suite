@@ -40,6 +40,11 @@ fn run() -> Result<()> {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("invalid launcher name")?;
+        let name = if name == activate::ASUITE_ALIAS {
+            "asuite"
+        } else {
+            name
+        };
         if suite_shim::launch::TOOLS.contains(&name)
             && std::fs::read_link(home.join("bin").join(suite_shim::launch::INSTALLED))
                 .is_ok_and(|target| target == Path::new("asuite"))

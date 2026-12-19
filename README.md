@@ -195,6 +195,8 @@ An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asu
 
 When `$HOME/.local/bin/asuite` is a symlink to the copy that `dot ai suite install` keeps in `$HOME/.local/share/dotfiles/asuite/bin/asuite`, `asuite install asuite`, `asuite update asuite` and `asuite rollback asuite` repoint it to the Suite launcher, and the report names the link. The dotfiles copy stays in place for `dot` to use. A link to any other target or a regular file is left alone.
 
+Activating asuite also manages the short alias `ast`. It links `bin/ast` in the Suite home to the launcher and `$HOME/.local/bin/ast` to that path, and runs `ast` as the current `asuite`. A missing `ast` link is created, and one to the dotfiles copy is repointed the same way. A regular file or a link to any other target stays and is listed as preserved, even with `--adopt`.
+
 Preview `asuite install asuite --dry-run` first. If the preview holds a newer version, keep the current executable and check the release before continuing. The following example backs up the standalone file, uses it to create a managed launcher, and restores the file if no launcher appears.
 
 ```sh

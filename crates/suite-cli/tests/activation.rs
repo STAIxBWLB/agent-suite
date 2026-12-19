@@ -4082,6 +4082,11 @@ fn arev_setup_entries_move_to_the_shim_and_report_aligned() {
         .split("[[tools]]")
         .find(|tool| tool.contains("id = \"arev\""))
         .unwrap()
+        // A release tool takes no compiled entry.
+        .lines()
+        .filter(|line| !line.starts_with("compiled = "))
+        .collect::<Vec<_>>()
+        .join("\n")
         .replace("kind = \"npm\"", "kind = \"release\"")
         .replace(
             "source = \"@staix/agent-review\"",

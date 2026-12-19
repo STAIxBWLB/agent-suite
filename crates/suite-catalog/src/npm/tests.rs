@@ -34,7 +34,7 @@ impl Registry {
         let address = server.local_addr().unwrap();
         let url = format!("http://{address}");
         let main = json!({
-            "name": MAIN, "version": VERSION, "bin": {"fixture": "bin.js"},
+            "name": MAIN, "version": VERSION, "bin": {"fixture": "bin.js", "fixture-jit": "bin.js"},
             "dependencies": {DEP: "^1.0.0"},
         });
         let dep = json!({
@@ -223,4 +223,227 @@ binaries = ["fixture"]
     let cache = tempfile::tempdir().unwrap();
     run_install(&trusted, cache.path(), &registry.url).unwrap();
     assert!(!trusted.join("node_modules").join(DEP).join(MARKER).exists());
+}
+
+const TARGET: &str = "aarch64-apple-darwin";
+const COMPILED_CATALOG: &str = r#"version = 1
+[[tools]]
+id = "fixture"
+kind = "npm"
+source = "asuite-fixture"
+binaries = ["fixture", "fixture-jit"]
+compiled = { source = "example/fixture", binaries = ["fixture"] }
+"#;
+
+/// A release archive and its checksum file, keyed by asset name.
+fn compiled_assets(
+    entries: &[(&str, &[u8], u32)],
+    checksum: Option<&str>,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    for (path, contents, mode) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(*mode);
+        header.set_size(contents.len() as u64);
+        header.set_entry_type(tar::EntryType::Regular);
+        // Written raw so that a test can carry a path append_data refuses.
+        let name = &mut header.as_gnu_mut().unwrap().name;
+        name[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_cksum();
+        archive.append(&header, *contents).unwrap();
+    }
+    let archive = archive.into_inner().unwrap().finish().unwrap();
+    let stem = format!("fixture-v{VERSION}-{TARGET}");
+    let digest = checksum.map_or_else(|| format!("{:x}", Sha256::digest(&archive)), str::to_owned);
+    BTreeMap::from([
+        (
+            format!("{stem}.sha256"),
+            format!("{digest}  {stem}.tar.gz\n").into_bytes(),
+        ),
+        (format!("{stem}.tar.gz"), archive),
+    ])
+}
+
+fn serve_assets(
+    assets: &BTreeMap<String, Vec<u8>>,
+) -> impl Fn(&str, &Path) -> std::result::Result<(), DownloadError> + '_ {
+    |url, path| {
+        let prefix = format!("https://github.com/example/fixture/releases/download/v{VERSION}/");
+        let name = url
+            .strip_prefix(&prefix)
+            .expect("asset URL from compiled.source");
+        let bytes = assets.get(name).ok_or(DownloadError::NotFound)?;
+        fs::write(path, bytes).map_err(|_| DownloadError::Write)
+    }
+}
+
+const RUNS: &[u8] = b"#!/bin/sh\nexit 0\n";
+
+#[test]
+fn compiled_assets_replace_listed_binaries_and_404_keeps_jit() {
+    let registry = Registry::new();
+    let catalog = Catalog::parse(COMPILED_CATALOG).unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    let version = Version::parse(VERSION).unwrap();
+    let assets = compiled_assets(&[("fixture-v1/fixture", RUNS, 0o755)], None);
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("store"));
+    let receipt = store
+        .install_staged(tool, &version, |root| {
+            stage_with(
+                root,
+                tool,
+                &version,
+                &registry.url,
+                Some(TARGET),
+                serve_assets(&assets),
+            )
+        })
+        .unwrap();
+    let root = store.version_dir(&tool.id, &version);
+    verify_tree(&root, &receipt).unwrap();
+    assert_eq!(
+        receipt.binaries["fixture"],
+        Path::new("compiled/fixture-v1/fixture")
+    );
+    assert_eq!(
+        receipt.binaries["fixture-jit"],
+        Path::new("node_modules/.bin/fixture-jit")
+    );
+    let archive = &assets[&format!("fixture-v{VERSION}-{TARGET}.tar.gz")];
+    assert_eq!(
+        receipt.compiled_sha256,
+        Some(format!("{:x}", Sha256::digest(archive)))
+    );
+    assert!(
+        root.join("node_modules")
+            .join(MAIN)
+            .join("package.json")
+            .is_file()
+    );
+
+    for missing in [".tar.gz", ".sha256"] {
+        let mut partial = assets.clone();
+        partial.retain(|name, _| !name.ends_with(missing));
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store"));
+        let receipt = store
+            .install_staged(tool, &version, |root| {
+                stage_with(
+                    root,
+                    tool,
+                    &version,
+                    &registry.url,
+                    Some(TARGET),
+                    serve_assets(&partial),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            receipt.binaries["fixture"],
+            Path::new("node_modules/.bin/fixture")
+        );
+        assert_eq!(receipt.compiled_sha256, None);
+        assert!(
+            !store
+                .version_dir(&tool.id, &version)
+                .join("compiled")
+                .exists()
+        );
+    }
+}
+
+/// Stages a fake JIT entry, then the compiled assets, through the store.
+fn install_compiled(
+    store: &Store,
+    tool: &Tool,
+    target: Option<&str>,
+    fetch: impl Fn(&str, &Path) -> std::result::Result<(), DownloadError>,
+) -> Result<crate::store::InstallReceipt> {
+    use std::os::unix::fs::PermissionsExt;
+    let version = Version::parse(VERSION).unwrap();
+    store.install_staged(tool, &version, |root| {
+        let bin = root.join("node_modules/.bin");
+        fs::create_dir_all(&bin)?;
+        let mut staged = StagedPackage::default();
+        for name in &tool.binaries {
+            fs::write(bin.join(name), RUNS)?;
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755))?;
+            staged
+                .binaries
+                .insert(name.clone(), PathBuf::from("node_modules/.bin").join(name));
+        }
+        stage_compiled(root, tool, &version, target, fetch, &mut staged)?;
+        Ok(staged)
+    })
+}
+
+#[test]
+fn unusable_compiled_assets_fail_the_install_and_leave_no_version() {
+    let catalog = Catalog::parse(COMPILED_CATALOG).unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    let version = Version::parse(VERSION).unwrap();
+    let wrong = "0".repeat(64);
+    let cases: [(&str, BTreeMap<String, Vec<u8>>); 4] = [
+        (
+            "archive SHA-256 mismatch",
+            compiled_assets(&[("fixture", RUNS, 0o755)], Some(&wrong)),
+        ),
+        (
+            "archive has no binary fixture",
+            compiled_assets(&[("other", RUNS, 0o755)], None),
+        ),
+        (
+            "unsafe archive path: ../fixture",
+            compiled_assets(&[("../fixture", RUNS, 0o755)], None),
+        ),
+        (
+            "fixture --version failed",
+            compiled_assets(&[("fixture", b"#!/bin/sh\nexit 3\n", 0o755)], None),
+        ),
+    ];
+    for (expected, assets) in &cases {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store"));
+        let error = install_compiled(&store, tool, Some(TARGET), serve_assets(assets))
+            .err()
+            .unwrap_or_else(|| panic!("accepted assets with {expected}"))
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(
+            error.contains(&format!("fixture {VERSION} compiled executable for {TARGET} (fixture-v{VERSION}-{TARGET}.tar.gz)")),
+            "{error}"
+        );
+        assert!(!store.version_dir(&tool.id, &version).exists());
+        assert_eq!(
+            fs::read_dir(store.package_dir(&tool.id)).unwrap().count(),
+            0
+        );
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("store"));
+    let error = install_compiled(&store, tool, Some(TARGET), |_, _| {
+        Err(DownloadError::Access("403".into()))
+    })
+    .err()
+    .expect("a refused download must fail")
+    .to_string();
+    assert!(error.contains("HTTP 403"), "{error}");
+    assert!(!store.version_dir(&tool.id, &version).exists());
+}
+
+#[test]
+fn unsupported_target_keeps_jit_without_fetching() {
+    let catalog = Catalog::parse(COMPILED_CATALOG).unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("store"));
+    let receipt = install_compiled(&store, tool, None, |url, _| panic!("fetched {url}")).unwrap();
+    assert_eq!(
+        receipt.binaries["fixture"],
+        Path::new("node_modules/.bin/fixture")
+    );
+    assert_eq!(receipt.compiled_sha256, None);
 }

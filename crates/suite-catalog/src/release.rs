@@ -6,11 +6,11 @@ use crate::{
 use flate2::read::GzDecoder;
 use semver::Version;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -67,7 +67,7 @@ fn curl_failure(operation: &str, exit: Option<i32>, status: &str, stderr: &[u8])
     }
 }
 
-enum DownloadError {
+pub(crate) enum DownloadError {
     NotFound,
     Access(String),
     Write,
@@ -94,35 +94,59 @@ fn prepare_for_target<'a>(
 ) -> Result<PreparedInstall<'a>> {
     store.prepare_install(tool, version, |directory| {
         let assets = tempfile::tempdir_in(directory.parent().ok_or("missing staging parent")?)?;
-        let (archive_name, checksum_name) = asset_names(&tool.id, version, target);
-        let archive = assets.path().join(&archive_name);
-        let checksum = assets.path().join(&checksum_name);
-        let base = format!(
-            "https://github.com/{}/releases/download/v{version}",
-            tool.source
-        );
-        for (name, path) in [(&archive_name, &archive), (&checksum_name, &checksum)] {
-            fetch(&format!("{base}/{name}"), path).map_err(|error| match error {
-                DownloadError::NotFound => format!(
-                    "{} {version} release asset unavailable for {target} ({name}, HTTP 404). Check the release version and published targets.", tool.id
-                ),
-                DownloadError::Access(status) => format!(
-                    "{} {version} download failed for {target} ({name}, HTTP {status}). The release host refused or rate-limited the request. Wait and retry later.", tool.id
-                ),
-                DownloadError::Write => format!(
-                    "{} {version} download failed for {target}. Could not write {name}. Check disk space and permissions, then retry.", tool.id
-                ),
-                DownloadError::Failed(reason) => format!(
-                    "{} {version} download failed for {target} ({name}, {reason}). Check connectivity and retry.", tool.id
-                ),
-            })?;
+        match fetch_assets(&tool.id, &tool.source, version, target, assets.path(), fetch)? {
+            Assets::Found { archive, sha256 } => stage(directory, tool, &archive, &sha256),
+            Assets::Missing(name) => Err(format!(
+                "{} {version} release asset unavailable for {target} ({name}, HTTP 404). Check the release version and published targets.", tool.id
+            )
+            .into()),
         }
-        let digest = read_checksum(&checksum, &archive_name)?;
-        stage(directory, tool, &archive, &digest)
     })
 }
 
-fn target() -> Result<&'static str> {
+pub(crate) enum Assets {
+    Found {
+        archive: PathBuf,
+        sha256: String,
+    },
+    /// The named asset returned HTTP 404.
+    Missing(String),
+}
+
+/// Downloads a release archive and its checksum file into `assets`.
+pub(crate) fn fetch_assets(
+    id: &str,
+    source: &str,
+    version: &Version,
+    target: &str,
+    assets: &Path,
+    fetch: impl Fn(&str, &Path) -> std::result::Result<(), DownloadError>,
+) -> Result<Assets> {
+    let (archive_name, checksum_name) = asset_names(id, version, target);
+    let archive = assets.join(&archive_name);
+    let checksum = assets.join(&checksum_name);
+    let base = format!("https://github.com/{source}/releases/download/v{version}");
+    for (name, path) in [(&archive_name, &archive), (&checksum_name, &checksum)] {
+        let failure = match fetch(&format!("{base}/{name}"), path) {
+            Ok(()) => continue,
+            Err(DownloadError::NotFound) => return Ok(Assets::Missing(name.clone())),
+            Err(DownloadError::Access(status)) => format!(
+                "{id} {version} download failed for {target} ({name}, HTTP {status}). The release host refused or rate-limited the request. Wait and retry later."
+            ),
+            Err(DownloadError::Write) => format!(
+                "{id} {version} download failed for {target}. Could not write {name}. Check disk space and permissions, then retry."
+            ),
+            Err(DownloadError::Failed(reason)) => format!(
+                "{id} {version} download failed for {target} ({name}, {reason}). Check connectivity and retry."
+            ),
+        };
+        return Err(failure.into());
+    }
+    let sha256 = read_checksum(&checksum, &archive_name)?;
+    Ok(Assets::Found { archive, sha256 })
+}
+
+pub(crate) fn target() -> Result<&'static str> {
     target_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
@@ -161,7 +185,7 @@ fn curl() -> Command {
     command
 }
 
-fn download(url: &str, path: &Path) -> std::result::Result<(), DownloadError> {
+pub(crate) fn download(url: &str, path: &Path) -> std::result::Result<(), DownloadError> {
     let output = curl()
         .args(["--write-out", "%{http_code}", "--output"])
         .arg(path)
@@ -222,6 +246,21 @@ fn install_archive(
 }
 
 fn stage(root: &Path, tool: &Tool, archive: &Path, expected_sha256: &str) -> Result<StagedPackage> {
+    let (actual, paths) = extract(root, archive, expected_sha256)?;
+    Ok(StagedPackage {
+        archive_sha256: Some(actual),
+        binaries: locate(root, &paths, &tool.binaries)?,
+        ..StagedPackage::default()
+    })
+}
+
+/// Checks the archive digest, then extracts regular files below `into`.
+/// Returns the digest and the extracted file paths.
+pub(crate) fn extract(
+    into: &Path,
+    archive: &Path,
+    expected_sha256: &str,
+) -> Result<(String, BTreeSet<PathBuf>)> {
     let actual = file_digest(archive)?;
     compare_digest("archive", expected_sha256, &actual)?;
     let file = File::open(archive)?;
@@ -236,13 +275,13 @@ fn stage(root: &Path, tool: &Tool, archive: &Path, expected_sha256: &str) -> Res
         {
             return Err(format!("unsafe archive path: {}", path.display()).into());
         }
-        let destination = root.join(&path);
+        let destination = into.join(&path);
         let kind = entry.header().entry_type();
         if kind.is_dir() {
             fs::create_dir_all(&destination)?;
             continue;
         }
-        if !kind.is_file() || destination == root || !paths.insert(destination.clone()) {
+        if !kind.is_file() || destination == into || !paths.insert(destination.clone()) {
             return Err(
                 format!("unsupported or duplicate archive entry: {}", path.display()).into(),
             );
@@ -257,9 +296,16 @@ fn stage(root: &Path, tool: &Tool, archive: &Path, expected_sha256: &str) -> Res
         io::copy(&mut entry, &mut file)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
+    Ok((actual, paths))
+}
 
-    let binaries = tool
-        .binaries
+/// Maps each name to the one extracted file with that file name, relative to `root`.
+pub(crate) fn locate(
+    root: &Path,
+    paths: &BTreeSet<PathBuf>,
+    names: &[String],
+) -> Result<BTreeMap<String, PathBuf>> {
+    names
         .iter()
         .map(|name| {
             let mut candidates = paths
@@ -273,12 +319,7 @@ fn stage(root: &Path, tool: &Tool, archive: &Path, expected_sha256: &str) -> Res
             }
             Ok((name.clone(), path.strip_prefix(root)?.to_owned()))
         })
-        .collect::<Result<_>>()?;
-    Ok(StagedPackage {
-        archive_sha256: Some(actual),
-        binaries,
-        ..StagedPackage::default()
-    })
+        .collect()
 }
 
 #[cfg(test)]

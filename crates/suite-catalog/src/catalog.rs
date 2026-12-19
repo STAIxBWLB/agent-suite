@@ -53,6 +53,16 @@ pub struct Tool {
     pub instruction_block: Option<String>,
     #[serde(default)]
     pub requires: Vec<Requirement>,
+    /// Release assets that replace some npm binaries with compiled executables.
+    pub compiled: Option<Compiled>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compiled {
+    /// GitHub owner/repo whose release v<version> carries the assets.
+    pub source: String,
+    pub binaries: Vec<String>,
 }
 
 impl Tool {
@@ -159,6 +169,23 @@ impl Catalog {
                 )
                 .into());
             }
+            if let Some(compiled) = &tool.compiled {
+                let mut listed = BTreeSet::new();
+                if tool.kind != Kind::Npm
+                    || !valid_pair(&compiled.source)
+                    || compiled.binaries.is_empty()
+                    || compiled
+                        .binaries
+                        .iter()
+                        .any(|name| !tool.binaries.contains(name) || !listed.insert(name))
+                {
+                    return Err(format!(
+                        "{} has an invalid compiled entry. Use it only on an npm tool, with source = \"<owner>/<repo>\" and binaries naming some of the tool's binaries once each.",
+                        tool.id
+                    )
+                    .into());
+                }
+            }
             crate::manifest::validate_metadata(
                 &tool.skills,
                 tool.console_plugin.as_ref(),
@@ -191,6 +218,55 @@ pub(crate) fn valid_name(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_entries_are_checked() {
+        let tool = |kind: &str, compiled: &str| {
+            let source = if kind == "npm" {
+                "@example/tool"
+            } else {
+                "example/tool"
+            };
+            format!(
+                "version = 1\n[[tools]]\nid = \"tool\"\nkind = \"{kind}\"\nsource = \"{source}\"\nbinaries = [\"tool\", \"tool-alias\"]\ncompiled = {compiled}\n"
+            )
+        };
+        let valid = r#"{ source = "example/tool", binaries = ["tool"] }"#;
+        let parsed = Catalog::parse(&tool("npm", valid)).unwrap();
+        assert_eq!(
+            parsed.tools[0].compiled.as_ref().unwrap().binaries,
+            ["tool"]
+        );
+        for (kind, compiled) in [
+            ("release", valid),
+            ("npm", r#"{ source = "example", binaries = ["tool"] }"#),
+            ("npm", r#"{ source = "example/tool", binaries = [] }"#),
+            (
+                "npm",
+                r#"{ source = "example/tool", binaries = ["other"] }"#,
+            ),
+            (
+                "npm",
+                r#"{ source = "example/tool", binaries = ["tool", "tool"] }"#,
+            ),
+        ] {
+            let error = Catalog::parse(&tool(kind, compiled))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("tool has an invalid compiled entry"),
+                "{error}"
+            );
+        }
+        let bundled = Catalog::parse(DEFAULT_CATALOG).unwrap();
+        let enrolled: Vec<_> = bundled
+            .tools
+            .iter()
+            .filter(|tool| tool.compiled.is_some())
+            .map(|tool| tool.id.as_str())
+            .collect();
+        assert_eq!(enrolled, ["ahub", "arev"]);
+    }
 
     #[test]
     fn default_catalog_has_unique_tools_and_binaries() {

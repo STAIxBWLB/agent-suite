@@ -7,6 +7,7 @@ kind = "npm"
 source = "@staix/agent-hub"
 pin = "0.54.0"
 binaries = ["ahub", "agent-hub"]
+compiled = { source = "STAIxBWLB/agent-hub", binaries = ["ahub"] }
 mcp_undo_server = "ahub"
 skill_hosts_skip = ["claude"]
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
@@ -66,6 +67,7 @@ kind = "npm"
 source = "@staix/agent-review"
 pin = "0.16.0"
 binaries = ["arev"]
+compiled = { source = "STAIxBWLB/agent-review", binaries = ["arev"] }
 mcp = { server = "arev" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 skills = [

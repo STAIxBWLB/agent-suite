@@ -29,6 +29,9 @@ pub struct InstallReceipt {
     pub resolved_versions: BTreeMap<String, Version>,
     pub lockfile_sha256: Option<String>,
     pub archive_sha256: Option<String>,
+    /// Digest of the compiled-executable archive; absent for a JIT entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_sha256: Option<String>,
     pub tree_sha256: String,
     pub installed_at: u64,
     pub binaries: BTreeMap<String, PathBuf>,
@@ -41,6 +44,7 @@ pub struct StagedPackage {
     pub resolved_versions: BTreeMap<String, Version>,
     pub lockfile_sha256: Option<String>,
     pub archive_sha256: Option<String>,
+    pub compiled_sha256: Option<String>,
     pub binaries: BTreeMap<String, PathBuf>,
     pub manifest: Option<Manifest>,
 }
@@ -233,6 +237,7 @@ impl Store {
             resolved_versions: staged.resolved_versions,
             lockfile_sha256: staged.lockfile_sha256,
             archive_sha256: staged.archive_sha256,
+            compiled_sha256: staged.compiled_sha256,
             tree_sha256: tree_digest(directory.path())?,
             installed_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             binaries: staged.binaries,
@@ -429,6 +434,32 @@ fn verify_binaries(root: &Path, tool: &Tool, binaries: &BTreeMap<String, PathBuf
     Ok(())
 }
 
+/// Runs a binary just written into a staging root, from that root.
+pub(crate) fn run_staged(
+    binary: &Path,
+    root: &Path,
+    args: &[&str],
+) -> io::Result<std::process::Output> {
+    // The binary was just written; a child forked meanwhile by another
+    // thread can hold its write descriptor until it execs (ETXTBSY, #106).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::process::Command::new(binary)
+            .args(args)
+            .current_dir(root)
+            .output()
+        {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn read_manifest(
     root: &Path,
     binary: Option<&Path>,
@@ -439,26 +470,7 @@ fn read_manifest(
         return Ok(None);
     };
     let binary = root.join(binary);
-    let run = |args: &[&str]| {
-        // The binary was just written; a child forked meanwhile by another
-        // thread can hold its write descriptor until it execs (ETXTBSY, #106).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match std::process::Command::new(&binary)
-                .args(args)
-                .current_dir(root)
-                .output()
-            {
-                Err(error)
-                    if error.kind() == io::ErrorKind::ExecutableFileBusy
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
-    };
+    let run = |args: &[&str]| run_staged(&binary, root, args);
     let output = run(&["manifest", "--json"])?;
     if output.status.success()
         && output

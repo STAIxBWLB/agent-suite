@@ -1,7 +1,8 @@
 use crate::{
     Result,
     catalog::{Kind, Tool},
-    store::{PreparedInstall, StagedPackage, Store, file_digest},
+    release::{self, Assets, DownloadError},
+    store::{PreparedInstall, StagedPackage, Store, file_digest, run_staged},
 };
 use semver::Version;
 use serde::Deserialize;
@@ -62,8 +63,85 @@ pub fn prepare<'a>(
         return Err(format!("{} is not an npm tool", tool.id).into());
     }
     store.prepare_install(tool, version, |directory| {
-        stage(directory, tool, version, registry)
+        stage_with(
+            directory,
+            tool,
+            version,
+            registry,
+            release::target().ok(),
+            release::download,
+        )
     })
+}
+
+fn stage_with(
+    directory: &Path,
+    tool: &Tool,
+    version: &Version,
+    registry: &str,
+    target: Option<&str>,
+    fetch: impl Fn(&str, &Path) -> std::result::Result<(), DownloadError>,
+) -> Result<StagedPackage> {
+    let mut staged = stage(directory, tool, version, registry)?;
+    stage_compiled(directory, tool, version, target, fetch, &mut staged)?;
+    Ok(staged)
+}
+
+/// Points the binaries listed in `compiled` at the executables from the
+/// release assets. A 404 or an unsupported target keeps the JIT entries; any
+/// other failure fails the install.
+// ponytail: a version installed before its assets were published stays JIT,
+// because an installed version directory is reused; publishing a new version
+// is the upgrade path until a re-stage command exists.
+fn stage_compiled(
+    directory: &Path,
+    tool: &Tool,
+    version: &Version,
+    target: Option<&str>,
+    fetch: impl Fn(&str, &Path) -> std::result::Result<(), DownloadError>,
+    staged: &mut StagedPackage,
+) -> Result<()> {
+    let (Some(compiled), Some(target)) = (&tool.compiled, target) else {
+        return Ok(());
+    };
+    let assets = Builder::new()
+        .prefix(".compiled-assets-")
+        .tempdir_in(directory.parent().ok_or("missing staging parent")?)?;
+    let (archive, sha256) = match release::fetch_assets(
+        &tool.id,
+        &compiled.source,
+        version,
+        target,
+        assets.path(),
+        fetch,
+    )? {
+        Assets::Found { archive, sha256 } => (archive, sha256),
+        Assets::Missing(_) => return Ok(()),
+    };
+    let asset = archive
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let context = |error: &dyn std::fmt::Display| {
+        format!(
+            "{} {version} compiled executable for {target} ({asset}): {error}",
+            tool.id
+        )
+    };
+    let (digest, paths) = release::extract(&directory.join("compiled"), &archive, &sha256)
+        .map_err(|error| context(&error))?;
+    let binaries =
+        release::locate(directory, &paths, &compiled.binaries).map_err(|error| context(&error))?;
+    for (name, path) in &binaries {
+        let output = run_staged(&directory.join(path), directory, &["--version"])
+            .map_err(|error| context(&format!("cannot run {name}: {}", error.kind())))?;
+        if !output.status.success() {
+            return Err(context(&format!("{name} --version failed ({})", output.status)).into());
+        }
+    }
+    staged.binaries.extend(binaries);
+    staged.compiled_sha256 = Some(digest);
+    Ok(())
 }
 
 fn stage(

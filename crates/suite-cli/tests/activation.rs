@@ -714,6 +714,40 @@ fn launcher_runs_while_an_install_is_staging() {
 }
 
 #[test]
+fn launcher_runs_the_compiled_entry_a_receipt_names() {
+    let fixture = Fixture::new(&tool_catalog("1.0.0"));
+    let catalog = Catalog::load(fixture.store.home()).unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    fixture
+        .store
+        .install_staged(tool, &Version::new(1, 0, 0), |root| {
+            for (path, body) in [
+                ("node_modules/.bin/fixture", "printf 'jit\\n'"),
+                ("compiled/fixture-v1.0.0/fixture", "printf 'compiled\\n'"),
+            ] {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(StagedPackage {
+                binaries: [("fixture".into(), "compiled/fixture-v1.0.0/fixture".into())].into(),
+                compiled_sha256: Some("ab".repeat(32)),
+                ..StagedPackage::default()
+            })
+        })
+        .unwrap();
+    fixture.checked(&["install", "fixture", "--json"]);
+    let output = fixture.command(fixture.bin("fixture")).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"compiled\n");
+}
+
+#[test]
 fn mcp_shim_holds_the_original_version_until_exit() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     let backend = r#"

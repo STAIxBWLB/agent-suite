@@ -591,4 +591,47 @@ binaries = ["fixture"]
         release.join().unwrap();
         assert_eq!(manifest.unwrap().version, Version::new(1, 0, 0));
     }
+
+    /// A receipt written before `compiled_sha256` existed has no such key,
+    /// and still reads and verifies; a compiled receipt round-trips the key.
+    #[test]
+    fn receipts_read_with_and_without_compiled_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store"));
+        let catalog = crate::catalog::Catalog::parse(
+            "version = 1\n[[tools]]\nid = \"fixture\"\nkind = \"release\"\nsource = \"example/fixture\"\nbinaries = [\"fixture\"]\n",
+        )
+        .unwrap();
+        let tool = catalog.get("fixture").unwrap();
+        for (version, binary, compiled) in [
+            (Version::new(1, 0, 0), "fixture", None),
+            (
+                Version::new(2, 0, 0),
+                "compiled/fixture-v2/fixture",
+                Some("ab".repeat(32)),
+            ),
+        ] {
+            store
+                .install_staged(tool, &version, |root| {
+                    let path = root.join(binary);
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                    Ok(StagedPackage {
+                        binaries: BTreeMap::from([("fixture".into(), PathBuf::from(binary))]),
+                        compiled_sha256: compiled.clone(),
+                        ..StagedPackage::default()
+                    })
+                })
+                .unwrap();
+            let root = store.version_dir(&tool.id, &version);
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join(RECEIPT)).unwrap()).unwrap();
+            assert_eq!(json.get("compiled_sha256").is_some(), compiled.is_some());
+            let receipt = store.read_receipt(&tool.id, &version).unwrap();
+            assert_eq!(receipt.compiled_sha256, compiled);
+            assert_eq!(receipt.binaries["fixture"], PathBuf::from(binary));
+            verify_tree(&root, &receipt).unwrap();
+        }
+    }
 }

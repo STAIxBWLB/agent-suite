@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise the amem catalog minimum to 0.63.0. Run `asuite update amem` with Bun 1.5.0 or newer to upgrade an existing installation.
+
 - Installing or updating npm tools now requires Bun 1.5.0 or newer on PATH.
 
 - `ahub` and `arev` installs now use the Bun-compiled executable their release publishes for this host as the command entry. The release must have a `<id>-v<version>-<target>.tar.gz` asset and its `.sha256`. Suite checks the digest and runs `--version` before activating. Other binaries and the package files still come from the npm install. Suite reads the tool manifest from the npm entry, and asks the compiled executable only when that entry declares none. When the release has no asset for the version (HTTP 404) or the host has no release target, Suite keeps the JIT entry. A digest mismatch, an archive that cannot be extracted or lacks a listed binary, any other download failure, or an executable that does not run stops the install. The error names the cause and a next step, and the version in use stays active. The install receipt gains `compiled_sha256`, and older receipts still read. A version installed before its assets were published keeps its JIT entry until a newer version is installed.

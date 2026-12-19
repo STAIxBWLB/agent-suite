@@ -186,17 +186,16 @@ pub fn activate_with_previous(
         let tool = catalog
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
-        let alias = (tool.id == "asuite"
-            && !catalog
-                .tools
-                .iter()
-                .any(|other| other.binaries.iter().any(|name| name == ASUITE_ALIAS)))
-        .then_some(ASUITE_ALIAS);
+        let alias = (tool.id == "asuite" && !catalog_owns_alias(catalog)).then_some(ASUITE_ALIAS);
         for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
             let stable = bin.join(binary);
             if Some(binary) == alias {
                 provision_alias(&bin)?;
-            } else if !link(&stable, Path::new(LAUNCHER), false)? {
+            } else if binary.eq_ignore_ascii_case(ASUITE_ALIAS) {
+                // A catalog tool now owns the name: take back the alias script.
+                release_alias(&stable)?;
+            }
+            if Some(binary) != alias && !link(&stable, Path::new(LAUNCHER), false)? {
                 return Err(format!("foreign suite launcher {}", stable.display()).into());
             }
             fs::create_dir_all(user_bin)?;
@@ -321,6 +320,16 @@ pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a catalog tool lists the alias name. Case is ignored because the
+/// Suite home may sit on a case-insensitive file system.
+fn catalog_owns_alias(catalog: &Catalog) -> bool {
+    catalog
+        .tools
+        .iter()
+        .flat_map(|tool| &tool.binaries)
+        .any(|name| name.eq_ignore_ascii_case(ASUITE_ALIAS))
+}
+
 /// Write `bin/ast` as a script that runs `bin/asuite`. The launcher then sees
 /// the name `asuite`, so a launcher copied by a release without the alias
 /// still serves it. A file this function did not write is refused.
@@ -347,6 +356,9 @@ fn provision_alias(bin: &Path) -> Result<()> {
                 return Err(format!("foreign suite launcher {}", path.display()).into());
             }
         }
+        // A launcher link left by a catalog tool that no longer lists the name.
+        Ok(metadata)
+            if metadata.file_type().is_symlink() && link_matches(&path, Path::new(LAUNCHER)) => {}
         Ok(_) => return Err(format!("foreign suite launcher {}", path.display()).into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -359,6 +371,20 @@ fn provision_alias(bin: &Path) -> Result<()> {
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
+}
+
+/// Remove an alias script written by [`provision_alias`] so a catalog tool can
+/// link the name. Anything else is left for the launcher link check to judge.
+fn release_alias(stable: &Path) -> Result<()> {
+    match fs::symlink_metadata(stable) {
+        Ok(metadata) if metadata.is_file() && fs::read(stable)?.starts_with(ALIAS_HEADER) => {
+            fs::remove_file(stable)?;
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Add the governor alias without changing the existing launcher binary.
@@ -564,6 +590,19 @@ mod tests {
             alias.join("bin/tool")
         );
         assert!(!link(&user.join("other"), &real.join("bin/tool"), false).unwrap());
+    }
+
+    #[test]
+    fn a_catalog_binary_in_any_case_owns_the_alias() {
+        let catalog = |binaries: &str| {
+            Catalog::parse(&format!(
+                "version = 1\n[[tools]]\nid = \"asuite\"\nkind = \"release\"\nsource = \"example/fixture\"\npin = \"1.0.0\"\nbinaries = [\"asuite\"]\n\n[[tools]]\nid = \"other\"\nkind = \"release\"\nsource = \"example/other\"\npin = \"1.0.0\"\nbinaries = [{binaries}]\n"
+            ))
+            .unwrap()
+        };
+        assert!(!catalog_owns_alias(&catalog("\"other\"")));
+        assert!(catalog_owns_alias(&catalog("\"ast\"")));
+        assert!(catalog_owns_alias(&catalog("\"AST\"")));
     }
 
     #[test]

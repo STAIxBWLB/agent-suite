@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Installing, updating or rolling back asuite now repoints `~/.local/bin/asuite` to the Suite launcher when it is a symlink to the dotfiles-managed copy, so the shell runs the version Suite activates. The report lists the link as repointed, and JSON adds `repointed_links`. The dotfiles copy, other links and regular files stay unchanged.
+
 - Raise the amem catalog minimum to 0.63.0. Run `asuite update amem` with Bun 1.5.0 or newer to upgrade an existing installation.
 
 - Installing or updating npm tools now requires Bun 1.5.0 or newer on PATH.

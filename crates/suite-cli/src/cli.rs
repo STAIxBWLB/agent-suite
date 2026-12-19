@@ -690,6 +690,7 @@ fn show_no_activation(notes: &TargetNotes, json: bool) -> Result<()> {
             compatibility: Vec::new(),
             live_older: Vec::new(),
             preserved_links: Vec::new(),
+            repointed_links: Vec::new(),
             inspection_warning: None,
         },
         &[],
@@ -811,6 +812,16 @@ fn add_activation_report(
     if !result.live_older.is_empty() {
         report.section("Processes on older versions", None);
         show_processes(report, &result.live_older);
+    }
+    for path in &result.repointed_links {
+        report.bullet(
+            MarkerName::Ok,
+            &format!(
+                "repointed {} from the dotfiles copy to the suite launcher",
+                path.display()
+            ),
+            false,
+        );
     }
     for path in &result.preserved_links {
         report.bullet(

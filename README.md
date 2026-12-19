@@ -193,6 +193,8 @@ Without `--version`, Suite selects the latest release at or above 0.2.0. Upgrade
 
 An existing regular file in `$HOME/.local/bin/asuite` stays in place during `asuite install asuite`. The store can then show a newer version while your shell still runs the old one. Use this once **only for the standalone file installed above**. If a package manager owns your CLI, use that manager instead. If the launcher is already a Suite link, use `asuite update asuite`.
 
+When `$HOME/.local/bin/asuite` is a symlink to the copy that `dot ai suite install` keeps in `$HOME/.local/share/dotfiles/asuite/bin/asuite`, `asuite install asuite`, `asuite update asuite` and `asuite rollback asuite` repoint it to the Suite launcher, and the report names the link. The dotfiles copy stays in place for `dot` to use. A link to any other target or a regular file is left alone.
+
 Preview `asuite install asuite --dry-run` first. If the preview holds a newer version, keep the current executable and check the release before continuing. The following example backs up the standalone file, uses it to create a managed launcher, and restores the file if no launcher appears.
 
 ```sh

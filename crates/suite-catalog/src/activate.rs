@@ -34,6 +34,7 @@ pub struct Activation {
     pub compatibility: Vec<Compatibility>,
     pub live_older: Vec<LiveProcess>,
     pub preserved_links: Vec<PathBuf>,
+    pub repointed_links: Vec<PathBuf>,
     pub inspection_warning: Option<String>,
 }
 
@@ -176,6 +177,7 @@ pub fn activate_with_previous(
     let bin = store.home().join("bin");
     provision_launcher(&bin, executable)?;
     let mut preserved_links = Vec::new();
+    let mut repointed_links = Vec::new();
     for id in candidates.keys() {
         let tool = catalog
             .get(id)
@@ -187,8 +189,13 @@ pub fn activate_with_previous(
             }
             fs::create_dir_all(user_bin)?;
             let user = user_bin.join(binary);
-            if user != stable && !link(&user, &stable, adopt)? {
-                preserved_links.push(user);
+            if user == stable {
+                continue;
+            }
+            match user_link(&user, &stable, adopt)? {
+                UserLink::Linked => {}
+                UserLink::Repointed => repointed_links.push(user),
+                UserLink::Preserved => preserved_links.push(user),
             }
         }
     }
@@ -226,6 +233,7 @@ pub fn activate_with_previous(
         compatibility,
         live_older,
         preserved_links,
+        repointed_links,
         inspection_warning,
     })
 }
@@ -411,6 +419,31 @@ fn same_target(path: &Path, left: &Path, right: &Path) -> bool {
     matches!((resolve(left), resolve(right)), (Some(left), Some(right)) if left == right)
 }
 
+/// Where `dot ai suite install` keeps its own asuite copy, relative to the
+/// parent of the user's bin directory (`~/.local`). That copy never follows
+/// `asuite update`, so activation takes over a PATH link that names it.
+const DOTFILES_ASUITE: &str = "share/dotfiles/asuite/bin/asuite";
+
+#[derive(Debug, PartialEq)]
+enum UserLink {
+    Linked,
+    Repointed,
+    Preserved,
+}
+
+fn user_link(user: &Path, stable: &Path, adopt: bool) -> Result<UserLink> {
+    let dotfiles = user.file_name() == Some("asuite".as_ref())
+        && user
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|local| link_matches(user, &local.join(DOTFILES_ASUITE)));
+    Ok(match link(user, stable, adopt || dotfiles)? {
+        false => UserLink::Preserved,
+        true if dotfiles && !adopt => UserLink::Repointed,
+        true => UserLink::Linked,
+    })
+}
+
 fn replace_link(destination: &Path, target: &Path) -> Result<()> {
     let parent = destination.parent().ok_or("link has no parent")?;
     let directory = Builder::new().prefix(".link-").tempdir_in(parent)?;
@@ -471,5 +504,55 @@ mod tests {
             alias.join("bin/tool")
         );
         assert!(!link(&user.join("other"), &real.join("bin/tool"), false).unwrap());
+    }
+
+    #[test]
+    fn user_link_repoints_only_an_asuite_link_to_the_dotfiles_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().canonicalize().unwrap().join(".local");
+        let user_bin = local.join("bin");
+        fs::create_dir_all(&user_bin).unwrap();
+        let dotfiles = local.join(DOTFILES_ASUITE);
+        let stable = temp.path().join("suite/bin/asuite");
+
+        let asuite = user_bin.join("asuite");
+        symlink(&dotfiles, &asuite).unwrap();
+        assert_eq!(
+            user_link(&asuite, &stable, false).unwrap(),
+            UserLink::Repointed
+        );
+        assert_eq!(fs::read_link(&asuite).unwrap(), stable);
+        assert_eq!(
+            user_link(&asuite, &stable, false).unwrap(),
+            UserLink::Linked
+        );
+
+        let other = user_bin.join("ahub");
+        symlink(&dotfiles, &other).unwrap();
+        let ahub = temp.path().join("suite/bin/ahub");
+        assert_eq!(
+            user_link(&other, &ahub, false).unwrap(),
+            UserLink::Preserved
+        );
+        assert_eq!(fs::read_link(&other).unwrap(), dotfiles);
+
+        fs::remove_file(&asuite).unwrap();
+        symlink(temp.path().join("standalone"), &asuite).unwrap();
+        assert_eq!(
+            user_link(&asuite, &stable, false).unwrap(),
+            UserLink::Preserved
+        );
+        assert_eq!(
+            fs::read_link(&asuite).unwrap(),
+            temp.path().join("standalone")
+        );
+
+        fs::remove_file(&asuite).unwrap();
+        fs::write(&asuite, "foreign").unwrap();
+        assert_eq!(
+            user_link(&asuite, &stable, false).unwrap(),
+            UserLink::Preserved
+        );
+        assert_eq!(fs::read_to_string(&asuite).unwrap(), "foreign");
     }
 }

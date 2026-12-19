@@ -439,7 +439,7 @@ fn user_link(user: &Path, stable: &Path, adopt: bool) -> Result<UserLink> {
             .is_some_and(|local| link_matches(user, &local.join(DOTFILES_ASUITE)));
     Ok(match link(user, stable, adopt || dotfiles)? {
         false => UserLink::Preserved,
-        true if dotfiles && !adopt => UserLink::Repointed,
+        true if dotfiles => UserLink::Repointed,
         true => UserLink::Linked,
     })
 }
@@ -526,6 +526,13 @@ mod tests {
             user_link(&asuite, &stable, false).unwrap(),
             UserLink::Linked
         );
+        fs::remove_file(&asuite).unwrap();
+        symlink(&dotfiles, &asuite).unwrap();
+        assert_eq!(
+            user_link(&asuite, &stable, true).unwrap(),
+            UserLink::Repointed
+        );
+        assert_eq!(fs::read_link(&asuite).unwrap(), stable);
 
         let other = user_bin.join("ahub");
         symlink(&dotfiles, &other).unwrap();

@@ -310,6 +310,61 @@ fn held_adoption_links_to_the_current_version() {
 }
 
 #[test]
+fn asuite_activation_repoints_the_dotfiles_link() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/fixture"
+pin = "1.0.0"
+binaries = ["asuite"]
+"#,
+    );
+    fixture.set_release_latest("1.0.0");
+    fixture.stage("asuite", "1.0.0", "exit 0", None);
+    let user = fixture.bin("asuite");
+    let dotfiles = fixture.home.join(".local/share/dotfiles/asuite/bin/asuite");
+    fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+    fs::write(&dotfiles, "dotfiles copy").unwrap();
+    fs::create_dir_all(user.parent().unwrap()).unwrap();
+    let stable = fixture.store.home().join("bin/asuite");
+
+    for args in [
+        &["install", "asuite", "--version", "1.0.0"][..],
+        &[
+            "install",
+            "asuite",
+            "--version",
+            "1.0.0",
+            "--adopt",
+            "--json",
+        ],
+    ] {
+        let _ = fs::remove_file(&user);
+        symlink(&dotfiles, &user).unwrap();
+        let output = fixture.run(args);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if args.contains(&"--json") {
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["repointed_links"], json!([user]));
+            assert_eq!(report["preserved_links"], json!([]));
+        } else {
+            assert!(
+                stdout.contains(&format!(
+                    "repointed {} from the dotfiles copy",
+                    user.display()
+                )),
+                "{stdout}"
+            );
+        }
+        assert_eq!(fs::read_link(&user).unwrap(), stable);
+        assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "dotfiles copy");
+    }
+}
+
+#[test]
 fn implicit_targets_follow_the_registry_above_the_minimum() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.set_release_latest("1.1.0");

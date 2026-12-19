@@ -2,7 +2,7 @@ use crate::{
     Result,
     catalog::{Kind, Tool},
     release::{self, Assets, DownloadError},
-    store::{PreparedInstall, StagedPackage, Store, file_digest, run_staged},
+    store::{PreparedInstall, StagedPackage, Store, file_digest, read_manifest, run_staged},
 };
 use semver::Version;
 use serde::Deserialize;
@@ -138,6 +138,14 @@ fn stage_compiled(
         if !output.status.success() {
             return Err(context(&format!("{name} --version failed ({})", output.status)).into());
         }
+    }
+    // Tool metadata keeps coming from the npm entry, never the compiled one.
+    if staged.manifest.is_none() {
+        let entry = tool
+            .binaries
+            .first()
+            .and_then(|name| staged.binaries.get(name));
+        staged.manifest = read_manifest(directory, entry.map(PathBuf::as_path), &tool.id, version)?;
     }
     staged.binaries.extend(binaries);
     staged.compiled_sha256 = Some(digest);

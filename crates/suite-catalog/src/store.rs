@@ -460,7 +460,7 @@ pub(crate) fn run_staged(
     }
 }
 
-fn read_manifest(
+pub(crate) fn read_manifest(
     root: &Path,
     binary: Option<&Path>,
     tool: &str,

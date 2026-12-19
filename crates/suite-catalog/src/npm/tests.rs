@@ -359,6 +359,7 @@ fn install_compiled(
     store: &Store,
     tool: &Tool,
     target: Option<&str>,
+    entry: &[u8],
     fetch: impl Fn(&str, &Path) -> std::result::Result<(), DownloadError>,
 ) -> Result<crate::store::InstallReceipt> {
     use std::os::unix::fs::PermissionsExt;
@@ -368,7 +369,7 @@ fn install_compiled(
         fs::create_dir_all(&bin)?;
         let mut staged = StagedPackage::default();
         for name in &tool.binaries {
-            fs::write(bin.join(name), RUNS)?;
+            fs::write(bin.join(name), entry)?;
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755))?;
             staged
                 .binaries
@@ -406,7 +407,7 @@ fn unusable_compiled_assets_fail_the_install_and_leave_no_version() {
     for (expected, assets) in &cases {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().join("store"));
-        let error = install_compiled(&store, tool, Some(TARGET), serve_assets(assets))
+        let error = install_compiled(&store, tool, Some(TARGET), RUNS, serve_assets(assets))
             .err()
             .unwrap_or_else(|| panic!("accepted assets with {expected}"))
             .to_string();
@@ -424,7 +425,7 @@ fn unusable_compiled_assets_fail_the_install_and_leave_no_version() {
 
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("store"));
-    let error = install_compiled(&store, tool, Some(TARGET), |_, _| {
+    let error = install_compiled(&store, tool, Some(TARGET), RUNS, |_, _| {
         Err(DownloadError::Access("403".into()))
     })
     .err()
@@ -440,10 +441,34 @@ fn unsupported_target_keeps_jit_without_fetching() {
     let tool = catalog.get("fixture").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("store"));
-    let receipt = install_compiled(&store, tool, None, |url, _| panic!("fetched {url}")).unwrap();
+    let receipt =
+        install_compiled(&store, tool, None, RUNS, |url, _| panic!("fetched {url}")).unwrap();
     assert_eq!(
         receipt.binaries["fixture"],
         Path::new("node_modules/.bin/fixture")
     );
     assert_eq!(receipt.compiled_sha256, None);
+}
+
+#[test]
+fn manifest_comes_from_the_npm_entry_when_compiled_replaces_it() {
+    let catalog = Catalog::parse(COMPILED_CATALOG).unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    let assets = compiled_assets(&[("fixture-v1/fixture", RUNS, 0o755)], None);
+    let entry = format!(
+        "#!/bin/sh\n[ \"$1\" = manifest ] && printf '{{\"version\":\"{VERSION}\"}}'\nexit 0\n"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("store"));
+    let receipt = install_compiled(
+        &store,
+        tool,
+        Some(TARGET),
+        entry.as_bytes(),
+        serve_assets(&assets),
+    )
+    .unwrap();
+    assert!(receipt.binaries["fixture"].starts_with("compiled"));
+    let manifest = receipt.manifest.expect("manifest from the npm entry");
+    assert_eq!(manifest.version, Version::parse(VERSION).unwrap());
 }

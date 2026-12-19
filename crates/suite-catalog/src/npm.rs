@@ -122,9 +122,19 @@ fn stage_compiled(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let report = format!(
+        "Report it at https://github.com/{}/issues. The version in use stays active; install the other tools by naming them.",
+        compiled.source
+    );
     let context = |error: &dyn std::fmt::Display| {
         format!(
-            "{} {version} compiled executable for {target} ({asset}): {error}",
+            "{} {version} compiled executable for {target} ({asset}): {error}. The release asset is broken or changed after publishing. {report}",
+            tool.id
+        )
+    };
+    let unrunnable = |error: &dyn std::fmt::Display| {
+        format!(
+            "{} {version} compiled executable for {target} ({asset}): {error}. It does not run on this host. {report} Include this host's OS version.",
             tool.id
         )
     };
@@ -134,9 +144,9 @@ fn stage_compiled(
         release::locate(directory, &paths, &compiled.binaries).map_err(|error| context(&error))?;
     for (name, path) in &binaries {
         let output = run_staged(&directory.join(path), directory, &["--version"])
-            .map_err(|error| context(&format!("cannot run {name}: {}", error.kind())))?;
+            .map_err(|error| unrunnable(&format!("cannot run {name}: {}", error.kind())))?;
         if !output.status.success() {
-            return Err(context(&format!("{name} --version failed ({})", output.status)).into());
+            return Err(unrunnable(&format!("{name} --version failed ({})", output.status)).into());
         }
     }
     // Tool metadata keeps coming from the npm entry, never the compiled one.

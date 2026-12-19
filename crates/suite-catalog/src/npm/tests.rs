@@ -386,36 +386,52 @@ fn unusable_compiled_assets_fail_the_install_and_leave_no_version() {
     let tool = catalog.get("fixture").unwrap();
     let version = Version::parse(VERSION).unwrap();
     let wrong = "0".repeat(64);
-    let cases: [(&str, BTreeMap<String, Vec<u8>>); 4] = [
+    let broken = "The release asset is broken or changed after publishing.";
+    let unrunnable = "It does not run on this host.";
+    let cases = [
         (
             "archive SHA-256 mismatch",
+            broken,
             compiled_assets(&[("fixture", RUNS, 0o755)], Some(&wrong)),
         ),
         (
+            "invalid SHA-256 file",
+            broken,
+            compiled_assets(&[("fixture", RUNS, 0o755)], Some("not-a-digest")),
+        ),
+        (
             "archive has no binary fixture",
+            broken,
             compiled_assets(&[("other", RUNS, 0o755)], None),
         ),
         (
             "unsafe archive path: ../fixture",
+            broken,
             compiled_assets(&[("../fixture", RUNS, 0o755)], None),
         ),
         (
             "fixture --version failed",
+            unrunnable,
             compiled_assets(&[("fixture", b"#!/bin/sh\nexit 3\n", 0o755)], None),
         ),
     ];
-    for (expected, assets) in &cases {
+    for (expected, cause, assets) in &cases {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().join("store"));
         let error = install_compiled(&store, tool, Some(TARGET), RUNS, serve_assets(assets))
             .err()
             .unwrap_or_else(|| panic!("accepted assets with {expected}"))
             .to_string();
-        assert!(error.contains(expected), "{error}");
-        assert!(
-            error.contains(&format!("fixture {VERSION} compiled executable for {TARGET} (fixture-v{VERSION}-{TARGET}.tar.gz)")),
-            "{error}"
-        );
+        for fragment in [
+            *expected,
+            *cause,
+            &format!("fixture {VERSION}"),
+            &format!("for {TARGET} (fixture-v{VERSION}-{TARGET}."),
+            "Report it at https://github.com/example/fixture/issues.",
+            "The version in use stays active; install the other tools by naming them.",
+        ] {
+            assert!(error.contains(fragment), "{fragment}: {error}");
+        }
         assert!(!store.version_dir(&tool.id, &version).exists());
         assert_eq!(
             fs::read_dir(store.package_dir(&tool.id)).unwrap().count(),

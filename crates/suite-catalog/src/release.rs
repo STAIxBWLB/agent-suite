@@ -142,7 +142,11 @@ pub(crate) fn fetch_assets(
         };
         return Err(failure.into());
     }
-    let sha256 = read_checksum(&checksum, &archive_name)?;
+    let sha256 = read_checksum(&checksum, &archive_name).map_err(|error| {
+        format!(
+            "{id} {version} release asset for {target} ({checksum_name}): {error}. The release asset is broken or changed after publishing. Report it at https://github.com/{source}/issues. The version in use stays active; install the other tools by naming them."
+        )
+    })?;
     Ok(Assets::Found { archive, sha256 })
 }
 

@@ -462,16 +462,26 @@ binaries = ["asuite"]
 
 #[test]
 fn the_ast_alias_works_when_the_suite_bin_is_the_path_directory() {
-    let fixture = Fixture::new(
-        r#"version = 1
+    let alone = r#"version = 1
 [[tools]]
 id = "asuite"
 kind = "release"
 source = "example/fixture"
 pin = "1.0.0"
 binaries = ["asuite"]
-"#,
+"#;
+    let shared = format!(
+        r#"{alone}
+[[tools]]
+id = "ast"
+kind = "release"
+source = "example/other"
+pin = "1.0.0"
+binaries = ["ast"]
+"#
     );
+    let fixture = Fixture::new(&shared);
+    fixture.set_catalog(alone);
     fixture.set_release_latest("1.0.0");
     fixture.stage("asuite", "1.0.0", "printf 'asuite\\n'", None);
     // The Suite home is ~/.local, so bin/ast is also the PATH entry.
@@ -507,6 +517,18 @@ binaries = ["asuite"]
     let output = fixture.command(&alias).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"asuite\n");
+
+    // A catalog tool that lists ast takes the managed alias, --adopt included.
+    fixture.set_catalog(&shared);
+    fixture.stage("ast", "1.0.0", "printf 'other tool\\n'", None);
+    fixture.checked(&["install", "ast", "--version", "1.0.0", "--adopt", "--json"]);
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    let output = fixture.command(&alias).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"other tool\n");
 }
 
 #[test]

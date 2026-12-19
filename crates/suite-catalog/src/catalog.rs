@@ -142,6 +142,17 @@ impl Catalog {
             {
                 return Err(format!("invalid or duplicate binary in {}", tool.id).into());
             }
+            if let Some(name) = tool
+                .binaries
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case("ast") && *name != "ast")
+            {
+                return Err(format!(
+                    "binary {name} in {} differs from the asuite alias ast only in case",
+                    tool.id
+                )
+                .into());
+            }
             if tool.id != "asuite" && tool.binaries.iter().any(|name| name == "asuite") {
                 return Err(format!(
                     "binary asuite is reserved for the suite launcher, not {}",
@@ -218,6 +229,18 @@ pub(crate) fn valid_name(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_variant_of_the_asuite_alias_is_refused() {
+        let catalog = |binary: &str| {
+            Catalog::parse(&format!(
+                "version = 1\n[[tools]]\nid = \"other\"\nkind = \"release\"\nsource = \"example/other\"\nbinaries = [\"{binary}\"]\n"
+            ))
+        };
+        assert!(catalog("ast").is_ok());
+        assert!(catalog("AST").is_err());
+        assert!(catalog("Ast").is_err());
+    }
 
     #[test]
     fn compiled_entries_are_checked() {

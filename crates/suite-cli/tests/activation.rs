@@ -387,35 +387,97 @@ binaries = ["asuite"]
     let dotfiles = fixture.home.join(".local/share/dotfiles/asuite/bin/asuite");
     fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
     fs::write(&dotfiles, "dotfiles copy").unwrap();
-    fs::create_dir_all(alias.parent().unwrap()).unwrap();
     let stable = fixture.store.home().join("bin/ast");
-
-    symlink(&dotfiles, &alias).unwrap();
-    let report = fixture.checked(&["install", "asuite", "--version", "1.0.0", "--json"]);
-    assert_eq!(report["repointed_links"], json!([alias]));
-    assert_eq!(
-        fs::read_link(&stable).unwrap(),
-        Path::new(".asuite-launcher")
-    );
-    assert_eq!(fs::read_link(&alias).unwrap(), stable);
-    assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "dotfiles copy");
-
-    let output = fixture.command(&alias).arg("--version").output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"staged asuite --version\n");
-
-    fs::remove_file(&alias).unwrap();
-    fs::write(&alias, "foreign").unwrap();
-    let report = fixture.checked(&[
+    let install = ["install", "asuite", "--version", "1.0.0", "--json"];
+    let adopt = [
         "install",
         "asuite",
         "--version",
         "1.0.0",
         "--adopt",
         "--json",
-    ]);
+    ];
+
+    // Absent: created, and runs the current asuite through bin/asuite.
+    let report = fixture.checked(&install);
+    assert_eq!(report["repointed_links"], json!([]));
+    assert_eq!(report["preserved_links"], json!([]));
+    assert_eq!(fs::read_link(&alias).unwrap(), stable);
+    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
+    let output = fixture.command(&alias).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"staged asuite --version\n");
+
+    // A launcher with no alias support still serves it: the script names asuite.
+    let script = fs::read_to_string(&stable).unwrap();
+    assert!(
+        script.contains(&format!(
+            "exec '{}' \"$@\"",
+            fixture
+                .store
+                .home()
+                .canonicalize()
+                .unwrap()
+                .join("bin/asuite")
+                .display()
+        )),
+        "{script}"
+    );
+
+    // Dotfiles copy: repointed.
+    fs::remove_file(&alias).unwrap();
+    symlink(&dotfiles, &alias).unwrap();
+    let report = fixture.checked(&install);
+    assert_eq!(report["repointed_links"], json!([alias]));
+    assert_eq!(fs::read_link(&alias).unwrap(), stable);
+    assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "dotfiles copy");
+
+    // Another link or a regular file: preserved, even with --adopt.
+    let foreign = fixture.home.join("elsewhere");
+    fs::remove_file(&alias).unwrap();
+    symlink(&foreign, &alias).unwrap();
+    let report = fixture.checked(&adopt);
+    assert_eq!(report["preserved_links"], json!([alias]));
+    assert_eq!(fs::read_link(&alias).unwrap(), foreign);
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, "foreign").unwrap();
+    let report = fixture.checked(&adopt);
     assert_eq!(report["preserved_links"], json!([alias]));
     assert_eq!(fs::read_to_string(&alias).unwrap(), "foreign");
+}
+
+#[test]
+fn a_catalog_tool_that_lists_ast_keeps_the_name() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/fixture"
+pin = "1.0.0"
+binaries = ["asuite"]
+
+[[tools]]
+id = "ast"
+kind = "release"
+source = "example/other"
+pin = "1.0.0"
+binaries = ["ast"]
+"#,
+    );
+    fixture.set_release_latest("1.0.0");
+    fixture.stage("asuite", "1.0.0", "printf 'asuite\\n'", None);
+    fixture.stage("ast", "1.0.0", "printf 'other tool\\n'", None);
+    fixture.checked(&["install", "ast", "--version", "1.0.0", "--json"]);
+    fixture.checked(&["install", "asuite", "--version", "1.0.0", "--json"]);
+    let stable = fixture.store.home().join("bin/ast");
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    let output = fixture.command(fixture.bin("ast")).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"other tool\n");
 }
 
 #[test]

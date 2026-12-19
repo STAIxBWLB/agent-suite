@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     os::unix::{
+        ffi::OsStrExt,
         fs::{PermissionsExt, symlink},
         process::CommandExt,
     },
@@ -20,8 +21,9 @@ use std::{
 use tempfile::Builder;
 
 pub const LAUNCHER: &str = ".asuite-launcher";
-/// Short name `asuite` owns beside its catalog binaries. The launcher runs it as `asuite`.
+/// Short name `asuite` owns beside its catalog binaries, unless a catalog tool lists it.
 pub const ASUITE_ALIAS: &str = "ast";
+const ALIAS_HEADER: &[u8] = b"#!/bin/sh\n# asuite alias, written by asuite activation\n";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VersionChange {
@@ -184,10 +186,17 @@ pub fn activate_with_previous(
         let tool = catalog
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
-        let alias = (tool.id == "asuite").then_some(ASUITE_ALIAS);
+        let alias = (tool.id == "asuite"
+            && !catalog
+                .tools
+                .iter()
+                .any(|other| other.binaries.iter().any(|name| name == ASUITE_ALIAS)))
+        .then_some(ASUITE_ALIAS);
         for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
             let stable = bin.join(binary);
-            if !link(&stable, Path::new(LAUNCHER), false)? {
+            if Some(binary) == alias {
+                provision_alias(&bin)?;
+            } else if !link(&stable, Path::new(LAUNCHER), false)? {
                 return Err(format!("foreign suite launcher {}", stable.display()).into());
             }
             fs::create_dir_all(user_bin)?;
@@ -196,7 +205,12 @@ pub fn activate_with_previous(
                 continue;
             }
             // `--adopt` names the catalog binaries, never the alias.
-            match user_link(&user, &stable, adopt && Some(binary) != alias)? {
+            match user_link(
+                &user,
+                &stable,
+                adopt && Some(binary) != alias,
+                tool.id == "asuite",
+            )? {
                 UserLink::Linked => {}
                 UserLink::Repointed => repointed_links.push(user),
                 UserLink::Preserved => preserved_links.push(user),
@@ -304,6 +318,46 @@ pub fn provision_launcher(bin: &Path, executable: &Path) -> Result<()> {
     if !link(&bin.join("asuite"), Path::new(LAUNCHER), false)? {
         return Err(format!("foreign suite launcher {}", bin.join("asuite").display()).into());
     }
+    Ok(())
+}
+
+/// Write `bin/ast` as a script that runs `bin/asuite`. The launcher then sees
+/// the name `asuite`, so a launcher copied by a release without the alias
+/// still serves it. A file this function did not write is refused.
+fn provision_alias(bin: &Path) -> Result<()> {
+    let path = bin.join(ASUITE_ALIAS);
+    let target = bin.canonicalize()?.join("asuite");
+    let mut script = ALIAS_HEADER.to_vec();
+    script.extend_from_slice(b"exec '");
+    for &byte in target.as_os_str().as_bytes() {
+        if byte == b'\'' {
+            script.extend_from_slice(b"'\\''");
+        } else {
+            script.push(byte);
+        }
+    }
+    script.extend_from_slice(b"' \"$@\"\n");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            let current = fs::read(&path)?;
+            if current == script {
+                return Ok(());
+            }
+            if !current.starts_with(ALIAS_HEADER) {
+                return Err(format!("foreign suite launcher {}", path.display()).into());
+            }
+        }
+        Ok(_) => return Err(format!("foreign suite launcher {}", path.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let temporary = Builder::new().prefix(".alias-").tempfile_in(bin)?;
+    fs::write(temporary.path(), &script)?;
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
     Ok(())
 }
 
@@ -436,9 +490,9 @@ enum UserLink {
     Preserved,
 }
 
-fn user_link(user: &Path, stable: &Path, adopt: bool) -> Result<UserLink> {
-    let dotfiles = [Some("asuite".as_ref()), Some(ASUITE_ALIAS.as_ref())]
-        .contains(&user.file_name())
+fn user_link(user: &Path, stable: &Path, adopt: bool, asuite: bool) -> Result<UserLink> {
+    let dotfiles = asuite
+        && [Some("asuite".as_ref()), Some(ASUITE_ALIAS.as_ref())].contains(&user.file_name())
         && user
             .parent()
             .and_then(Path::parent)
@@ -524,18 +578,18 @@ mod tests {
         let asuite = user_bin.join("asuite");
         symlink(&dotfiles, &asuite).unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&asuite).unwrap(), stable);
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Linked
         );
         fs::remove_file(&asuite).unwrap();
         symlink(&dotfiles, &asuite).unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, true).unwrap(),
+            user_link(&asuite, &stable, true, true).unwrap(),
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&asuite).unwrap(), stable);
@@ -544,7 +598,7 @@ mod tests {
         symlink(&dotfiles, &alias).unwrap();
         let stable_alias = temp.path().join("suite/bin").join(ASUITE_ALIAS);
         assert_eq!(
-            user_link(&alias, &stable_alias, false).unwrap(),
+            user_link(&alias, &stable_alias, false, true).unwrap(),
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&alias).unwrap(), stable_alias);
@@ -553,7 +607,7 @@ mod tests {
         symlink(&dotfiles, &other).unwrap();
         let ahub = temp.path().join("suite/bin/ahub");
         assert_eq!(
-            user_link(&other, &ahub, false).unwrap(),
+            user_link(&other, &ahub, false, true).unwrap(),
             UserLink::Preserved
         );
         assert_eq!(fs::read_link(&other).unwrap(), dotfiles);
@@ -561,7 +615,7 @@ mod tests {
         fs::remove_file(&asuite).unwrap();
         symlink(temp.path().join("standalone"), &asuite).unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Preserved
         );
         assert_eq!(
@@ -572,7 +626,7 @@ mod tests {
         fs::remove_file(&asuite).unwrap();
         fs::write(&asuite, "foreign").unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Preserved
         );
         assert_eq!(fs::read_to_string(&asuite).unwrap(), "foreign");

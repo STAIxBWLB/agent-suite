@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Activating asuite now also manages its `ast` alias. `~/.local/bin/ast` links to the Suite launcher, which runs it as the current asuite. A missing link is created and a link to the dotfiles-managed copy is repointed (listed in `repointed_links`). A regular file or other link stays and is listed in `preserved_links`, even with `--adopt`.
+- Activating asuite now also manages its `ast` alias. `~/.local/bin/ast` links to `bin/ast` in the Suite home, a script that runs the current asuite. A catalog tool that lists `ast` keeps the name. A missing link is created and a link to the dotfiles-managed copy is repointed (listed in `repointed_links`). A regular file or other link stays and is listed in `preserved_links`, even with `--adopt`.
 
 - Installing, updating or rolling back asuite now repoints `~/.local/bin/asuite` to the Suite launcher when it is a symlink to the dotfiles-managed copy, so the shell runs the version Suite activates. The report lists the link as repointed, and JSON adds `repointed_links`. The dotfiles copy, other links and regular files stay unchanged.
 

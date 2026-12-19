@@ -29,6 +29,9 @@ pub struct InstallReceipt {
     pub resolved_versions: BTreeMap<String, Version>,
     pub lockfile_sha256: Option<String>,
     pub archive_sha256: Option<String>,
+    /// Digest of the compiled-executable archive; absent for a JIT entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_sha256: Option<String>,
     pub tree_sha256: String,
     pub installed_at: u64,
     pub binaries: BTreeMap<String, PathBuf>,
@@ -41,6 +44,7 @@ pub struct StagedPackage {
     pub resolved_versions: BTreeMap<String, Version>,
     pub lockfile_sha256: Option<String>,
     pub archive_sha256: Option<String>,
+    pub compiled_sha256: Option<String>,
     pub binaries: BTreeMap<String, PathBuf>,
     pub manifest: Option<Manifest>,
 }
@@ -233,6 +237,7 @@ impl Store {
             resolved_versions: staged.resolved_versions,
             lockfile_sha256: staged.lockfile_sha256,
             archive_sha256: staged.archive_sha256,
+            compiled_sha256: staged.compiled_sha256,
             tree_sha256: tree_digest(directory.path())?,
             installed_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             binaries: staged.binaries,
@@ -429,7 +434,33 @@ fn verify_binaries(root: &Path, tool: &Tool, binaries: &BTreeMap<String, PathBuf
     Ok(())
 }
 
-fn read_manifest(
+/// Runs a binary just written into a staging root, from that root.
+pub(crate) fn run_staged(
+    binary: &Path,
+    root: &Path,
+    args: &[&str],
+) -> io::Result<std::process::Output> {
+    // The binary was just written; a child forked meanwhile by another
+    // thread can hold its write descriptor until it execs (ETXTBSY, #106).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::process::Command::new(binary)
+            .args(args)
+            .current_dir(root)
+            .output()
+        {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn read_manifest(
     root: &Path,
     binary: Option<&Path>,
     tool: &str,
@@ -439,26 +470,7 @@ fn read_manifest(
         return Ok(None);
     };
     let binary = root.join(binary);
-    let run = |args: &[&str]| {
-        // The binary was just written; a child forked meanwhile by another
-        // thread can hold its write descriptor until it execs (ETXTBSY, #106).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match std::process::Command::new(&binary)
-                .args(args)
-                .current_dir(root)
-                .output()
-            {
-                Err(error)
-                    if error.kind() == io::ErrorKind::ExecutableFileBusy
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
-    };
+    let run = |args: &[&str]| run_staged(&binary, root, args);
     let output = run(&["manifest", "--json"])?;
     if output.status.success()
         && output
@@ -492,91 +504,4 @@ fn read_manifest(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn staged_manifest_errors_name_tool_version_binary_and_field() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("store"));
-        let catalog = crate::catalog::Catalog::parse(
-            r#"version = 1
-[[tools]]
-id = "fixture"
-kind = "release"
-source = "example/fixture"
-binaries = ["fixture"]
-"#,
-        )
-        .unwrap();
-        let tool = catalog.get("fixture").unwrap();
-        let version = Version::new(2, 4, 1);
-
-        for (skills, cause) in [
-            (
-                r#"[{"name":"x","version":"1.0.0"}]"#,
-                "skills: expected a path string or {name, path}",
-            ),
-            (
-                r#"["../outside"]"#,
-                "skills: expected a relative package path",
-            ),
-        ] {
-            let error = store.install_staged(tool, &version, |root| {
-                let binary = root.join("fixture");
-                fs::write(
-                    &binary,
-                    format!(
-                        "#!/bin/sh\nprintf '%s' '{{\"version\":\"2.4.1\",\"skills\":{skills}}}'\n"
-                    ),
-                )?;
-                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
-                Ok(StagedPackage {
-                    binaries: BTreeMap::from([("fixture".into(), PathBuf::from("fixture"))]),
-                    ..StagedPackage::default()
-                })
-            });
-            let Err(error) = error else {
-                panic!("invalid manifest installed");
-            };
-            let error = error.to_string();
-            for expected in [
-                "fixture 2.4.1: manifest --json",
-                "/fixture",
-                cause,
-                "contracts/tool-manifest-v1.schema.json",
-                "Report this to the tool maintainers",
-                "install the other tools by naming them",
-            ] {
-                assert!(error.contains(expected), "{expected}: {error}");
-            }
-            assert!(!store.version_dir(&tool.id, &version).exists());
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn manifest_probe_waits_for_a_busy_binary() {
-        use std::{io::Write, time::Duration};
-        let root = tempfile::tempdir().unwrap();
-        let binary = root.path().join("tool");
-        let mut writer = File::create(&binary).unwrap();
-        writer
-            .write_all(b"#!/bin/sh\necho '{\"version\":\"1.0.0\"}'\n")
-            .unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-        // Linux refuses to exec a file open for writing (ETXTBSY) until it closes.
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(writer);
-        });
-        let manifest = read_manifest(
-            root.path(),
-            Some(Path::new("tool")),
-            "tool",
-            &Version::new(1, 0, 0),
-        )
-        .unwrap();
-        release.join().unwrap();
-        assert_eq!(manifest.unwrap().version, Version::new(1, 0, 0));
-    }
-}
+mod tests;

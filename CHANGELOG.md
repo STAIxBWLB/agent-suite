@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise the amem catalog minimum to 0.63.0. Run `asuite update amem` with Bun 1.5.0 or newer to upgrade an existing installation.
+
 - Installing or updating npm tools now requires Bun 1.5.0 or newer on PATH.
 
 - Raise the vmem minimum to 0.26.0. New installs of this version use the compiled executable on macOS arm64 and Linux x86_64. Other targets keep the npm entry. The console plugin still comes from npm.

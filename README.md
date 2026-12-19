@@ -37,7 +37,7 @@ Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, ru
 
 ### Install with asuite
 
-If `asuite version` already works, skip the bootstrap. Choose a tool ID from `asuite list`. For example, to install the review CLI with Bun 1.4.4 or later on PATH, run
+If `asuite version` already works, skip the bootstrap. Choose a tool ID from `asuite list`. For example, to install the review CLI with Bun 1.5.0 or later on PATH, run
 
 ```sh
 asuite list
@@ -344,7 +344,7 @@ The levers default to `shadow`. In shadow mode, the hooks append sizes and count
 
 Set `AGENT_SUITE_HOME` to choose the store directory. It defaults to `$AGENTHUB_HOME/suite`, or `~/.agenthub/suite` when `AGENTHUB_HOME` is unset. A `catalog.toml` in that directory overrides the embedded [catalog](catalog/v1.toml). The store directory must be owned by the invoking user and have mode `0700`.
 
-Npm installs require Bun 1.4.4 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
+Npm installs require Bun 1.5.0 or newer. Release installs use the SHA-256 file published with the archive to check integrity. GitHub build provenance is available for agent-suite release archives.
 
 An npm tool with a `compiled` catalog entry (ahub and arev in the embedded catalog) can also run a compiled executable. After `bun install`, the install fetches `<id>-v<version>-<target>.tar.gz` and its `.sha256` file from release `v<version>` of the entry's `source` repository, the same assets a release tool uses. It checks the digest, extracts the archive into `compiled/` in the version directory, and requires each listed binary to exit 0 on `--version`. Those binaries then launch the compiled executable. Other binaries and the package files stay on the npm install. If either asset returns HTTP 404, or the host has no release target, the install keeps the JIT entries. Any other download failure, a digest mismatch, an unsafe archive or a failing `--version` stops the install. The `binaries` paths in `<store>/pkgs/<id>/<version>/.suite.json` show which entry a version uses, and `compiled_sha256` is present only for compiled entries. An installed version keeps its entry, so assets published after it was installed apply from the next version.
 

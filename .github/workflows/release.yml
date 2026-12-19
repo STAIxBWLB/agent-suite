@@ -23,7 +23,7 @@ jobs:
       CARGO_BUILD_JOBS: 2
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Match the tag to the crate version
         run: |
           set -euo pipefail
@@ -62,7 +62,7 @@ jobs:
         run: scripts/sign-macos-release.sh "target/$TARGET/release/asuite"
       - name: Package and verify the archive
         run: scripts/package-release.sh "$GITHUB_REF_NAME" "$TARGET" "target/$TARGET/release/asuite" dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: asuite-${{ matrix.target }}
           path: dist/*
@@ -72,8 +72,8 @@ jobs:
     needs: package
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: asuite-*-apple-darwin
           path: dist
@@ -95,7 +95,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: asuite-*
           path: dist
@@ -113,7 +113,7 @@ jobs:
             grep -Fx LICENSE <<<"$entries" >/dev/null
             test "$(wc -l <<<"$entries")" -eq 2
           done
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
           subject-path: dist/*.tar.gz
 
@@ -124,7 +124,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: asuite-*
           path: dist
@@ -141,7 +141,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Verify uploaded release assets and publish
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}

@@ -16,7 +16,7 @@ use std::{
 use tempfile::Builder;
 
 pub const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
-pub const VERIFIED_BUN: Version = Version::new(1, 4, 4);
+pub const VERIFIED_BUN: Version = Version::new(1, 5, 0);
 
 #[derive(Deserialize)]
 struct PackageMetadata {

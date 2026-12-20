@@ -30,11 +30,22 @@ pub(crate) fn managed(
         .iter()
         .flat_map(|tool| &tool.binaries)
         .any(|name| name == ASUITE_ALIAS);
-    let shared = matches!(
-        (bin.canonicalize(), user_bin.canonicalize()),
-        (Ok(bin), Ok(user_bin)) if bin == user_bin
-    );
-    (tool.id == "asuite" && !owned && !shared).then_some(ASUITE_ALIAS)
+    (tool.id == "asuite" && !owned && !same_dir(bin, user_bin)).then_some(ASUITE_ALIAS)
+}
+
+/// Whether two directories are the same one, as when the Suite home is
+/// `~/.local` and its `bin` is the PATH directory.
+pub fn same_dir(left: &Path, right: &Path) -> bool {
+    matches!(
+        (left.canonicalize(), right.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+/// Whether `path` is an alias script written by [`provision`].
+pub fn is_script(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && read_start(path, HEADER.len()).is_some_and(|start| start == HEADER)
 }
 
 /// Write `bin/ast` as a script that runs `bin/asuite`. The launcher then sees
@@ -80,17 +91,10 @@ pub(crate) fn provision(bin: &Path) -> Result<bool> {
 /// Remove an alias script written by [`provision`] so a catalog tool can link
 /// the name. Anything else is left for the launcher link check to judge.
 pub(crate) fn release(stable: &Path) -> Result<()> {
-    match fs::symlink_metadata(stable) {
-        Ok(metadata)
-            if metadata.is_file()
-                && read_start(stable, HEADER.len()).is_some_and(|start| start == HEADER) =>
-        {
-            Ok(fs::remove_file(stable)?)
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    if is_script(stable) {
+        fs::remove_file(stable)?;
     }
+    Ok(())
 }
 
 /// The first `limit` bytes of a regular file, or `None` when it cannot be read.

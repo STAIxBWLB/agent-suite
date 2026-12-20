@@ -40,6 +40,7 @@ use std::{
 use suite_catalog::{
     Result,
     activate::{self, Activation},
+    alias,
     catalog::{Catalog, Kind, Tool},
     compat::{Compatibility, State},
     npm,
@@ -430,9 +431,12 @@ impl TargetNotes {
 
 fn check_adopt_paths(context: &Context, tool: &Tool) -> Result<()> {
     let suite_bin = context.store.home().join("bin");
+    let shared = alias::same_dir(&context.user_bin, &suite_bin);
     for binary in &tool.binaries {
         let path = context.user_bin.join(binary);
-        if path != suite_bin.join(binary) {
+        // Through a shared bin the managed alias script is the stable entry,
+        // which a catalog tool that lists `ast` takes over.
+        if path != suite_bin.join(binary) && !(shared && alias::is_script(&path)) {
             activate::check_adopt_link(&path)?;
         }
     }

@@ -184,6 +184,9 @@ pub fn activate_with_previous(
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
         let alias = alias::managed(catalog, tool, &bin, user_bin);
+        // PATH may reach the Suite bin through a link; a PATH link there
+        // would replace the stable entry with a link to itself.
+        let shared = alias::same_dir(&bin, user_bin);
         for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
             let stable = bin.join(binary);
             if Some(binary) == alias {
@@ -202,7 +205,7 @@ pub fn activate_with_previous(
             }
             fs::create_dir_all(user_bin)?;
             let user = user_bin.join(binary);
-            if user == stable {
+            if shared || user == stable {
                 continue;
             }
             // `--adopt` names the catalog binaries, never the alias.

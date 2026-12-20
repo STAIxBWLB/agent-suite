@@ -555,6 +555,19 @@ binaries = ["ast"]
     fixture.checked(&asuite);
     assert!(fs::symlink_metadata(&stable).unwrap().is_file());
     run(b"asuite\n");
+
+    // PATH later reaches the Suite bin through a link: --adopt still hands the
+    // managed script to the catalog owner.
+    let local = fixture.home.join(".local");
+    fs::rename(&local, fixture.home.join(".local.before")).unwrap();
+    symlink(fixture.store.home(), &local).unwrap();
+    fixture.set_catalog(&shared);
+    fixture.checked(&["install", "ast", "--version", "1.0.0", "--adopt", "--json"]);
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    run(b"other tool\n");
 }
 
 #[test]

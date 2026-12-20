@@ -44,14 +44,14 @@ pub fn latest(source: &str) -> Result<Version> {
 }
 
 fn curl_failure(operation: &str, exit: Option<i32>, status: &str, stderr: &[u8]) -> String {
+    if let Some(code) = http_error_status(exit, status) {
+        return format!("{operation} returned HTTP {code}");
+    }
     match exit {
         Some(5) => "could not resolve the proxy".into(),
         Some(6) => "could not resolve the release host".into(),
         Some(7) => "could not connect to the release host".into(),
-        Some(22) => match status.parse::<u16>() {
-            Ok(code) if (400..600).contains(&code) => format!("{operation} returned HTTP {code}"),
-            _ => format!("{operation} returned an HTTP error"),
-        },
+        Some(22) => format!("{operation} returned an HTTP error"),
         Some(28) => format!("{operation} timed out"),
         Some(35 | 60) => "TLS verification or connection failed".into(),
         Some(code) => {
@@ -64,6 +64,18 @@ fn curl_failure(operation: &str, exit: Option<i32>, status: &str, stderr: &[u8])
             reason
         }
         None => format!("curl {operation} was interrupted"),
+    }
+}
+
+/// The 4xx/5xx status of a failed curl transfer. With `--fail`, curl exits 22
+/// on an HTTP error, but some builds exit 56 when the error arrives over HTTP/2.
+fn http_error_status(exit: Option<i32>, status: &str) -> Option<u16> {
+    match exit {
+        Some(22 | 56) => status
+            .parse::<u16>()
+            .ok()
+            .filter(|code| (400..600).contains(code)),
+        _ => None,
     }
 }
 
@@ -199,22 +211,19 @@ pub(crate) fn download(url: &str, path: &Path) -> std::result::Result<(), Downlo
     if output.status.success() {
         return Ok(());
     }
-    // Exit 22 also covers authentication, rate limits and server failures.
     let status = std::str::from_utf8(&output.stdout)
         .unwrap_or_default()
         .trim();
-    match output.status.code() {
-        Some(22) if status == "404" => Err(DownloadError::NotFound),
-        Some(22) if matches!(status, "401" | "403" | "429") => {
-            Err(DownloadError::Access(status.to_owned()))
-        }
-        Some(23) => Err(DownloadError::Write),
-        exit => Err(DownloadError::Failed(curl_failure(
-            "download",
-            exit,
-            status,
-            &output.stderr,
-        ))),
+    Err(download_error(output.status.code(), status, &output.stderr))
+}
+
+/// Classifies a failed download by curl's exit code and the HTTP status it wrote.
+fn download_error(exit: Option<i32>, status: &str, stderr: &[u8]) -> DownloadError {
+    match (exit, http_error_status(exit, status)) {
+        (_, Some(404)) => DownloadError::NotFound,
+        (_, Some(401 | 403 | 429)) => DownloadError::Access(status.to_owned()),
+        (Some(23), _) => DownloadError::Write,
+        _ => DownloadError::Failed(curl_failure("download", exit, status, stderr)),
     }
 }
 
@@ -412,6 +421,41 @@ binaries = ["alean"]
         }).err().unwrap().to_string();
         assert!(failed.contains("alean 0.5.0 release asset unavailable for x86_64-apple-darwin"));
         assert!(!store.version_dir("alean", &version).exists());
+    }
+
+    #[test]
+    fn curl_http_errors_are_classified_for_exit_22_and_56() {
+        // macOS system curl exits 56 instead of 22 for an HTTP/2 error status.
+        for exit in [22, 56] {
+            assert!(matches!(
+                download_error(Some(exit), "404", b""),
+                DownloadError::NotFound
+            ));
+        }
+        assert!(matches!(
+            download_error(Some(56), "403", b""),
+            DownloadError::Access(status) if status == "403"
+        ));
+        assert!(matches!(
+            download_error(Some(56), "500", b""),
+            DownloadError::Failed(reason) if reason == "download returned HTTP 500"
+        ));
+        for status in ["200", "000", ""] {
+            assert!(matches!(
+                download_error(Some(56), status, b"recv failure"),
+                DownloadError::Failed(reason) if reason.contains("exit 56")
+            ));
+        }
+        for status in ["404", "200", ""] {
+            assert!(matches!(
+                download_error(Some(23), status, b""),
+                DownloadError::Write
+            ));
+        }
+        assert_eq!(
+            curl_failure("release lookup", Some(56), "404", b""),
+            "release lookup returned HTTP 404"
+        );
     }
 
     #[test]

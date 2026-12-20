@@ -30,7 +30,9 @@ pub(crate) fn managed(
         .iter()
         .flat_map(|tool| &tool.binaries)
         .any(|name| name == ASUITE_ALIAS);
-    (tool.id == "asuite" && !owned && !same_dir(bin, user_bin)).then_some(ASUITE_ALIAS)
+    // The script runs bin/asuite, so the entry must still serve that name.
+    let serves = tool.binaries.iter().any(|name| name == "asuite");
+    (tool.id == "asuite" && serves && !owned && !same_dir(bin, user_bin)).then_some(ASUITE_ALIAS)
 }
 
 /// Whether two directories are the same one, as when the Suite home is
@@ -65,9 +67,14 @@ pub(crate) fn provision(bin: &Path) -> Result<bool> {
         }
     }
     script.extend_from_slice(b"' \"$@\"\n");
+    let mut absent = false;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => match read_start(&path, script.len() + 1) {
-            Some(current) if current == script => return Ok(true),
+            Some(current)
+                if current == script && metadata.permissions().mode() & 0o111 == 0o111 =>
+            {
+                return Ok(true);
+            }
             Some(current) if current.starts_with(HEADER) => {}
             _ => return Ok(false),
         },
@@ -75,7 +82,7 @@ pub(crate) fn provision(bin: &Path) -> Result<bool> {
         Ok(metadata)
             if metadata.file_type().is_symlink() && link_matches(&path, Path::new(LAUNCHER)) => {}
         Ok(_) => return Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => absent = true,
         Err(error) => return Err(error.into()),
     }
     let temporary = Builder::new().prefix(".alias-").tempfile_in(bin)?;
@@ -84,8 +91,26 @@ pub(crate) fn provision(bin: &Path) -> Result<bool> {
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o755))?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
+    if !absent {
+        temporary.persist(path)?;
+    } else if let Err(error) = temporary.persist_noclobber(&path) {
+        // Another writer created bin/ast since the check: keep theirs.
+        return match error.error.kind() {
+            io::ErrorKind::AlreadyExists => Ok(false),
+            _ => Err(error.error.into()),
+        };
+    }
     Ok(true)
+}
+
+/// Refuse, before anything changes, a `bin/ast` that a catalog owner could not
+/// take over: anything but an alias script or a launcher link.
+pub(crate) fn check_handoff(stable: &Path) -> Result<()> {
+    match fs::symlink_metadata(stable) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ if is_script(stable) || link_matches(stable, Path::new(LAUNCHER)) => Ok(()),
+        _ => Err(format!("foreign suite launcher {}", stable.display()).into()),
+    }
 }
 
 /// Remove an alias script written by [`provision`] so a catalog tool can link
@@ -120,6 +145,12 @@ mod tests {
         let script = fs::read(&alias).unwrap();
         assert!(provision(bin).unwrap());
         assert_eq!(fs::read(&alias).unwrap(), script);
+        fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(provision(bin).unwrap());
+        assert_eq!(
+            fs::metadata(&alias).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
 
         fs::write(&alias, "foreign").unwrap();
         assert!(!provision(bin).unwrap());

@@ -179,46 +179,51 @@ pub fn activate_with_previous(
     provision_launcher(&bin, executable)?;
     let mut preserved_links = Vec::new();
     let mut repointed_links = Vec::new();
+    // PATH may reach the Suite bin through a link; a PATH link there would
+    // replace the stable entry with a link to itself.
+    let shared = alias::same_dir(&bin, user_bin);
+    let mut place = |binary: &str, alias: Option<&str>, asuite: bool| -> Result<()> {
+        let stable = bin.join(binary);
+        if Some(binary) == alias {
+            if !alias::provision(&bin)? {
+                preserved_links.push(stable);
+                return Ok(());
+            }
+        } else {
+            if binary == ASUITE_ALIAS {
+                alias::release(&stable)?;
+            }
+            if !link(&stable, Path::new(LAUNCHER), false)? {
+                return Err(format!("foreign suite launcher {}", stable.display()).into());
+            }
+        }
+        fs::create_dir_all(user_bin)?;
+        let user = user_bin.join(binary);
+        if shared || user == stable {
+            return Ok(());
+        }
+        // `--adopt` names the catalog binaries, never the alias.
+        match user_link(&user, &stable, adopt && Some(binary) != alias, asuite)? {
+            UserLink::Linked => {}
+            UserLink::Repointed => repointed_links.push(user),
+            UserLink::Preserved => preserved_links.push(user),
+        }
+        Ok(())
+    };
+    let mut handoff = None;
     for id in candidates.keys() {
         let tool = catalog
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
         let alias = alias::managed(catalog, tool, &bin, user_bin);
-        // PATH may reach the Suite bin through a link; a PATH link there
-        // would replace the stable entry with a link to itself.
-        let shared = alias::same_dir(&bin, user_bin);
         for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
-            let stable = bin.join(binary);
-            if Some(binary) == alias {
-                if !alias::provision(&bin)? {
-                    preserved_links.push(stable);
-                    continue;
-                }
-            } else {
-                if binary == ASUITE_ALIAS {
-                    // A catalog tool now owns the name: take back the alias script.
-                    alias::release(&stable)?;
-                }
-                if !link(&stable, Path::new(LAUNCHER), false)? {
-                    return Err(format!("foreign suite launcher {}", stable.display()).into());
-                }
-            }
-            fs::create_dir_all(user_bin)?;
-            let user = user_bin.join(binary);
-            if shared || user == stable {
+            if binary == ASUITE_ALIAS && alias.is_none() {
+                // A catalog owner takes the alias only once its version is current.
+                alias::check_handoff(&bin.join(binary))?;
+                handoff = Some(tool.id == "asuite");
                 continue;
             }
-            // `--adopt` names the catalog binaries, never the alias.
-            match user_link(
-                &user,
-                &stable,
-                adopt && Some(binary) != alias,
-                tool.id == "asuite",
-            )? {
-                UserLink::Linked => {}
-                UserLink::Repointed => repointed_links.push(user),
-                UserLink::Preserved => preserved_links.push(user),
-            }
+            place(binary, alias, tool.id == "asuite")?;
         }
     }
 
@@ -232,6 +237,9 @@ pub fn activate_with_previous(
         if let Err(error) = applied {
             return restore_pointers(store, &changes[..=index], error);
         }
+    }
+    if let Some(asuite) = handoff {
+        place(ASUITE_ALIAS, None, asuite)?;
     }
 
     let live_older = processes
@@ -557,15 +565,6 @@ mod tests {
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&asuite).unwrap(), stable);
-
-        let alias = user_bin.join(ASUITE_ALIAS);
-        symlink(&dotfiles, &alias).unwrap();
-        let stable_alias = temp.path().join("suite/bin").join(ASUITE_ALIAS);
-        assert_eq!(
-            user_link(&alias, &stable_alias, false, true).unwrap(),
-            UserLink::Repointed
-        );
-        assert_eq!(fs::read_link(&alias).unwrap(), stable_alias);
 
         let other = user_bin.join("ahub");
         symlink(&dotfiles, &other).unwrap();

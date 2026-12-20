@@ -535,6 +535,18 @@ binaries = ["ast"]
     fixture.checked(&asuite);
     assert!(fs::symlink_metadata(&stable).unwrap().is_file());
     run(b"asuite\n");
+    // A failed takeover keeps the alias working.
+    let foreign = fixture.store.home().join("bin/ast-extra");
+    fs::write(&foreign, "foreign").unwrap();
+    fixture.set_catalog(&shared.replace(
+        "binaries = [\"ast\"]",
+        "binaries = [\"ast\", \"ast-extra\"]",
+    ));
+    assert!(!fixture.run(&other).status.success());
+    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
+    run(b"asuite\n");
+    fs::remove_file(&foreign).unwrap();
+
     fixture.set_catalog(&shared);
     fixture.checked(&other);
     assert_eq!(

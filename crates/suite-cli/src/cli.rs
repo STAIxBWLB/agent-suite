@@ -430,9 +430,6 @@ impl TargetNotes {
 
 fn check_adopt_paths(context: &Context, tool: &Tool) -> Result<()> {
     let suite_bin = context.store.home().join("bin");
-    if activate::same_entry_dir(&context.user_bin, &suite_bin) {
-        return Ok(());
-    }
     for binary in &tool.binaries {
         let path = context.user_bin.join(binary);
         if path != suite_bin.join(binary) {

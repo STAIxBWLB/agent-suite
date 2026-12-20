@@ -461,74 +461,40 @@ binaries = ["asuite"]
 }
 
 #[test]
-fn the_ast_alias_works_when_the_suite_bin_is_the_path_directory() {
-    let alone = r#"version = 1
+fn the_ast_alias_is_left_alone_when_the_suite_bin_is_the_path_directory() {
+    let fixture = Fixture::new(
+        r#"version = 1
 [[tools]]
 id = "asuite"
 kind = "release"
 source = "example/fixture"
 pin = "1.0.0"
 binaries = ["asuite"]
-"#;
-    let shared = format!(
-        r#"{alone}
-[[tools]]
-id = "ast"
-kind = "release"
-source = "example/other"
-pin = "1.0.0"
-binaries = ["ast"]
-"#
+"#,
     );
-    let fixture = Fixture::new(&shared);
-    fixture.set_catalog(alone);
     fixture.set_release_latest("1.0.0");
     fixture.stage("asuite", "1.0.0", "printf 'asuite\\n'", None);
     // The Suite home is ~/.local, so bin/ast is also the PATH entry.
     symlink(fixture.store.home(), fixture.home.join(".local")).unwrap();
-    let alias = fixture.bin("ast");
     let stable = fixture.store.home().join("bin/ast");
-    fs::create_dir_all(stable.parent().unwrap()).unwrap();
-    let adopt = [
-        "install",
-        "asuite",
-        "--version",
-        "1.0.0",
-        "--adopt",
-        "--json",
-    ];
+    let install = ["install", "asuite", "--version", "1.0.0", "--json"];
+    let names_ast = |report: &serde_json::Value| {
+        ["preserved_links", "repointed_links"].iter().any(|key| {
+            report[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path.as_str().unwrap().ends_with("/ast"))
+        })
+    };
 
-    // A foreign file stays and is reported, even with --adopt.
-    fs::write(&stable, "foreign").unwrap();
-    let report = fixture.checked(&adopt);
-    assert_eq!(report["preserved_links"], json!([stable]));
-    assert_eq!(fs::read_to_string(&stable).unwrap(), "foreign");
+    assert!(!names_ast(&fixture.checked(&install)));
+    assert!(fs::symlink_metadata(&stable).is_err());
 
-    // The dotfiles alias is taken over.
     let dotfiles = fixture.home.join(".local/share/dotfiles/asuite/bin/asuite");
-    fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
-    fs::write(&dotfiles, "dotfiles copy").unwrap();
-    fs::remove_file(&stable).unwrap();
     symlink(&dotfiles, &stable).unwrap();
-    let report = fixture.checked(&adopt);
-    assert_eq!(report["repointed_links"], json!([alias]));
-    assert_eq!(report["preserved_links"], json!([]));
-    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
-    let output = fixture.command(&alias).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"asuite\n");
-
-    // A catalog tool that lists ast takes the managed alias, --adopt included.
-    fixture.set_catalog(&shared);
-    fixture.stage("ast", "1.0.0", "printf 'other tool\\n'", None);
-    fixture.checked(&["install", "ast", "--version", "1.0.0", "--adopt", "--json"]);
-    assert_eq!(
-        fs::read_link(&stable).unwrap(),
-        Path::new(".asuite-launcher")
-    );
-    let output = fixture.command(&alias).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"other tool\n");
+    assert!(!names_ast(&fixture.checked(&install)));
+    assert_eq!(fs::read_link(&stable).unwrap(), dotfiles);
 }
 
 #[test]

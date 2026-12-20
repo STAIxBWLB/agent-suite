@@ -148,7 +148,7 @@ impl Catalog {
                 .find(|name| name.eq_ignore_ascii_case("ast") && *name != "ast")
             {
                 return Err(format!(
-                    "binary {name} in {} differs from the asuite alias ast only in case",
+                    "binary {name} in {} differs from the asuite alias ast only in case. Rename it in the catalog override to the exact name the package installs, or remove the override.",
                     tool.id
                 )
                 .into());

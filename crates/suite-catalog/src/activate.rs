@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    alias::{self, ASUITE_ALIAS},
     catalog::{Catalog, valid_name},
     compat::{self, Compatibility, State},
     process::{self, LiveProcess},
@@ -178,28 +179,52 @@ pub fn activate_with_previous(
     provision_launcher(&bin, executable)?;
     let mut preserved_links = Vec::new();
     let mut repointed_links = Vec::new();
+    // PATH may reach the Suite bin through a link: never link an entry to itself.
+    let shared = alias::same_dir(&bin, user_bin);
+    fs::create_dir_all(user_bin)?;
+    let mut place = |binary: &str, alias: Option<&str>, asuite: bool| -> Result<()> {
+        let stable = bin.join(binary);
+        if Some(binary) == alias {
+            if !alias::provision(&bin)? {
+                preserved_links.push(stable);
+                return Ok(());
+            }
+        } else {
+            if binary == ASUITE_ALIAS {
+                alias::release(&stable)?;
+            }
+            if !link(&stable, Path::new(LAUNCHER), false)? {
+                return Err(format!("foreign suite launcher {}", stable.display()).into());
+            }
+        }
+        let user = user_bin.join(binary);
+        if shared || user == stable {
+            return Ok(());
+        }
+        // `--adopt` names the catalog binaries, never the alias.
+        match user_link(&user, &stable, adopt && Some(binary) != alias, asuite)? {
+            UserLink::Linked => {}
+            UserLink::Repointed => repointed_links.push(user),
+            UserLink::Preserved => preserved_links.push(user),
+        }
+        Ok(())
+    };
+    let mut handoff = None;
     for id in candidates.keys() {
         let tool = catalog
             .get(id)
             .ok_or_else(|| format!("missing catalog entry for {id}"))?;
-        for binary in &tool.binaries {
-            let stable = bin.join(binary);
-            if !link(&stable, Path::new(LAUNCHER), false)? {
-                return Err(format!("foreign suite launcher {}", stable.display()).into());
-            }
-            fs::create_dir_all(user_bin)?;
-            let user = user_bin.join(binary);
-            if user == stable {
+        let alias = alias::managed(catalog, tool, &bin, user_bin);
+        for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
+            if binary == ASUITE_ALIAS && alias.is_none() {
+                // A catalog owner takes the alias only once its version is current.
+                let script = alias::check_handoff(&bin.join(binary))?;
+                handoff = Some((tool.id == "asuite", script));
                 continue;
             }
-            match user_link(&user, &stable, adopt)? {
-                UserLink::Linked => {}
-                UserLink::Repointed => repointed_links.push(user),
-                UserLink::Preserved => preserved_links.push(user),
-            }
+            place(binary, alias, tool.id == "asuite")?;
         }
     }
-
     for (index, item) in changes.iter().enumerate() {
         if !item.changed {
             continue;
@@ -210,6 +235,14 @@ pub fn activate_with_previous(
         if let Err(error) = applied {
             return restore_pointers(store, &changes[..=index], error);
         }
+    }
+    if let Some((asuite, script)) = handoff
+        && let Err(error) = place(ASUITE_ALIAS, None, asuite)
+    {
+        if script {
+            alias::provision(&bin).ok();
+        }
+        return restore_pointers(store, &changes, error);
     }
 
     let live_older = processes
@@ -364,7 +397,7 @@ fn launcher_installed(destination: &Path, executable: &Path) -> Result<bool> {
     }
 }
 
-fn link_matches(path: &Path, target: &Path) -> bool {
+pub(crate) fn link_matches(path: &Path, target: &Path) -> bool {
     fs::read_link(path)
         .is_ok_and(|current| current == target || same_target(path, &current, target))
 }
@@ -421,7 +454,8 @@ fn same_target(path: &Path, left: &Path, right: &Path) -> bool {
 
 /// Where `dot ai suite install` keeps its own asuite copy, relative to the
 /// parent of the user's bin directory (`~/.local`). That copy never follows
-/// `asuite update`, so activation takes over a PATH link that names it.
+/// `asuite update`, so activation takes over an `asuite` or `ast` PATH link
+/// that names it.
 const DOTFILES_ASUITE: &str = "share/dotfiles/asuite/bin/asuite";
 
 #[derive(Debug, PartialEq)]
@@ -431,8 +465,9 @@ enum UserLink {
     Preserved,
 }
 
-fn user_link(user: &Path, stable: &Path, adopt: bool) -> Result<UserLink> {
-    let dotfiles = user.file_name() == Some("asuite".as_ref())
+fn user_link(user: &Path, stable: &Path, adopt: bool, asuite: bool) -> Result<UserLink> {
+    let dotfiles = asuite
+        && [Some("asuite".as_ref()), Some(ASUITE_ALIAS.as_ref())].contains(&user.file_name())
         && user
             .parent()
             .and_then(Path::parent)
@@ -518,18 +553,18 @@ mod tests {
         let asuite = user_bin.join("asuite");
         symlink(&dotfiles, &asuite).unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&asuite).unwrap(), stable);
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Linked
         );
         fs::remove_file(&asuite).unwrap();
         symlink(&dotfiles, &asuite).unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, true).unwrap(),
+            user_link(&asuite, &stable, true, true).unwrap(),
             UserLink::Repointed
         );
         assert_eq!(fs::read_link(&asuite).unwrap(), stable);
@@ -538,7 +573,7 @@ mod tests {
         symlink(&dotfiles, &other).unwrap();
         let ahub = temp.path().join("suite/bin/ahub");
         assert_eq!(
-            user_link(&other, &ahub, false).unwrap(),
+            user_link(&other, &ahub, false, true).unwrap(),
             UserLink::Preserved
         );
         assert_eq!(fs::read_link(&other).unwrap(), dotfiles);
@@ -546,7 +581,7 @@ mod tests {
         fs::remove_file(&asuite).unwrap();
         symlink(temp.path().join("standalone"), &asuite).unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Preserved
         );
         assert_eq!(
@@ -557,7 +592,7 @@ mod tests {
         fs::remove_file(&asuite).unwrap();
         fs::write(&asuite, "foreign").unwrap();
         assert_eq!(
-            user_link(&asuite, &stable, false).unwrap(),
+            user_link(&asuite, &stable, false, true).unwrap(),
             UserLink::Preserved
         );
         assert_eq!(fs::read_to_string(&asuite).unwrap(), "foreign");

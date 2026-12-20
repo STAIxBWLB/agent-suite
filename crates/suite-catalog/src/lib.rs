@@ -1,6 +1,7 @@
 //! Catalog and versioned installation store for the agent tool family.
 
 pub mod activate;
+pub mod alias;
 pub mod catalog;
 pub mod compat;
 pub mod gc;

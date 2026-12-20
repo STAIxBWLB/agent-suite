@@ -365,6 +365,252 @@ binaries = ["asuite"]
 }
 
 #[test]
+fn asuite_activation_manages_the_ast_alias() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/fixture"
+pin = "1.0.0"
+binaries = ["asuite"]
+"#,
+    );
+    fixture.set_release_latest("1.0.0");
+    fixture.stage(
+        "asuite",
+        "1.0.0",
+        "printf 'staged asuite %s\\n' \"$*\"",
+        None,
+    );
+    let alias = fixture.bin("ast");
+    let dotfiles = fixture.home.join(".local/share/dotfiles/asuite/bin/asuite");
+    fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+    fs::write(&dotfiles, "dotfiles copy").unwrap();
+    let stable = fixture.store.home().join("bin/ast");
+    let install = ["install", "asuite", "--version", "1.0.0", "--json"];
+    let adopt = [
+        "install",
+        "asuite",
+        "--version",
+        "1.0.0",
+        "--adopt",
+        "--json",
+    ];
+
+    // Absent: created, and runs the current asuite through bin/asuite.
+    let report = fixture.checked(&install);
+    assert_eq!(report["repointed_links"], json!([]));
+    assert_eq!(report["preserved_links"], json!([]));
+    assert_eq!(fs::read_link(&alias).unwrap(), stable);
+    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
+    let output = fixture.command(&alias).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"staged asuite --version\n");
+
+    // A launcher with no alias support still serves it: the script names asuite.
+    let script = fs::read_to_string(&stable).unwrap();
+    assert!(
+        script.contains(&format!(
+            "exec '{}' \"$@\"",
+            fixture
+                .store
+                .home()
+                .canonicalize()
+                .unwrap()
+                .join("bin/asuite")
+                .display()
+        )),
+        "{script}"
+    );
+
+    // Dotfiles copy: repointed.
+    fs::remove_file(&alias).unwrap();
+    symlink(&dotfiles, &alias).unwrap();
+    let report = fixture.checked(&install);
+    assert_eq!(report["repointed_links"], json!([alias]));
+    assert_eq!(fs::read_link(&alias).unwrap(), stable);
+    assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "dotfiles copy");
+
+    // Another link or a regular file: preserved, even with --adopt.
+    let foreign = fixture.home.join("elsewhere");
+    fs::remove_file(&alias).unwrap();
+    symlink(&foreign, &alias).unwrap();
+    let report = fixture.checked(&adopt);
+    assert_eq!(report["preserved_links"], json!([alias]));
+    assert_eq!(fs::read_link(&alias).unwrap(), foreign);
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, "foreign").unwrap();
+    let report = fixture.checked(&adopt);
+    assert_eq!(report["preserved_links"], json!([alias]));
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "foreign");
+
+    // A launcher copied by a release without the alias, as after a rollback,
+    // still serves bin/ast: the script calls it by the name asuite.
+    let launcher = fixture.store.home().join("bin/.asuite-launcher");
+    fs::remove_file(&launcher).unwrap();
+    fs::write(
+        &launcher,
+        "#!/bin/sh\n[ \"${0##*/}\" = asuite ] || { echo unknown suite launcher; exit 1; }\necho old launcher \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.command(&stable).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"old launcher --version\n");
+}
+
+#[test]
+fn the_ast_alias_is_left_alone_when_the_suite_bin_is_the_path_directory() {
+    let fixture = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/fixture"
+pin = "1.0.0"
+binaries = ["asuite"]
+"#,
+    );
+    fixture.set_release_latest("1.0.0");
+    fixture.stage("asuite", "1.0.0", "printf 'asuite\\n'", None);
+    // The Suite home is ~/.local, so bin/ast is also the PATH entry.
+    symlink(fixture.store.home(), fixture.home.join(".local")).unwrap();
+    let stable = fixture.store.home().join("bin/ast");
+    let install = ["install", "asuite", "--version", "1.0.0", "--json"];
+    let names_ast = |report: &serde_json::Value| {
+        ["preserved_links", "repointed_links"].iter().any(|key| {
+            report[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path.as_str().unwrap().ends_with("/ast"))
+        })
+    };
+
+    assert!(!names_ast(&fixture.checked(&install)));
+    assert!(fs::symlink_metadata(&stable).is_err());
+
+    let dotfiles = fixture.home.join(".local/share/dotfiles/asuite/bin/asuite");
+    symlink(&dotfiles, &stable).unwrap();
+    assert!(!names_ast(&fixture.checked(&install)));
+    assert_eq!(fs::read_link(&stable).unwrap(), dotfiles);
+}
+
+#[test]
+fn a_catalog_tool_that_lists_ast_takes_and_returns_the_name() {
+    let alone = r#"version = 1
+[[tools]]
+id = "asuite"
+kind = "release"
+source = "example/fixture"
+pin = "1.0.0"
+binaries = ["asuite"]
+"#;
+    let shared = format!(
+        r#"{alone}
+[[tools]]
+id = "ast"
+kind = "release"
+source = "example/other"
+pin = "1.0.0"
+binaries = ["ast"]
+"#
+    );
+    let fixture = Fixture::new(&shared);
+    fixture.set_release_latest("1.0.0");
+    fixture.stage("asuite", "1.0.0", "printf 'asuite\\n'", None);
+    fixture.stage("ast", "1.0.0", "printf 'other tool\\n'", None);
+    let stable = fixture.store.home().join("bin/ast");
+    let asuite = ["install", "asuite", "--version", "1.0.0", "--json"];
+    let other = ["install", "ast", "--version", "1.0.0", "--json"];
+    let run = |expected: &[u8]| {
+        let output = fixture.command(fixture.bin("ast")).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected);
+    };
+
+    // asuite first: the alias script, then the catalog owner takes the name.
+    fixture.set_catalog(alone);
+    fixture.checked(&asuite);
+    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
+    run(b"asuite\n");
+    // A failed takeover keeps the alias working: the owner's second binary
+    // meets a foreign Suite entry before the name changes hands.
+    let foreign = fixture.store.home().join("bin/ast-extra");
+    fs::write(&foreign, "foreign").unwrap();
+    fixture.set_catalog(&shared.replace(
+        "binaries = [\"ast\"]",
+        "binaries = [\"ast\", \"ast-extra\"]",
+    ));
+    let catalog = Catalog::load(fixture.store.home()).unwrap();
+    let version = Version::parse("1.1.0").unwrap();
+    fixture
+        .store
+        .install_staged(catalog.get("ast").unwrap(), &version, |root| {
+            for name in ["ast", "ast-extra"] {
+                fs::write(root.join(name), "#!/bin/sh\nprintf 'other tool\\n'\n")?;
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(StagedPackage {
+                binaries: ["ast", "ast-extra"]
+                    .map(|name| (name.into(), PathBuf::from(name)))
+                    .into(),
+                ..StagedPackage::default()
+            })
+        })
+        .unwrap();
+    let failed = fixture.run(&["install", "ast", "--version", "1.1.0", "--json"]);
+    assert!(!failed.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(
+        text.contains("foreign suite launcher") && text.contains("ast-extra"),
+        "{text}"
+    );
+    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
+    run(b"asuite\n");
+    fs::remove_file(&foreign).unwrap();
+
+    fixture.set_catalog(&shared);
+    fixture.checked(&other);
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    run(b"other tool\n");
+    fixture.checked(&asuite);
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    run(b"other tool\n");
+
+    // The owner leaves the catalog: asuite takes the name back.
+    fs::remove_file(fixture.store.package_dir("ast").join("current")).unwrap();
+    fixture.set_catalog(alone);
+    fixture.checked(&asuite);
+    assert!(fs::symlink_metadata(&stable).unwrap().is_file());
+    run(b"asuite\n");
+
+    // PATH later reaches the Suite bin through a link: --adopt still hands the
+    // managed script to the catalog owner.
+    let local = fixture.home.join(".local");
+    fs::rename(&local, fixture.home.join(".local.before")).unwrap();
+    symlink(fixture.store.home(), &local).unwrap();
+    fixture.set_catalog(&shared);
+    fixture.checked(&["install", "ast", "--version", "1.0.0", "--adopt", "--json"]);
+    assert_eq!(
+        fs::read_link(&stable).unwrap(),
+        Path::new(".asuite-launcher")
+    );
+    run(b"other tool\n");
+}
+
+#[test]
 fn implicit_targets_follow_the_registry_above_the_minimum() {
     let fixture = Fixture::new(&tool_catalog("1.0.0"));
     fixture.set_release_latest("1.1.0");

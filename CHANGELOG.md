@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On macOS, a release asset that returns HTTP 404 now counts as missing with the system curl too, which reports an HTTP/2 error status with exit 56 instead of 22. `ahub`, `arev` and `vmem` installs and updates keep the JIT entry again when the release has no compiled asset for the host, instead of failing with "download failed ... curl: (56)". HTTP 401, 403 and 429 report the refusal or rate limit as before. Exit 56 without an HTTP error status still fails as a network error.
+
 - Activating asuite now also manages its `ast` alias. `~/.local/bin/ast` links to `bin/ast` in the Suite home, a script that runs the current asuite. A catalog tool that lists `ast` keeps the name. A missing link is created and a link to the dotfiles-managed copy is repointed (listed in `repointed_links`). A regular file or other link stays and is listed in `preserved_links`, even with `--adopt`. A catalog override that lists a binary differing from `ast` only in case (such as `AST`) is now refused: rename it to the exact name the package installs, or remove the override.
 
 - Installing, updating or rolling back asuite now repoints `~/.local/bin/asuite` to the Suite launcher when it is a symlink to the dotfiles-managed copy, so the shell runs the version Suite activates. The report lists the link as repointed, and JSON adds `repointed_links`. The dotfiles copy, other links and regular files stay unchanged.

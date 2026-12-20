@@ -179,9 +179,9 @@ pub fn activate_with_previous(
     provision_launcher(&bin, executable)?;
     let mut preserved_links = Vec::new();
     let mut repointed_links = Vec::new();
-    // PATH may reach the Suite bin through a link; a PATH link there would
-    // replace the stable entry with a link to itself.
+    // PATH may reach the Suite bin through a link: never link an entry to itself.
     let shared = alias::same_dir(&bin, user_bin);
+    fs::create_dir_all(user_bin)?;
     let mut place = |binary: &str, alias: Option<&str>, asuite: bool| -> Result<()> {
         let stable = bin.join(binary);
         if Some(binary) == alias {
@@ -197,7 +197,6 @@ pub fn activate_with_previous(
                 return Err(format!("foreign suite launcher {}", stable.display()).into());
             }
         }
-        fs::create_dir_all(user_bin)?;
         let user = user_bin.join(binary);
         if shared || user == stable {
             return Ok(());
@@ -219,14 +218,13 @@ pub fn activate_with_previous(
         for binary in tool.binaries.iter().map(String::as_str).chain(alias) {
             if binary == ASUITE_ALIAS && alias.is_none() {
                 // A catalog owner takes the alias only once its version is current.
-                alias::check_handoff(&bin.join(binary))?;
-                handoff = Some(tool.id == "asuite");
+                let script = alias::check_handoff(&bin.join(binary))?;
+                handoff = Some((tool.id == "asuite", script));
                 continue;
             }
             place(binary, alias, tool.id == "asuite")?;
         }
     }
-
     for (index, item) in changes.iter().enumerate() {
         if !item.changed {
             continue;
@@ -238,8 +236,13 @@ pub fn activate_with_previous(
             return restore_pointers(store, &changes[..=index], error);
         }
     }
-    if let Some(asuite) = handoff {
-        place(ASUITE_ALIAS, None, asuite)?;
+    if let Some((asuite, script)) = handoff
+        && let Err(error) = place(ASUITE_ALIAS, None, asuite)
+    {
+        if script {
+            alias::provision(&bin).ok();
+        }
+        return restore_pointers(store, &changes, error);
     }
 
     let live_older = processes

@@ -535,14 +535,42 @@ binaries = ["ast"]
     fixture.checked(&asuite);
     assert!(fs::symlink_metadata(&stable).unwrap().is_file());
     run(b"asuite\n");
-    // A failed takeover keeps the alias working.
+    // A failed takeover keeps the alias working: the owner's second binary
+    // meets a foreign Suite entry before the name changes hands.
     let foreign = fixture.store.home().join("bin/ast-extra");
     fs::write(&foreign, "foreign").unwrap();
     fixture.set_catalog(&shared.replace(
         "binaries = [\"ast\"]",
         "binaries = [\"ast\", \"ast-extra\"]",
     ));
-    assert!(!fixture.run(&other).status.success());
+    let catalog = Catalog::load(fixture.store.home()).unwrap();
+    let version = Version::parse("1.1.0").unwrap();
+    fixture
+        .store
+        .install_staged(catalog.get("ast").unwrap(), &version, |root| {
+            for name in ["ast", "ast-extra"] {
+                fs::write(root.join(name), "#!/bin/sh\nprintf 'other tool\\n'\n")?;
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(StagedPackage {
+                binaries: ["ast", "ast-extra"]
+                    .map(|name| (name.into(), PathBuf::from(name)))
+                    .into(),
+                ..StagedPackage::default()
+            })
+        })
+        .unwrap();
+    let failed = fixture.run(&["install", "ast", "--version", "1.1.0", "--json"]);
+    assert!(!failed.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(
+        text.contains("foreign suite launcher") && text.contains("ast-extra"),
+        "{text}"
+    );
     assert!(fs::symlink_metadata(&stable).unwrap().is_file());
     run(b"asuite\n");
     fs::remove_file(&foreign).unwrap();

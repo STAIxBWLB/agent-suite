@@ -104,11 +104,13 @@ pub(crate) fn provision(bin: &Path) -> Result<bool> {
 }
 
 /// Refuse, before anything changes, a `bin/ast` that a catalog owner could not
-/// take over: anything but an alias script or a launcher link.
-pub(crate) fn check_handoff(stable: &Path) -> Result<()> {
+/// take over: anything but an alias script or a launcher link. Returns whether
+/// it is the alias script, to restore if the handoff fails.
+pub(crate) fn check_handoff(stable: &Path) -> Result<bool> {
     match fs::symlink_metadata(stable) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ if is_script(stable) || link_matches(stable, Path::new(LAUNCHER)) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        _ if is_script(stable) => Ok(true),
+        _ if link_matches(stable, Path::new(LAUNCHER)) => Ok(false),
         _ => Err(format!("foreign suite launcher {}", stable.display()).into()),
     }
 }

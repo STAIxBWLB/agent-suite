@@ -98,6 +98,7 @@ confirmations = 2
 
 # adec triage shadow (2026-12-06): a project-wide opt-in for every checkout. After the hub triages a proposal without an
 # explicit class, it posts the task title and detail to the loopback adec service (ahub.triage.v1), if one is listening,
-# and records its answer beside the hub's own class; routing is unchanged. off/shadow/enforce; enforce is a person's switch.
+# and records its answer beside the hub's own class; routing is unchanged. adec may pass that text on to its configured
+# provider, which can be off-premises for a task not marked PII. off/shadow/enforce; enforce is a person's switch.
 [inference]
 triage_adec = "shadow"

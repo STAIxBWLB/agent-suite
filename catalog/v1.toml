@@ -22,7 +22,7 @@ skills = [
 id = "amem"
 kind = "npm"
 source = "@staix/agent-mem"
-pin = "0.63.0"
+pin = "0.65.0"
 binaries = ["amem"]
 mcp = { server = "amem" }
 skill_handover = "amem skills remove <host> --apply"
@@ -31,7 +31,7 @@ console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 id = "vmem"
 kind = "npm"
 source = "@staix/vault-mem"
-pin = "0.26.1"
+pin = "0.26.2"
 binaries = ["vmem"]
 compiled = { source = "STAIxBWLB/vault-mem", binaries = ["vmem"] }
 mcp = { server = "vmem" }

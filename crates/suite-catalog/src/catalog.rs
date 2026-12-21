@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(enrolled, ["ahub", "vmem", "arev"]);
         assert_eq!(
             bundled.get("vmem").unwrap().pin,
-            Some(Version::new(0, 26, 1))
+            Some(Version::new(0, 26, 2))
         );
     }
 

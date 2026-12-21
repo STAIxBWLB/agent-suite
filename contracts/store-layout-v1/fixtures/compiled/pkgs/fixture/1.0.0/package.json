@@ -1,0 +1,9 @@
+{
+  "name": "asuite-staged-install",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "asuite-fixture": "1.0.0"
+  },
+  "trustedDependencies": []
+}

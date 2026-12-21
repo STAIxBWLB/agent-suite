@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+mod store_layout;
+
 const MAIN: &str = "asuite-fixture";
 const DEP: &str = "asuite-fixture-dependency";
 const VERSION: &str = "1.0.0";

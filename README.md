@@ -354,6 +354,8 @@ An npm tool with a `compiled` catalog entry (ahub, vmem and arev in the embedded
 
 The embedded catalog sets vmem's minimum to 0.26.1, whose compiled executable bundles agent-mem 0.64.1.
 
+Tools that inspect their own Suite install can vendor the supported [store layout v1 contract](contracts/store-layout-v1/) from an exact agent-suite release tag.
+
 Implicit installs and updates select the newest registry or release version at or above the catalog minimum. If lookup fails, the report names the minimum used as a fallback. Implicit operations keep newer active versions. Set `--version` on install to select an exact version, including a version below the minimum. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
 
 Use `asuite gc --dry-run` to list removal candidates without deleting anything. Add `--estimate-size` to count logical bytes in regular files, including install receipts. Only this option adds a size scan, and it requires `--dry-run`. The scan skips symlinks. It counts hard links once per candidate and once across all candidates, so the total can be smaller than the sum of the rows. Sparse files and links to files retained elsewhere make actual disk savings uncertain.

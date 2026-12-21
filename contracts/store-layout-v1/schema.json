@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Suite store layout v1 install receipt",
+  "type": "object",
+  "required": [
+    "source", "version", "registry", "resolved_versions", "lockfile_sha256",
+    "archive_sha256", "tree_sha256", "installed_at", "binaries", "manifest"
+  ],
+  "properties": {
+    "source": { "type": "string" },
+    "version": { "$ref": "#/$defs/version" },
+    "registry": { "type": ["string", "null"] },
+    "resolved_versions": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/path" },
+      "additionalProperties": { "$ref": "#/$defs/version" }
+    },
+    "lockfile_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+    "archive_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+    "compiled_sha256": { "$ref": "#/$defs/sha256" },
+    "tree_sha256": { "$ref": "#/$defs/sha256" },
+    "installed_at": { "type": "integer", "minimum": 0, "description": "Unix time in seconds" },
+    "binaries": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/path" }
+    },
+    "manifest": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["version"],
+          "properties": { "version": { "$ref": "#/$defs/version" } }
+        }
+      ],
+      "description": "Tool manifest as stored by Suite. See the tool-manifest-v1 contract."
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)[.]{1,2}(?:/|$))[^/]+(?:/[^/]+)*$"
+    },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?([+][0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$"
+    }
+  }
+}

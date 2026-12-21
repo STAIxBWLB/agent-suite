@@ -96,6 +96,8 @@ efficient = "fast"
 capable = "coding"
 confirmations = 2
 
-# adec triage shadow (2026-12-06): ask ahub.triage.v1 beside the hub's own class; off/shadow/enforce, enforce is a person's switch.
+# adec triage shadow (2026-12-06): a project-wide opt-in for every checkout. After the hub triages a proposal without an
+# explicit class, it posts the task title and detail to the loopback adec service (ahub.triage.v1), if one is listening,
+# and records its answer beside the hub's own class; routing is unchanged. off/shadow/enforce; enforce is a person's switch.
 [inference]
 triage_adec = "shadow"

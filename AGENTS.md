@@ -43,7 +43,7 @@
 - Replies cost turns. Share conclusions, never tool output. If a message needs no answer, do no work or acknowledgment. A peer whose final answer is shared ends such a turn with exactly `[FYI]` (sends nothing).
 - Unmarked replies batch. [IMPORTANT] with `to` only if urgent. [FYI] is only for information needing no action. A message asking for action is never [FYI], nor are PR ready, submission, done, rulings, blockers or contract/path changes. hub_task_done and hub_review notify. Send no duplicate chat.
 - Given a hub/refusal command for the person, pass it on exactly as printed, with every flag and the `cd` prefix. Fill gaps first (`ahub queue show <id>` for deliveries). No placeholders.
-- Owners via hub_task_list. Roles are held by this checkout's hub, not by a file in the repository: `ahub roles` prints the planner, implementer, verifier, conductor and any audit-only reviewer; your own roles are in your session instructions.
+- Owners via hub_task_list. `.agenthub/config.json` `roles` says who plans, implements, verifies, conducts and holds the audit-only reviewer role.
 - Implementers claim unassigned work first via hub_task_propose (owner self, refs.paths). Plan files, symbols, signatures and insertion points on claim and hub_task_accept. Decline via hub_task_decline.
 - Later claimant settles overlaps with owners. Hub reports completion to owners of overlapping tasks. Silent turn-free cohorts use hub updates, never chat. Last finisher checks integration and repeats hub_task_done.
 - Use .worktrees/, never root checkout. Heavy jobs follow this machine's limit via admission (`dot admit` or named tool). Wait if deferred. Without such a tool, run one per repository.

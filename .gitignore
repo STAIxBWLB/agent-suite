@@ -2,3 +2,10 @@
 .worktrees/
 .DS_Store
 *.swp
+# agent-hub shared config (managed by ahub init)
+!/.agenthub/
+/.agenthub/*
+!/.agenthub/config.json
+!/.agenthub/routing.toml
+!/.agenthub/sdlc.toml
+# end agent-hub shared config

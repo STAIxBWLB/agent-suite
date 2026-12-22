@@ -20,6 +20,7 @@ scripts/check-vendor-mcp-stdio.sh
   shasum -a 256 -c SHA256SUMS
 )
 (cd contracts/fixtures && shasum -a 256 -c SHA256SUMS)
+(cd contracts/store-layout-v1 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/govern-apply-v1 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-hub-relay-v1 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-lean-v0.5.0 && shasum -a 256 -c SHA256SUMS)

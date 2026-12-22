@@ -7,6 +7,7 @@
 - Conventional English commits that reference the issue. Add no `Co-authored-by` trailer unless asked.
 - Keep internal hostnames, private addresses, account and tunnel ids, person names and credentials out of code, fixtures, commits, issues and PRs.
 - Keep an unimplemented phase out of `README.md` command tables and the CLI definitions.
+- Add each user-visible change under `## Unreleased` in `CHANGELOG.md` in the PR that makes it. A version bump PR moves those entries into a new `## <version>` section, leaves `## Unreleased` empty and never edits an older section.
 
 ## Verification
 

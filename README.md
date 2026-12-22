@@ -352,7 +352,7 @@ Npm installs require Bun 1.5.0 or newer. Release installs use the SHA-256 file p
 
 An npm tool with a `compiled` catalog entry (ahub, vmem and arev in the embedded catalog) can also run a compiled executable. After `bun install`, the install fetches `<id>-v<version>-<target>.tar.gz` and its `.sha256` file from release `v<version>` of the entry's `source` repository, the same assets a release tool uses. It checks the digest, extracts the archive into `compiled/` in the version directory, and requires each listed binary to exit 0 on `--version`. Those binaries then launch the compiled executable. Other binaries and the package files stay on the npm install. If either asset returns HTTP 404, or the host has no release target, the install keeps the JIT entries. Any other download failure, a digest mismatch, an unsafe archive or a failing `--version` stops the install. The `binaries` paths in `<store>/pkgs/<id>/<version>/.suite.json` show which entry a version uses, and `compiled_sha256` is present only for compiled entries. An installed version keeps its entry, so assets published after it was installed apply from the next version.
 
-The embedded catalog sets vmem's minimum to 0.26.1, whose compiled executable bundles agent-mem 0.64.1.
+The embedded catalog sets vmem's minimum to 0.26.2, whose compiled executable bundles agent-mem 0.65.0.
 
 Tools that inspect their own Suite install can vendor the supported [store layout v1 contract](contracts/store-layout-v1/) from an exact agent-suite release tag.
 

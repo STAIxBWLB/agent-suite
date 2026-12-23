@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(compiled.binaries, ["ares"]);
         assert_eq!(
             bundled.get("vmem").unwrap().pin,
-            Some(Version::new(0, 26, 2))
+            Some(Version::new(0, 26, 3))
         );
     }
 

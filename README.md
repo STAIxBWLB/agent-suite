@@ -354,7 +354,7 @@ An npm tool with a `compiled` catalog entry (ahub, amem, vmem, ares and arev in 
 
 The amem minimum is 0.66.0. On macOS arm64 and Linux x86_64, the executable runs `mcp` and `--version` natively and delegates other commands to the matching npm package. Keep Bun 1.5.0 or newer installed. After `asuite update amem`, restart older MCP servers and hooks so they read the new settings. For Claude, preview hook setup with `amem setup claude` and run `amem setup claude --apply` to install hooks while preserving the Suite MCP shim.
 
-The embedded catalog sets vmem's minimum to 0.26.2, whose compiled executable bundles agent-mem 0.65.0.
+The embedded catalog sets vmem's minimum to 0.26.3, whose compiled executable bundles agent-mem 0.66.0.
 
 Tools that inspect their own Suite install can vendor the supported [store layout v1 contract](contracts/store-layout-v1/) from an exact agent-suite release tag.
 

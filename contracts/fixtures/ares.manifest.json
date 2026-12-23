@@ -1,6 +1,6 @@
 {
   "name": "ares",
-  "version": "0.9.0",
+  "version": "0.11.0",
   "mcp": {
     "server": "ares",
     "shared": true,
@@ -196,6 +196,10 @@
       },
       {
         "name": "ares_status",
+        "readOnly": true
+      },
+      {
+        "name": "ares_study_stream",
         "readOnly": true
       },
       {

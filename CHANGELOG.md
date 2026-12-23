@@ -4,11 +4,11 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
-- Raise the vmem minimum to 0.26.3. Its compiled executable now bundles agent-mem 0.66.0.
-
-- Raise the ares minimum to 0.11.0. On macOS arm64 and Linux x86_64, `asuite install ares` now selects the compiled executable. Use `asuite sync` to manage host entries.
+## 0.1.39
 
 - Raise the amem minimum to 0.66.0. On macOS arm64 and Linux x86_64, `asuite update amem` installs the compiled MCP server alongside the matching npm package. Other targets keep the npm entry.
+- Raise the ares minimum to 0.11.0. On macOS arm64 and Linux x86_64, `asuite install ares` now selects the compiled executable. Use `asuite sync` to manage host entries.
+- Raise the vmem minimum to 0.26.3. Its compiled executable now bundles agent-mem 0.66.0.
 
 ## 0.1.38
 

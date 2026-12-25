@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Raise the ahub minimum to 0.71.0, so an install that falls back to the catalog minimum gets a compiled hub that accepts a `[lean]` table in `.agenthub/sdlc.toml`. Remove that table before rolling back below 0.65.0.
+
 ## 0.1.43
 
 - Set the adec minimum to 0.5.0. On macOS arm64 and Linux x86_64, `asuite install adec` now selects the compiled executable. The console plugin still loads from the npm package installed beside it. Other targets keep the npm entry.

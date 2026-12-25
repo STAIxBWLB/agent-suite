@@ -20,7 +20,7 @@ const MARKERS: &[&str] = &[
     ".arev-skill.json",
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Link {
     target_path: PathBuf,
@@ -28,6 +28,16 @@ struct Link {
     device: String,
     inode: String,
     birth: String,
+}
+
+impl Link {
+    /// Leaves out `device`: a volume can get a new number at the next mount.
+    fn same_as(&self, other: &Self) -> bool {
+        self.target_path == other.target_path
+            && self.link == other.link
+            && self.inode == other.inode
+            && self.birth == other.birth
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,10 +148,11 @@ fn read(path: &Path, host: &str, name: &str) -> Result<(Image, Option<Receipt>)>
         if !valid_link(&pending.temporary)
             || !name_matches
             || pending.temporary.target_path.parent() != receipt.installed.target_path.parent()
-            || (Link {
+            || !(Link {
                 target_path: receipt.installed.target_path.clone(),
                 ..pending.temporary.clone()
-            }) != receipt.installed
+            })
+            .same_as(&receipt.installed)
             || pending.previous.as_ref().is_some_and(|link| {
                 !valid_link(link) || link.target_path.file_name() != Some(name.as_ref())
             })
@@ -227,7 +238,7 @@ fn inspect_for_plan(
     };
     if metadata.is_symlink() {
         let actual = identify(path, &metadata)?;
-        if owned == Some(&actual) {
+        if owned.is_some_and(|owned| owned.same_as(&actual)) {
             return Ok(Some(actual));
         }
         let code = if owned.is_some() {

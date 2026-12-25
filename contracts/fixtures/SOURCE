@@ -4,4 +4,4 @@ amem.manifest.json  STAIxBWLB/agent-mem v0.67.0 39110483e2e54e76e15544f4a2a74079
 vmem.manifest.json  STAIxBWLB/vault-mem v0.26.4 d51bd557bd3840eeedafbf68b1b5ad93f319f7f2  @staix/vault-mem@0.26.4
 ares.manifest.json  STAIxBWLB/agent-research v0.11.0 8739afed0b3dface626545a903d9838d9f7d9be6  @staix/agent-research@0.11.0
 arev.manifest.json  STAIxBWLB/agent-review v0.16.0 e837b5d496bf5998856a6b77605197a73ac1ff4c  @staix/agent-review@0.16.0
-adec.manifest.json  STAIxBWLB/agent-decide v0.4.0 f8e6bed32372f2a7e754713d325b054b738a7975  @staix/agent-decide@0.4.0
+adec.manifest.json  STAIxBWLB/agent-decide v0.5.0 5e40bab09e23dc2fdb1de878134936510bcadd32  @staix/agent-decide@0.5.0

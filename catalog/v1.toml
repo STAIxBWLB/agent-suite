@@ -82,8 +82,9 @@ skills = [
 id = "adec"
 kind = "npm"
 source = "@staix/agent-decide"
-pin = "0.4.0"
+pin = "0.5.0"
 binaries = ["adec"]
+compiled = { source = "STAIxBWLB/agent-decide", binaries = ["adec"] }
 mcp = { server = "adec" }
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 

@@ -72,6 +72,7 @@ pin = "0.16.0"
 binaries = ["arev"]
 compiled = { source = "STAIxBWLB/agent-review", binaries = ["arev"] }
 mcp = { server = "arev" }
+mcp_in_all = false
 console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 skills = [
   "skills/arev-review",

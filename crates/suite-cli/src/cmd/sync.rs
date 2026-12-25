@@ -237,7 +237,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 }
                 continue;
             }
-            if !options.undo && !tool.include_in_all && options.tools == "all" {
+            if !options.undo && options.tools == "all" && !(tool.include_in_all && tool.mcp_in_all)
+            {
                 continue;
             }
             let binary = mcp_binary(tool, mcp).ok_or("tool has no launcher")?;

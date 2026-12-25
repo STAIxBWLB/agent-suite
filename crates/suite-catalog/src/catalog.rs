@@ -34,6 +34,10 @@ pub struct Tool {
     /// Include this tool when expanding an explicit install --all.
     #[serde(default = "default_true")]
     pub include_in_all: bool,
+    /// Register the MCP entry in a default sync. When false, only a sync that
+    /// names the tool adds it; bulk installs, skills and console are unaffected.
+    #[serde(default = "default_true")]
+    pub mcp_in_all: bool,
     pub binaries: Vec<String>,
     pub mcp: Option<Mcp>,
     /// Server name written by a previous catalog and reachable only for undo.

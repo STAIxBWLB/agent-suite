@@ -55,7 +55,7 @@ Installing a command and registering it with a host are separate steps. For exam
 
 ### Install alean on request
 
-The bundled catalog skips `alean` in `asuite install --all`. Catalog overrides can set `include_in_all` per tool. Omitted values default to `true`. The first supported [agent-lean release](https://github.com/STAIxBWLB/agent-lean/releases/tag/v0.5.0) is 0.5.0 for macOS arm64 and Linux x64 or arm64. There is no macOS x64 archive for that release.
+The bundled catalog skips `alean` in `asuite install --all`. Catalog overrides can set `include_in_all` per tool. Omitted values default to `true`. To keep a tool in bulk installs and leave only its MCP entry out of default sync, set `mcp_in_all = false` instead. The first supported [agent-lean release](https://github.com/STAIxBWLB/agent-lean/releases/tag/v0.5.0) is 0.5.0 for macOS arm64 and Linux x64 or arm64. There is no macOS x64 archive for that release.
 
 ```sh
 asuite install alean --version 0.5.0 --dry-run
@@ -368,7 +368,7 @@ With `--dry-run --estimate-size --json`, `size_estimate.logical_bytes` gives the
 
 ## Host sync
 
-`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Default sync (`--tools all`) skips MCP entries for opt-in tools (`include_in_all = false`), including [achan](#install-achan-on-request) with or without a configured workspace. Name a tool with `--tools` to manage its entry. A later default `--apply` preserves those registrations. A default `--undo` restores the previous configuration for all owned entries, including opt-in tools.
+`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Default sync (`--tools all`) skips MCP entries for opt-in tools (`include_in_all = false`), including [achan](#install-achan-on-request) with or without a configured workspace. It also skips them for tools with `mcp_in_all = false` in the catalog, which is how the bundled catalog ships arev: its skill and console plugin still sync by default, and agents use the `arev` command. Name a tool with `--tools` to manage its entry. A later default `--apply` preserves those registrations. A default `--undo` restores the previous configuration for all owned entries, including opt-in tools.
 
 Use `asuite sync --tools <id> --undo` to undo a single tool's integration. For example, `asuite sync --tools atask --undo` restores the host settings that preceded the atask registration. Suite uses the launcher recorded when it applied each MCP entry, so it can restore the previous settings even after a rollback to a version without an MCP server. Entries owned by other tools stay in place.
 

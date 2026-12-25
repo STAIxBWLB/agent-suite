@@ -4,6 +4,9 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Default `asuite sync` no longer registers the arev MCP server. Agents use the `arev` command, and the `arev-review` skill and console plugin still sync by default. `asuite install --all` still includes arev. To register the server, run `asuite sync --tools arev --apply`. Existing registrations stay in place; `asuite sync --tools arev --undo` removes them together with the skill and console plugin, and a default `asuite sync --apply` then puts those two back.
+- Catalog entries accept `mcp_in_all` (default `true`). Set it to `false` to leave a tool's MCP entry out of default sync. An older asuite refuses a catalog override that has this field.
+
 ## 0.1.41
 
 - Set the askill minimum to 0.3.0. On macOS arm64 and Linux x86_64, `asuite install askill` now selects the compiled executable, which reads its skills from the npm package installed beside it. Other targets keep the npm entry.

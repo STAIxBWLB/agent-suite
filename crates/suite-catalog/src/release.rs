@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn abot_release_assets_match_the_published_checksums() {
-        check_release_assets("abot", "agent-bots", Version::new(0, 1, 1));
+        check_release_assets("abot", "agent-bots", Version::new(0, 2, 0));
     }
 
     #[test]

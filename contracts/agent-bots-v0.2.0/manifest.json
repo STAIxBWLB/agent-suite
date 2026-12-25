@@ -1,0 +1,1 @@
+{"name":"abot","version":"0.2.0","mcp":{"server":"abot","tools":[{"name":"abot_list","readOnly":true},{"name":"abot_show","readOnly":true},{"name":"abot_runs","readOnly":true},{"name":"abot_logs","readOnly":true}]}}

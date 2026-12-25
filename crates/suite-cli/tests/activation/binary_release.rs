@@ -24,8 +24,8 @@ impl BinaryRelease {
     // The published pin and a synthetic candidate for rejection tests.
     fn versions(&self) -> (&'static str, &'static str) {
         match self.id {
-            "abot" | "achan" => ("0.1.1", "0.1.2"),
-            "atask" => ("0.2.0", "0.2.1"),
+            "achan" => ("0.1.1", "0.1.2"),
+            "abot" | "atask" => ("0.2.0", "0.2.1"),
             _ => ("0.1.0", "0.1.1"),
         }
     }
@@ -92,7 +92,7 @@ esac
     }
 
     fn assert_probe(&self, f: &Fixture, version: &str) {
-        if self.id == "atask" && version == "0.2.0" {
+        if matches!(self.id, "abot" | "atask") && version == "0.2.0" {
             let snapshot =
                 suite_catalog::snapshot::load(&f.store, self.id, &version.parse().unwrap())
                     .unwrap()
@@ -120,6 +120,7 @@ esac
 
     fn archive(&self, f: &Fixture, version: &str, files: &[&str]) {
         let manifest = match (self.id, version) {
+            ("abot", "0.2.0") => Some(abot::MANIFEST),
             ("achan", "0.1.1") => Some(achan::MANIFEST),
             ("atask", "0.1.0") => Some(atask::OLDER_MANIFEST),
             ("atask", "0.2.0") => Some(atask::MANIFEST),

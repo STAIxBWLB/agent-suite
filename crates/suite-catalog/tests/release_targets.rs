@@ -94,7 +94,7 @@ fn bundled_ajob_is_an_opt_in_release_without_host_defaults() {
 
 #[test]
 fn bundled_abot_is_an_opt_in_release_without_host_defaults() {
-    assert_binary_release("abot", "STAIxBWLB/agent-bots", Version::new(0, 1, 1));
+    assert_binary_release("abot", "STAIxBWLB/agent-bots", Version::new(0, 2, 0));
 }
 
 #[test]

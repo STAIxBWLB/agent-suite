@@ -1963,6 +1963,15 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
             .unwrap()
             .contains(&json!("running-version-skew"))
     );
+    let text = fixture.run(&["status", "--summary"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for part in [
+        "fixture  drift  current 2.0.0  running [1.0.0]",
+        "running-version-skew",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
     let ps = fixture.checked(&["ps", "--json"]);
     assert_eq!(ps["layers"].as_array().unwrap().len(), 8);
     assert_eq!(home_snapshot(fixture._temp.path()), before);

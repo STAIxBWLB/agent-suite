@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.41
+
 - Set the askill minimum to 0.3.0. On macOS arm64 and Linux x86_64, `asuite install askill` now selects the compiled executable, which reads its skills from the npm package installed beside it. Other targets keep the npm entry.
 
 ## 0.1.40

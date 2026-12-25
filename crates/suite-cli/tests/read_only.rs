@@ -308,3 +308,48 @@ fn read_only_leaves_symlinks_and_their_targets_intact() {
     symlink(&target, &token).unwrap();
     f.check(false, 1, Some("secrets-symlink"));
 }
+
+#[test]
+fn status_summary_never_locks_or_recovers() {
+    let f = Fixture::new();
+    f.seed();
+    f.interrupted();
+    let store_lock = f.root.join("suite/.lock");
+    private_file(&store_lock, "");
+    // An exited process leaves its lease file behind, unlocked.
+    let lease = f.root.join("suite/leases/ahub/9.9.9");
+    fs::create_dir_all(&lease).unwrap();
+    private_file(&lease.join("1"), "");
+    let locks = [f.secrets.join(".lock"), store_lock].map(|path| {
+        let lock = File::open(path).unwrap();
+        lock.lock().unwrap();
+        lock
+    });
+    // The holder's timeout only prevents a deadlock on regression.
+    let (tx, rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        let result = rx.recv_timeout(Duration::from_secs(20));
+        drop(locks);
+        result
+    });
+    let before = snapshot(&f.root);
+    for args in [
+        &["status", "--summary"][..],
+        &["status", "--summary", "--json"],
+    ] {
+        let out = f.command().args(args).output().unwrap();
+        check_output(&out);
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.to_lowercase().contains("secrets"), "{text}");
+        assert!(!text.contains(f.root.to_str().unwrap()), "{text}");
+        assert!(!text.contains("9.9.9"), "{text}");
+        assert_eq!(before, snapshot(&f.root), "{args:?}");
+    }
+    assert!(f.secrets.join(".pending-write").exists());
+    let _ = tx.send(());
+    holder
+        .join()
+        .unwrap()
+        .expect("holder released the locks before the summaries finished");
+}

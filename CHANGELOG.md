@@ -5,6 +5,7 @@ One section per published release, newest first. Dates and archives are on the [
 ## Unreleased
 
 - Raise the ahub minimum to 0.71.0, so an install that falls back to the catalog minimum gets a compiled hub that accepts a `[lean]` table in `.agenthub/sdlc.toml`. Remove that table before rolling back below 0.65.0.
+- Add `asuite status --summary [--json]`, a read-only view with one row per tool. Each tool is `drift`, `unknown`, `aligned` or `unobserved`, based on its current version and the versions its processes run. The existing `asuite status` output is unchanged.
 
 ## 0.1.43
 

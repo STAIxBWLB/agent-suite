@@ -296,6 +296,10 @@ mod tests {
             enrolled,
             ["ahub", "amem", "vmem", "ares", "arev", "adec", "askill"]
         );
+        assert_eq!(
+            bundled.get("ahub").unwrap().pin,
+            Some(Version::new(0, 71, 0))
+        );
         let amem = bundled.get("amem").unwrap();
         assert_eq!(amem.pin, Some(Version::new(0, 67, 0)));
         let compiled = amem.compiled.as_ref().unwrap();

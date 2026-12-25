@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Raise the opt-in abot minimum to 0.2.0. Run `asuite sync --tools abot` to preview its read-only MCP server. Default sync skips abot.
+
 ## 0.1.44
 
 - Raise the ahub minimum to 0.71.0, so an install that falls back to the catalog minimum gets a compiled hub that accepts a `[lean]` table in `.agenthub/sdlc.toml`. Remove that table before rolling back below 0.65.0.

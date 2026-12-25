@@ -386,7 +386,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 `asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. By default, `status` and `doctor` attempt to finish interrupted secrets writes under the store lock and report successful recovery. Review any suggested repair command before running it.
 
-`asuite status --summary [--json]` prints one row per tool and lists each running version once. It never recovers a write or reads secrets, with or without `--read-only`. The first matching state applies:
+`asuite status --summary [--json]` prints one row per tool and lists each running version once. It never recovers a write, reads secrets or waits for a lock, with or without `--read-only`. To tell a live process from an exited one it briefly tries a shared lock on each lease file, as every process inspection does. The first matching state applies:
 
 | State | Meaning |
 | --- | --- |

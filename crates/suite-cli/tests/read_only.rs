@@ -316,6 +316,10 @@ fn status_summary_never_locks_or_recovers() {
     f.interrupted();
     let store_lock = f.root.join("suite/.lock");
     private_file(&store_lock, "");
+    // An exited process leaves its lease file behind, unlocked.
+    let lease = f.root.join("suite/leases/ahub/9.9.9");
+    fs::create_dir_all(&lease).unwrap();
+    private_file(&lease.join("1"), "");
     let locks = [f.secrets.join(".lock"), store_lock].map(|path| {
         let lock = File::open(path).unwrap();
         lock.lock().unwrap();
@@ -339,6 +343,7 @@ fn status_summary_never_locks_or_recovers() {
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(!text.to_lowercase().contains("secrets"), "{text}");
         assert!(!text.contains(f.root.to_str().unwrap()), "{text}");
+        assert!(!text.contains("9.9.9"), "{text}");
         assert_eq!(before, snapshot(&f.root), "{args:?}");
     }
     assert!(f.secrets.join(".pending-write").exists());

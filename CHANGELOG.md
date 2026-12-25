@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Set the adec minimum to 0.5.0. On macOS arm64 and Linux x86_64, `asuite install adec` now selects the compiled executable. The console plugin still loads from the npm package installed beside it. Other targets keep the npm entry.
+
 ## 0.1.42
 
 - Default `asuite sync` no longer registers the arev MCP server. Agents use the `arev` command, and the `arev-review` skill and console plugin still sync by default. `asuite install --all` still includes arev. To register the server, run `asuite sync --tools arev --apply`. Existing registrations stay in place; `asuite sync --tools arev --undo` removes them together with the skill and console plugin, and a default `asuite sync --apply` then puts those two back.

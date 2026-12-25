@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.40
+
 - Raise the amem minimum to 0.67.0. Before adding one of its new settings keys (`ui.*`, `skills.*` or `mcp.max_sessions`), update every amem and vmem install that shares the memory home. Remove those keys before rolling back to 0.66.0.
 - Raise the vmem minimum to 0.26.4. Its compiled executable bundles agent-mem 0.67.0 and no longer refuses reads when `settings.json` holds a key added in that version.
 - `asuite sync` and undo keep recognising the skill links they installed after macOS gives the volume a new device number, for example after a restart. Untouched links were refused with `managed-entry-changed`. A link that was replaced is still refused.

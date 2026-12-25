@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Set the askill minimum to 0.3.0. On macOS arm64 and Linux x86_64, `asuite install askill` now selects the compiled executable, which reads its skills from the npm package installed beside it. Other targets keep the npm entry.
+
 ## 0.1.40
 
 - Raise the amem minimum to 0.67.0. Before adding one of its new settings keys (`ui.*`, `skills.*` or `mcp.max_sessions`), update every amem and vmem install that shares the memory home. Remove those keys before rolling back to 0.66.0.

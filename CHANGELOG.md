@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.43
+
 - Set the adec minimum to 0.5.0. On macOS arm64 and Linux x86_64, `asuite install adec` now selects the compiled executable. The console plugin still loads from the npm package installed beside it. Other targets keep the npm entry.
 
 ## 0.1.42

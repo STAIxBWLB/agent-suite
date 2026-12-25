@@ -22,7 +22,7 @@ skills = [
 id = "amem"
 kind = "npm"
 source = "@staix/agent-mem"
-pin = "0.66.0"
+pin = "0.67.0"
 binaries = ["amem"]
 compiled = { source = "STAIxBWLB/agent-mem", binaries = ["amem"] }
 mcp = { server = "amem" }
@@ -32,7 +32,7 @@ console_plugin = { path = "src/ui/plugin.ts", api = 1 }
 id = "vmem"
 kind = "npm"
 source = "@staix/vault-mem"
-pin = "0.26.3"
+pin = "0.26.4"
 binaries = ["vmem"]
 compiled = { source = "STAIxBWLB/vault-mem", binaries = ["vmem"] }
 mcp = { server = "vmem" }

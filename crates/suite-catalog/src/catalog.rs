@@ -290,7 +290,7 @@ mod tests {
             .collect();
         assert_eq!(enrolled, ["ahub", "amem", "vmem", "ares", "arev"]);
         let amem = bundled.get("amem").unwrap();
-        assert_eq!(amem.pin, Some(Version::new(0, 66, 0)));
+        assert_eq!(amem.pin, Some(Version::new(0, 67, 0)));
         let compiled = amem.compiled.as_ref().unwrap();
         assert_eq!(compiled.source, "STAIxBWLB/agent-mem");
         assert_eq!(compiled.binaries, ["amem"]);
@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(compiled.binaries, ["ares"]);
         assert_eq!(
             bundled.get("vmem").unwrap().pin,
-            Some(Version::new(0, 26, 3))
+            Some(Version::new(0, 26, 4))
         );
     }
 

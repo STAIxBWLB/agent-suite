@@ -397,7 +397,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 A process that denies inspection could belong to any tool, so one such process makes every tool without drift `unknown`. The summary prints finding codes only. Run `asuite status` for details and repair commands.
 
-The installed `<suite home>/bin/asuite` launcher takes the store lock for a moment and records a version lease before it starts any command, these read-only ones included. The lease keeps garbage collection from deleting the version in use. The read-only guarantees here apply to the command after that start.
+When the installed `<suite home>/bin/asuite` launcher starts the current asuite version, it first takes the store lock for a moment and records a version lease, also for these read-only commands. The lease keeps garbage collection from deleting the version in use. The read-only guarantees here apply to the command after that start.
 
 Use `asuite status --read-only` or `asuite doctor --read-only` to inspect a store without creating files, taking the secrets lock or replaying an interrupted write. Both commands report pending recovery in text. With `--json`, `secrets.pending_recovery` is `true` when the pending marker is detected and `secrets.recovered` stays `false`. While recovery is pending, the commands skip the secrets inventory to avoid mixing generations. An `entries` count of zero then means the inventory was skipped.
 

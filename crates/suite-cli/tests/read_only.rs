@@ -314,8 +314,20 @@ fn status_summary_never_locks_or_recovers() {
     let f = Fixture::new();
     f.seed();
     f.interrupted();
-    let lock = File::open(f.secrets.join(".lock")).unwrap();
-    lock.lock().unwrap();
+    let store_lock = f.root.join("suite/.lock");
+    private_file(&store_lock, "");
+    let locks = [f.secrets.join(".lock"), store_lock].map(|path| {
+        let lock = File::open(path).unwrap();
+        lock.lock().unwrap();
+        lock
+    });
+    // The holder's timeout only prevents a deadlock on regression.
+    let (tx, rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        let result = rx.recv_timeout(Duration::from_secs(20));
+        drop(locks);
+        result
+    });
     let before = snapshot(&f.root);
     for args in [
         &["status", "--summary"][..],
@@ -330,4 +342,9 @@ fn status_summary_never_locks_or_recovers() {
         assert_eq!(before, snapshot(&f.root), "{args:?}");
     }
     assert!(f.secrets.join(".pending-write").exists());
+    let _ = tx.send(());
+    holder
+        .join()
+        .unwrap()
+        .expect("holder released the locks before the summaries finished");
 }

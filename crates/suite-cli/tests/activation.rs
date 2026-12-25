@@ -1951,12 +1951,17 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
             "asuite sync --hosts console --tools fixture --apply"
         );
     }
+    let summary = fixture.checked(&["status", "--summary", "--json"]);
     assert_eq!(
-        fixture.checked(&["status", "--summary", "--json"]),
-        json!({
-            "tools": [{"id": "fixture", "state": "drift", "current": "2.0.0", "running": ["1.0.0"]}],
-            "findings": ["running-version-skew"],
-        })
+        summary["tools"],
+        json!([{"id": "fixture", "state": "drift", "current": "2.0.0", "running": ["1.0.0"]}])
+    );
+    // A process this user cannot inspect adds its own code on some Linux hosts.
+    assert!(
+        summary["findings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("running-version-skew"))
     );
     let ps = fixture.checked(&["ps", "--json"]);
     assert_eq!(ps["layers"].as_array().unwrap().len(), 8);

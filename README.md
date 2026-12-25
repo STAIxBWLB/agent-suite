@@ -386,7 +386,7 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 
 `asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. By default, `status` and `doctor` attempt to finish interrupted secrets writes under the store lock and report successful recovery. Review any suggested repair command before running it.
 
-`asuite status --summary [--json]` prints one row per tool and lists each running version once. It never locks the store, recovers a write or reads secrets, with or without `--read-only`. The first matching state applies:
+`asuite status --summary [--json]` prints one row per tool and lists each running version once. It never recovers a write or reads secrets, with or without `--read-only`. The first matching state applies:
 
 | State | Meaning |
 | --- | --- |
@@ -396,6 +396,8 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 | `unobserved` | Inspection was complete and found no process. |
 
 A process that denies inspection could belong to any tool, so one such process makes every tool without drift `unknown`. The summary prints finding codes only. Run `asuite status` for details and repair commands.
+
+The installed `<suite home>/bin/asuite` launcher takes the store lock for a moment and records a version lease before it starts any command, these read-only ones included. The lease keeps garbage collection from deleting the version in use. The read-only guarantees here apply to the command after that start.
 
 Use `asuite status --read-only` or `asuite doctor --read-only` to inspect a store without creating files, taking the secrets lock or replaying an interrupted write. Both commands report pending recovery in text. With `--json`, `secrets.pending_recovery` is `true` when the pending marker is detected and `secrets.recovered` stays `false`. While recovery is pending, the commands skip the secrets inventory to avoid mixing generations. An `entries` count of zero then means the inventory was skipped.
 

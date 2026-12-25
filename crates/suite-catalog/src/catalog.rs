@@ -288,7 +288,7 @@ mod tests {
             .filter(|tool| tool.compiled.is_some())
             .map(|tool| tool.id.as_str())
             .collect();
-        assert_eq!(enrolled, ["ahub", "amem", "vmem", "ares", "arev"]);
+        assert_eq!(enrolled, ["ahub", "amem", "vmem", "ares", "arev", "askill"]);
         let amem = bundled.get("amem").unwrap();
         assert_eq!(amem.pin, Some(Version::new(0, 67, 0)));
         let compiled = amem.compiled.as_ref().unwrap();
@@ -299,6 +299,11 @@ mod tests {
         let compiled = ares.compiled.as_ref().unwrap();
         assert_eq!(compiled.source, "STAIxBWLB/agent-research");
         assert_eq!(compiled.binaries, ["ares"]);
+        let askill = bundled.get("askill").unwrap();
+        assert_eq!(askill.pin, Some(Version::new(0, 3, 0)));
+        let compiled = askill.compiled.as_ref().unwrap();
+        assert_eq!(compiled.source, "STAIxBWLB/agent-skills");
+        assert_eq!(compiled.binaries, ["askill"]);
         assert_eq!(
             bundled.get("vmem").unwrap().pin,
             Some(Version::new(0, 26, 4))

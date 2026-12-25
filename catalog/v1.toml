@@ -115,7 +115,9 @@ binaries = ["asuite"]
 id = "askill"
 kind = "npm"
 source = "@staix/agent-skills"
+pin = "0.3.0"
 binaries = ["askill"]
+compiled = { source = "STAIxBWLB/agent-skills", binaries = ["askill"] }
 
 [[tools]]
 id = "alean"

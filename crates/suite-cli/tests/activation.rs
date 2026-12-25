@@ -1951,6 +1951,13 @@ fn supervisor_reports_running_and_console_skew_without_writes() {
             "asuite sync --hosts console --tools fixture --apply"
         );
     }
+    assert_eq!(
+        fixture.checked(&["status", "--summary", "--json"]),
+        json!({
+            "tools": [{"id": "fixture", "state": "drift", "current": "2.0.0", "running": ["1.0.0"]}],
+            "findings": ["running-version-skew"],
+        })
+    );
     let ps = fixture.checked(&["ps", "--json"]);
     assert_eq!(ps["layers"].as_array().unwrap().len(), 8);
     assert_eq!(home_snapshot(fixture._temp.path()), before);

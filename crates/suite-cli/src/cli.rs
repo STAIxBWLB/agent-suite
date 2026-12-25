@@ -122,6 +122,9 @@ enum Command {
         /// Report pending secrets writes without locking or recovering the store.
         #[arg(long)]
         read_only: bool,
+        /// Summarize current and running versions by tool. Always read-only.
+        #[arg(long)]
+        summary: bool,
     },
     /// List family processes by layer.
     Ps {
@@ -310,7 +313,11 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
         Command::McpShim { tool } => mcp_shim::run(&context.store, &context.catalog, &tool, None),
-        Command::Status { json, read_only } => status::run(&context, json, read_only),
+        Command::Status {
+            json,
+            read_only,
+            summary,
+        } => status::run(&context, json, read_only, summary),
         Command::Ps { json } => ps::run(&context, json),
         Command::Doctor { json, read_only } => doctor::run(&context, json, read_only),
         Command::Secrets { command } => secrets::run(context.store.home(), command),

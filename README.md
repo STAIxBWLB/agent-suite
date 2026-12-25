@@ -239,7 +239,7 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite mcp-shim` | Run a version-bound MCP session on stdio. |
-| `asuite status [--read-only]` | Report installed and running versions and host alignment. |
+| `asuite status [--read-only] [--summary]` | Report installed and running versions and host alignment, or summarize runtime versions by tool. |
 | `asuite ps` | List family processes by layer, with counts, RSS and endpoints. |
 | `asuite doctor [--read-only]` | Diagnose store and host health and print repair commands. |
 | `asuite secrets` | Store run-time credentials and pass them to commands. |
@@ -385,6 +385,17 @@ The tool manifest can declare packaged skill directories in `skills` and a packa
 ## Diagnostics
 
 `asuite status --json` reports installed and running versions alongside host and console alignment. `asuite ps --json` groups family processes by layer with RSS and observed endpoints, including npm tools running under their interpreter. It reports the six process layers measured in issue #1 plus shims and consoles. `asuite doctor --json` adds store, receipt, and snapshot checks, plus the hub release count and size. By default, `status` and `doctor` attempt to finish interrupted secrets writes under the store lock and report successful recovery. Review any suggested repair command before running it.
+
+`asuite status --summary [--json]` prints one row per tool and lists each running version once. It never locks the store, recovers a write or reads secrets, with or without `--read-only`. The first matching state applies:
+
+| State | Meaning |
+| --- | --- |
+| `drift` | An observed process runs a version other than the current one. |
+| `unknown` | Process inspection was incomplete, or processes run while the current version is unknown. |
+| `aligned` | Every observed process runs the current version. |
+| `unobserved` | Inspection was complete and found no process. |
+
+A process that denies inspection could belong to any tool, so one such process makes every tool without drift `unknown`. The summary prints finding codes only. Run `asuite status` for details and repair commands.
 
 Use `asuite status --read-only` or `asuite doctor --read-only` to inspect a store without creating files, taking the secrets lock or replaying an interrupted write. Both commands report pending recovery in text. With `--json`, `secrets.pending_recovery` is `true` when the pending marker is detected and `secrets.recovered` stays `false`. While recovery is pending, the commands skip the secrets inventory to avoid mixing generations. An `entries` count of zero then means the inventory was skipped.
 

@@ -308,3 +308,26 @@ fn read_only_leaves_symlinks_and_their_targets_intact() {
     symlink(&target, &token).unwrap();
     f.check(false, 1, Some("secrets-symlink"));
 }
+
+#[test]
+fn status_summary_never_locks_or_recovers() {
+    let f = Fixture::new();
+    f.seed();
+    f.interrupted();
+    let lock = File::open(f.secrets.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let before = snapshot(&f.root);
+    for args in [
+        &["status", "--summary"][..],
+        &["status", "--summary", "--json"],
+    ] {
+        let out = f.command().args(args).output().unwrap();
+        check_output(&out);
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.to_lowercase().contains("secrets"), "{text}");
+        assert!(!text.contains(f.root.to_str().unwrap()), "{text}");
+        assert_eq!(before, snapshot(&f.root), "{args:?}");
+    }
+    assert!(f.secrets.join(".pending-write").exists());
+}

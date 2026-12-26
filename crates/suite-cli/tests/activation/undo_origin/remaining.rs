@@ -1,0 +1,332 @@
+use super::{Hosts, ORDERS, Value, ajob, fs, json, sync};
+use std::path::Path;
+use suite_hosts::receipt::{self, Image, Receipt, Target, receipt_path};
+
+fn jcode(hosts: &Hosts, tools: &str, action: &str) -> Value {
+    let results = sync(&hosts.f, &["--hosts", "jcode", "--tools", tools, action]);
+    assert_eq!(
+        results.as_array().unwrap().len(),
+        tools.split(',').count(),
+        "{results}"
+    );
+    results
+}
+
+#[test]
+fn undo_jcode_container_names() {
+    jcode_round_trips("{ \"mcpServers\": {\"foreign\":{\"command\":\"keep\"}} }\r\n");
+}
+
+#[test]
+fn undo_jcode_canonical_and_both_names() {
+    jcode_round_trips("{ \"servers\": {} }\n");
+    jcode_round_trips("{\"servers\": {}, \"mcpServers\": {\"foreign\":{\"command\":\"keep\"}}}\n");
+}
+
+fn jcode_round_trips(start: &str) {
+    let hosts = Hosts::new();
+    let dir = hosts.f.home.join(".jcode");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    for replacements in [1, 2] {
+        for order in ORDERS {
+            fs::write(&file, start).unwrap();
+            for round in 0..=replacements {
+                let change = hosts.workspace(round);
+                let results = jcode(&hosts, "achan,ajob", "--apply");
+                assert!(
+                    results
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|a| a["change"] == change),
+                    "{results}"
+                );
+            }
+            for tools in order {
+                jcode(&hosts, tools, "--undo");
+            }
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                start,
+                "{order:?}, {replacements}"
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_jcode_receipts_without_the_name_use_their_own_before_image() {
+    undo_after_upgrade(false, r#"{"servers":{}}"#);
+}
+
+#[test]
+fn undo_jcode_replacement_recovers_the_name_from_a_verified_047_image() {
+    undo_after_upgrade(true, r#"{"mcpServers":{}}"#);
+}
+
+fn undo_after_upgrade(replace: bool, expected: &str) {
+    let hosts = Hosts::new();
+    let dir = hosts.f.home.join(".jcode");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+    jcode(&hosts, "achan,ajob", "--apply");
+    for path in hosts.entry_receipts() {
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(receipt["origin"]["container_name"], "mcpServers");
+        receipt["origin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("container_name");
+        fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    }
+    if replace {
+        hosts.workspace(1);
+        jcode(&hosts, "achan,ajob", "--apply");
+    }
+    jcode(&hosts, "achan", "--undo");
+    jcode(&hosts, "ajob", "--undo");
+    assert_eq!(fs::read_to_string(file).unwrap(), expected);
+}
+
+#[test]
+fn undo_rejects_unrecognized_jcode_container_names() {
+    let hosts = Hosts::new();
+    let dir = hosts.f.home.join(".jcode");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    fs::write(&file, r#"{"servers":{}}"#).unwrap();
+    jcode(&hosts, "achan", "--apply");
+    let before = fs::read(&file).unwrap();
+    let path = hosts.entry_receipts().pop().unwrap();
+    let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for name in [Value::Null, json!("other")] {
+        receipt["origin"]["container_name"] = name;
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let refused = ajob::refused(
+            &hosts.f,
+            &["--hosts", "jcode", "--tools", "achan", "--undo"],
+        );
+        assert!(refused.to_string().contains("invalid-receipt"), "{refused}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn undo_shared_file() {
+    let hosts = Hosts::new();
+    let dir = hosts.f.home.join("shared");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    let run = |host: &str, tool: &str, action: &str| {
+        hosts
+            .f
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("KIMI_CODE_HOME", &dir)
+            .env("PI_CODING_AGENT_DIR", &dir)
+            .args(["sync", "--hosts", host, "--tools", tool, action, "--json"])
+            .output()
+            .unwrap()
+    };
+    let check = |host: &str, tool: &str, action: &str| {
+        let out = run(host, tool, action);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    };
+    for start in [
+        None,
+        Some("{ \"keep\": true }\n"),
+        Some("{\"mcpServers\":{}}\n"),
+    ] {
+        for first in [0, 1] {
+            if let Some(text) = start {
+                fs::write(&file, text).unwrap();
+            }
+            let entries = [("kimi", "achan"), ("pi", "ajob")];
+            for (host, tool) in entries {
+                check(host, tool, "--apply");
+            }
+            let before = fs::read(&file).unwrap();
+            let collision = run("pi", "achan", "--apply");
+            assert!(!collision.status.success());
+            assert!(String::from_utf8_lossy(&collision.stdout).contains("invalid-receipt"));
+            assert_eq!(fs::read(&file).unwrap(), before);
+            for i in [first, 1 - first] {
+                check(entries[i].0, entries[i].1, "--undo");
+            }
+            assert_eq!(file.exists(), start.is_some(), "{first}, {start:?}");
+            if let Some(text) = start {
+                assert_eq!(fs::read_to_string(&file).unwrap(), text);
+            }
+        }
+    }
+}
+
+// Captured from v0.1.46 toml::Codec::put, first achan and then ajob.
+// Only the Suite home in the two launcher paths varies per test.
+const ORIGINAL: &str = "  [features]\nweb = true\n";
+const FIRST: &str = "  \n\"mcp_servers\".\"achan\" = { \"command\" = \"/SUITE/bin/achan\", \"args\" = [\"mcp\"] }\n[features]\nweb = true\n";
+const BOTH: &str = "  \n\"mcp_servers\".\"achan\" = { \"command\" = \"/SUITE/bin/achan\", \"args\" = [\"mcp\"] }\n\"mcp_servers\".\"ajob\" = { \"command\" = \"/SUITE/bin/ajob\", \"args\" = [\"mcp\"] }\n[features]\nweb = true\n";
+
+fn legacy_registration(hosts: &Hosts, file: &Path, name: &str, before: &str, after: &str) {
+    let dir = hosts.f.store.home().join("receipts");
+    fs::create_dir_all(&dir).unwrap();
+    let target = Target {
+        file: file.into(),
+        host: "codex".into(),
+        name: name.into(),
+    };
+    let entry = json!({"command":hosts.f.store.home().join("bin").join(name), "args":["mcp"]});
+    let receipt = Receipt {
+        version: 1,
+        intent: receipt::digest(&("codex", file, name, entry)).unwrap(),
+        target,
+        before: Image::new(before, 0o640),
+        after: Image::new(after, 0o640),
+        owner: Some("asuite".into()),
+        origin: None,
+        pending: None,
+    };
+    let path = receipt_path(&dir, &receipt.target).unwrap();
+    receipt::write_receipt(&path, &Image::absent(), Some(&receipt)).unwrap();
+}
+
+fn replace_legacy(hosts: &Hosts) {
+    let file = &hosts.files()[1];
+    let root = hosts.f.store.home().to_str().unwrap();
+    let first = FIRST.replace("/SUITE", root);
+    let both = BOTH.replace("/SUITE", root);
+    hosts.start((None, Some(&both)));
+    legacy_registration(hosts, file, "achan", ORIGINAL, &first);
+    legacy_registration(hosts, file, "ajob", &first, &both);
+    hosts.workspace(1);
+    let actions = sync(
+        &hosts.f,
+        &["--hosts", "codex", "--tools", "achan,ajob", "--apply"],
+    );
+    assert_eq!(actions.as_array().unwrap().len(), 2);
+    assert!(
+        actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["change"] == "replace"),
+        "{actions}"
+    );
+}
+
+#[test]
+fn undo_legacy_indentation() {
+    let hosts = Hosts::new();
+    let file = &hosts.files()[1];
+    for order in ORDERS {
+        replace_legacy(&hosts);
+        for tools in order {
+            sync(&hosts.f, &["--hosts", "codex", "--tools", tools, "--undo"]);
+        }
+        assert_eq!(fs::read_to_string(file).unwrap(), ORIGINAL, "{order:?}");
+    }
+}
+
+#[test]
+fn undo_leaves_unverified_indentation_and_resumes_a_047_undo() {
+    let hosts = Hosts::new();
+    let file = &hosts.files()[1];
+    let split = "  \n[features]\nweb = true\n";
+    for pending in [false, true] {
+        replace_legacy(&hosts);
+        sync(
+            &hosts.f,
+            &["--hosts", "codex", "--tools", "achan", "--undo"],
+        );
+        let current = fs::read_to_string(file).unwrap();
+        let expected = if pending {
+            // 0.1.47 had journalled the split result before writing the file.
+            let path = receipt_path(
+                &hosts.f.store.home().join("receipts"),
+                &Target {
+                    host: "codex".into(),
+                    file: file.clone(),
+                    name: "ajob".into(),
+                },
+            )
+            .unwrap();
+            let mut r: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            r.pending = Some(receipt::Pending {
+                kind: receipt::Operation::Undo,
+                start: receipt::image_digest(&Image::new(&current, 0o640)).unwrap(),
+                result: receipt::image_digest(&Image::new(split, 0o640)).unwrap(),
+            });
+            fs::write(path, serde_json::to_vec(&r).unwrap()).unwrap();
+            split.to_owned()
+        } else {
+            fs::write(file, current + "# later\n").unwrap();
+            format!("{split}# later\n")
+        };
+        sync(&hosts.f, &["--hosts", "codex", "--tools", "ajob", "--undo"]);
+        assert_eq!(fs::read_to_string(file).unwrap(), expected);
+        assert!(hosts.entry_receipts().is_empty());
+    }
+}
+
+#[test]
+fn undo_commented_header() {
+    let hosts = Hosts::new();
+    for order in ORDERS {
+        hosts.start((None, None));
+        hosts.apply(0);
+        let file = &hosts.files()[1];
+        let header = "[mcp_servers] # note\n";
+        let entries = fs::read_to_string(file)
+            .unwrap()
+            .replace("\"mcp_servers\".", "");
+        fs::write(file, format!("{header}{entries}")).unwrap();
+        hosts.undo(order);
+        assert_eq!(fs::read_to_string(file).unwrap(), header);
+    }
+}
+
+#[test]
+fn undo_refuses_invalid_origin() {
+    let hosts = Hosts::new();
+    hosts.start((None, None));
+    hosts.apply(0);
+    let file = &hosts.files()[1];
+    let before = fs::read(file).unwrap();
+    let path = receipt_path(
+        &hosts.f.store.home().join("receipts"),
+        &Target {
+            host: "codex".into(),
+            file: file.clone(),
+            name: "achan".into(),
+        },
+    )
+    .unwrap();
+    let receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, value) in [
+        ("container", json!(true)),
+        (
+            "digest",
+            json!(receipt::digest(&Image::new("", 0o600).bytes).unwrap()),
+        ),
+        ("container_name", json!("servers")),
+    ] {
+        let mut bad = receipt.clone();
+        bad["origin"][field] = value;
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let refused = ajob::refused(
+            &hosts.f,
+            &["--hosts", "codex", "--tools", "achan", "--undo"],
+        );
+        assert!(refused.to_string().contains("invalid-receipt"), "{refused}");
+        assert_eq!(fs::read(file).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}

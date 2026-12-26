@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- After replacing MCP entries, `asuite sync --undo` restores the original Jcode container name and the original file when Kimi and Pi share `mcp.json`. It also restores Codex table indentation split by Suite 0.1.46 when the original bytes can be verified, and keeps comments added to the server table header. Undo refuses inconsistent file origins in receipts before writing.
+
 ## 0.1.47
 
 - `asuite doctor` asks only for the `workspace` key when the `[tools.ajob]` or `[tools.achan]` table is already there, and reports an invalid setting also when the active release has no MCP server. With a `catalog.toml` kept from Suite 0.1.45, doctor now reports the old ajob shim entry and the named sync that replaces it.

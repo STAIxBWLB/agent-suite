@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn assert_entry_unchanged(target: &Target, receipt: &Receipt, current: &Image) -> Result<()> {
     edit_config(target, || {
-        let codec = Codec::new(target, false);
+        let codec = Codec::new(target);
         if codec.read(current)? != codec.read(&receipt.after)? {
             return Err(refuse(
                 "managed-entry-changed",
@@ -28,12 +28,16 @@ pub(super) fn restore_owned(target: &Target, receipt: &Receipt, current: &Image)
         let next = if current.bytes == receipt.after.bytes {
             receipt.before.clone()
         } else {
-            Codec::new(target, false).restore(
+            Codec::new(target).restore(
                 &receipt.before,
                 &receipt.after,
                 current,
                 false,
                 receipt.origin.as_ref(),
+                receipt
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.result.as_str()),
             )?
         };
         Ok(Image {

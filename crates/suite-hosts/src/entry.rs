@@ -53,13 +53,12 @@ enum Codec<'a> {
 }
 
 impl<'a> Codec<'a> {
-    fn new(target: &'a Target, legacy: bool) -> Self {
+    fn new(target: &'a Target) -> Self {
         match &TABLE.hosts[&target.host].format {
             Format::Json { key, aliases } => Self::Json(json::Codec {
                 key,
                 aliases,
                 name: &target.name,
-                prefer_canonical: legacy && target.host == "jcode",
             }),
             Format::Toml { table } => Self::Toml(toml::Codec {
                 table,
@@ -89,13 +88,6 @@ impl<'a> Codec<'a> {
         }
     }
 
-    fn has_container(&self, image: &Image) -> Result<bool> {
-        match self {
-            Self::Json(codec) => codec.has_container(image),
-            Self::Toml(codec) => codec.has_container(image),
-        }
-    }
-
     fn restore(
         &self,
         before: &Image,
@@ -103,10 +95,11 @@ impl<'a> Codec<'a> {
         current: &Image,
         owned_only: bool,
         origin: Option<&Origin>,
+        pending_result: Option<&str>,
     ) -> Result<Image> {
         match self {
             Self::Json(codec) => codec.restore(before, after, current, owned_only, origin),
-            Self::Toml(codec) => codec.restore(before, after, current, origin),
+            Self::Toml(codec) => codec.restore(before, after, current, origin, pending_result),
         }
     }
 }
@@ -250,7 +243,7 @@ fn edit_config<T>(target: &Target, operation: impl FnOnce() -> Result<T>) -> Res
 
 fn plan_images(target: &Target, before: &Image, entry: Option<&Value>) -> Result<(Image, Change)> {
     edit_config(target, || {
-        let codec = Codec::new(target, false);
+        let codec = Codec::new(target);
         let current = codec.read(before)?;
         let after = if entry.is_none() && current.is_none() {
             before.clone()
@@ -349,7 +342,7 @@ pub fn inspect_entry(target: &Target, image: Option<&Image>) -> Result<Option<Va
     if !TABLE.hosts.contains_key(&target.host) {
         return Err(format!("unknown MCP host {}", target.host).into());
     }
-    let codec = Codec::new(target, false);
+    let codec = Codec::new(target);
     match image {
         Some(image) => codec.read(image),
         None => codec.read(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?),
@@ -666,7 +659,7 @@ pub fn undo_entry(
                 ))
             };
         };
-        let codec = Codec::new(&target, false);
+        let codec = Codec::new(&target);
         let read = |image| edit_config(&target, || codec.read(image));
         let change = if read(&stored.before)?.is_some() {
             Change::Restored
@@ -748,7 +741,7 @@ fn legacy_prior(codec: &Codec<'_>, legacy: &Legacy, mode: u32) -> Result<Option<
 
 fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<Image> {
     edit_config(target, || {
-        let codec = Codec::new(target, true);
+        let codec = Codec::new(target);
         let live = codec.read(current)?;
         let prior = legacy_prior(&codec, legacy, current.mode)?;
         if live.is_none() || live == prior {
@@ -775,7 +768,7 @@ fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<
         Ok(match legacy {
             Legacy::Memory { before, after, .. } => Image {
                 mode: current.mode,
-                ..codec.restore(before, after, current, true, None)?
+                ..codec.restore(before, after, current, true, None, None)?
             },
             Legacy::Entry {
                 key_existed,
@@ -817,7 +810,7 @@ fn undo_legacy(
             Some("no-receipt"),
         ));
     };
-    let codec = Codec::new(target, true);
+    let codec = Codec::new(target);
     let prior = edit_config(target, || legacy_prior(&codec, &legacy, current.mode))?;
     let live = edit_config(target, || codec.read(current))?;
     let path = legacy.path().to_owned();

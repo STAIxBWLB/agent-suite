@@ -1,4 +1,8 @@
-use crate::{Result, fs_safe, refuse};
+use crate::{
+    Result, fs_safe,
+    hosts::{Format, TABLE},
+    refuse,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,6 +85,9 @@ pub struct Pending {
 pub struct Origin {
     pub file: bool,
     pub container: bool,
+    /// Only alias-aware hosts need the spelling from the first registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
     /// Digest of the image's bytes, without the mode.
     pub digest: String,
 }
@@ -148,6 +155,22 @@ pub(crate) fn valid_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
+fn valid_origin(target: &Target, origin: &Origin) -> Result<bool> {
+    let present = origin.digest != digest(&Image::absent().bytes)?;
+    if !valid_digest(&origin.digest) || origin.file != present || (!origin.file && origin.container)
+    {
+        return Ok(false);
+    }
+    let Some(name) = &origin.container_name else {
+        return Ok(true);
+    };
+    Ok(origin.container
+        && matches!(
+            TABLE.hosts.get(&target.host).map(|host| &host.format),
+            Some(Format::Json { key, aliases }) if !aliases.is_empty() && (name == key || aliases.contains(name))
+        ))
+}
+
 pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Receipt>)> {
     let image = fs_safe::read_image(path, RECEIPT_LIMIT)?;
     let Some(content) = image.decode()? else {
@@ -157,6 +180,9 @@ pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Recei
     let raw: serde_json::Value = serde_json::from_slice(&content).map_err(|_| invalid())?;
     if raw.get("owner").is_some_and(serde_json::Value::is_null)
         || raw.get("origin").is_some_and(serde_json::Value::is_null)
+        || raw["origin"]
+            .get("container_name")
+            .is_some_and(serde_json::Value::is_null)
         || raw.get("pending").is_some_and(serde_json::Value::is_null)
         || raw["before"].get("bytes").is_none()
         || raw["after"].get("bytes").is_none()
@@ -170,13 +196,14 @@ pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Recei
             .owner
             .as_deref()
             .is_some_and(|owner| !valid_name(owner))
-        || receipt
-            .origin
-            .as_ref()
-            .is_some_and(|origin| !valid_digest(&origin.digest))
         || !valid_digest(&receipt.intent)
         || !receipt.before.valid()
         || !receipt.after.valid()
+    {
+        return Err(invalid());
+    }
+    if let Some(origin) = &receipt.origin
+        && !valid_origin(target, origin)?
     {
         return Err(invalid());
     }

@@ -13,7 +13,6 @@ pub(crate) struct Codec<'a> {
     pub key: &'a str,
     pub aliases: &'a [String],
     pub name: &'a str,
-    pub prefer_canonical: bool,
 }
 
 struct Member {
@@ -56,29 +55,23 @@ impl Codec<'_> {
         }
         let _: Value = serde_json::from_str(&text)?;
         let root = object(&text, whitespace(text.as_bytes(), 0))?;
-        let canonical: Vec<_> = root
-            .members
-            .iter()
-            .enumerate()
-            .filter(|(_, member)| member.name == self.key)
-            .map(|(index, _)| index)
-            .collect();
-        let containers = if self.prefer_canonical && !canonical.is_empty() {
-            canonical
-        } else {
-            root.members
-                .iter()
-                .enumerate()
-                .filter(|(_, member)| {
-                    member.name == self.key || self.aliases.contains(&member.name)
-                })
-                .map(|(index, _)| index)
-                .collect()
-        };
-        if containers.len() > 1 {
-            return Err("ambiguous MCP container".into());
+        let mut canonical = None;
+        let mut alias = None;
+        for (index, member) in root.members.iter().enumerate() {
+            let slot = if member.name == self.key {
+                &mut canonical
+            } else if self.aliases.contains(&member.name) {
+                &mut alias
+            } else {
+                continue;
+            };
+            if slot.replace(index).is_some() {
+                return Err("ambiguous MCP container".into());
+            }
         }
-        let container = containers.first().copied();
+        // The canonical object wins when both spellings exist. Never merge
+        // their entries or rename one object over the other.
+        let container = canonical.or(alias);
         let servers = container
             .map(|index| object(&text, root.members[index].value.start))
             .transpose()?;
@@ -133,8 +126,7 @@ impl Codec<'_> {
         let document = self.document(image)?;
         let mut edits = Vec::new();
         let container = document.container();
-        let force_canonical = self.prefer_canonical
-            && container.is_some_and(|member| member.name == self.key)
+        let force_canonical = container.is_some_and(|member| member.name == self.key)
             && document
                 .root
                 .members
@@ -208,8 +200,11 @@ impl Codec<'_> {
         Ok(result)
     }
 
-    pub fn has_container(&self, image: &Image) -> Result<bool> {
-        Ok(self.document(image)?.container.is_some())
+    pub fn container_name(&self, image: &Image) -> Result<Option<String>> {
+        Ok(self
+            .document(image)?
+            .container()
+            .map(|member| member.name.clone()))
     }
 
     pub fn restore(
@@ -232,7 +227,9 @@ impl Codec<'_> {
         let previous = original.entry()?;
         let expected = installed.entry()?;
         let present = live.entry()?;
-        let original_key = original.container().map(|member| member.name.as_str());
+        let original_key = origin
+            .and_then(|origin| origin.container_name.as_deref())
+            .or_else(|| original.container().map(|member| member.name.as_str()));
         let installed_key = installed.container().map(|member| member.name.as_str());
         let pending_layout = original_key.is_some()
             && installed_key.is_some()

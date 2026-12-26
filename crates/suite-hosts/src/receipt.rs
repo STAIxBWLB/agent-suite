@@ -75,6 +75,16 @@ pub struct Pending {
     pub result: String,
 }
 
+/// The file before Suite's first registration in it. The before image of a
+/// replacement holds what other tools registered since, so it cannot tell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub file: bool,
+    pub container: bool,
+    /// Digest of the image's bytes, without the mode.
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub version: u32,
@@ -85,6 +95,9 @@ pub struct Receipt {
     pub after: Image,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Absent in receipts written before 0.1.47 and by other writers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
 }
@@ -143,6 +156,7 @@ pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Recei
     let invalid = || refuse("invalid-receipt", path, "invalid or unsupported receipt");
     let raw: serde_json::Value = serde_json::from_slice(&content).map_err(|_| invalid())?;
     if raw.get("owner").is_some_and(serde_json::Value::is_null)
+        || raw.get("origin").is_some_and(serde_json::Value::is_null)
         || raw.get("pending").is_some_and(serde_json::Value::is_null)
         || raw["before"].get("bytes").is_none()
         || raw["after"].get("bytes").is_none()
@@ -156,6 +170,10 @@ pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Recei
             .owner
             .as_deref()
             .is_some_and(|owner| !valid_name(owner))
+        || receipt
+            .origin
+            .as_ref()
+            .is_some_and(|origin| !valid_digest(&origin.digest))
         || !valid_digest(&receipt.intent)
         || !receipt.before.valid()
         || !receipt.after.valid()

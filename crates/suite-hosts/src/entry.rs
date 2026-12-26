@@ -3,7 +3,7 @@ use crate::{
     hosts::{Format, TABLE},
     json,
     paths::{Environment, HostPaths},
-    receipt::{self, CONFIG_LIMIT, Image, Operation, Pending, Receipt, Target},
+    receipt::{self, CONFIG_LIMIT, Image, Operation, Origin, Pending, Receipt, Target},
     receipt_legacy::{self, Legacy},
     refuse, toml,
 };
@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod origin;
 mod owned;
 pub use owned::preview_owned;
 use owned::{nothing_to_apply, restore_owned, resume};
@@ -88,16 +89,24 @@ impl<'a> Codec<'a> {
         }
     }
 
+    fn has_container(&self, image: &Image) -> Result<bool> {
+        match self {
+            Self::Json(codec) => codec.has_container(image),
+            Self::Toml(codec) => codec.has_container(image),
+        }
+    }
+
     fn restore(
         &self,
         before: &Image,
         after: &Image,
         current: &Image,
         owned_only: bool,
+        origin: Option<&Origin>,
     ) -> Result<Image> {
         match self {
-            Self::Json(codec) => codec.restore(before, after, current, owned_only),
-            Self::Toml(codec) => codec.restore(before, after, current),
+            Self::Json(codec) => codec.restore(before, after, current, owned_only, origin),
+            Self::Toml(codec) => codec.restore(before, after, current, origin),
         }
     }
 }
@@ -462,6 +471,7 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         } else {
             current.clone()
         };
+        let origin = origin::first(plan, directory, previous.as_ref(), &baseline)?;
         let mut completed = Receipt {
             version: 1,
             target: previous
@@ -471,6 +481,7 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
             intent: plan.intent.clone(),
             before: baseline,
             after,
+            origin,
             pending: None,
         };
         if change == Change::Unchanged {
@@ -764,7 +775,7 @@ fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<
         Ok(match legacy {
             Legacy::Memory { before, after, .. } => Image {
                 mode: current.mode,
-                ..codec.restore(before, after, current, true)?
+                ..codec.restore(before, after, current, true, None)?
             },
             Legacy::Entry {
                 key_existed,

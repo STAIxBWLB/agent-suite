@@ -28,7 +28,13 @@ pub(super) fn restore_owned(target: &Target, receipt: &Receipt, current: &Image)
         let next = if current.bytes == receipt.after.bytes {
             receipt.before.clone()
         } else {
-            Codec::new(target, false).restore(&receipt.before, &receipt.after, current, false)?
+            Codec::new(target, false).restore(
+                &receipt.before,
+                &receipt.after,
+                current,
+                false,
+                receipt.origin.as_ref(),
+            )?
         };
         Ok(Image {
             mode: current.mode,

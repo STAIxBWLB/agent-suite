@@ -1,6 +1,6 @@
 use crate::{
     Result, edit_bytes,
-    receipt::{CONFIG_LIMIT, Image},
+    receipt::{self, CONFIG_LIMIT, Image, Origin},
 };
 use serde_json::Value;
 use std::ops::Range;
@@ -35,14 +35,14 @@ impl Codec<'_> {
         let text = image.text("")?;
         let path = self.path();
         let value = value.map(Toml::try_from).transpose()?;
-        let mut output = set(&text, &path, value, true)?;
+        let mut output = set(&text, &path, value, path.len())?;
         if !keep_empty {
-            let table = self.table.iter().map(String::as_str).collect::<Vec<_>>();
-            if lookup(&parse(&output)?, &table)?
+            let table = &path[..path.len() - 1];
+            if lookup(&parse(&output)?, table)?
                 .and_then(Toml::as_table)
                 .is_some_and(Table::is_empty)
             {
-                output = set(&output, &table, None, false)?;
+                output = set(&output, table, None, 0)?;
             }
         }
         if text == output {
@@ -52,23 +52,88 @@ impl Codec<'_> {
         }
     }
 
-    pub fn restore(&self, before: &Image, after: &Image, current: &Image) -> Result<Image> {
+    /// The image without the table when this entry is the only one in it. `edit`
+    /// empties the table first, which can add a header, and a line ending before
+    /// it that stays. Released versions did so: a receipt without an origin
+    /// keeps that result, which an interrupted undo may have recorded.
+    fn without_table(&self, image: &Image) -> Result<Option<Image>> {
+        let text = image.text("")?;
+        let path = self.path();
+        let table = &path[..path.len() - 1];
+        let only = lookup(&parse(&text)?, table)?
+            .and_then(Toml::as_table)
+            .is_some_and(|entries| entries.len() == 1 && entries.contains_key(self.name));
+        only.then(|| Ok(Image::new(set(&text, table, None, path.len())?, image.mode)))
+            .transpose()
+    }
+
+    pub fn has_container(&self, image: &Image) -> Result<bool> {
+        let document = parse(&image.text("")?)?;
+        Ok(self
+            .table
+            .first()
+            .is_some_and(|root| document.contains_key(root)))
+    }
+
+    pub fn restore(
+        &self,
+        before: &Image,
+        after: &Image,
+        current: &Image,
+        origin: Option<&Origin>,
+    ) -> Result<Image> {
         if current == after {
             return Ok(before.clone());
         }
-        let prior = parse(&before.text("")?)?;
-        let keep_empty = self
-            .table
-            .first()
-            .is_some_and(|root| prior.contains_key(root));
-        let restored = self.edit(current, self.read(before)?.as_ref(), keep_empty)?;
-        if before.bytes.is_none() && restored.text("")?.trim().is_empty() {
+        let (file, keep_empty) = match origin {
+            Some(origin) => (origin.file, origin.container),
+            None => (before.bytes.is_some(), self.has_container(before)?),
+        };
+        let previous = self.read(before)?;
+        let whole = if origin.is_some() && !keep_empty && previous.is_none() {
+            self.without_table(current)?
+        } else {
+            None
+        };
+        let restored = match whole {
+            Some(image) => image,
+            None => self.edit(current, previous.as_ref(), keep_empty)?,
+        };
+        if !file && restored.text("")?.trim().is_empty() {
             return Ok(Image {
                 bytes: None,
                 mode: current.mode,
             });
         }
-        Ok(restored)
+        match origin {
+            Some(origin) => self.without_added_newline(restored, origin, after),
+            None => Ok(restored),
+        }
+    }
+
+    /// An entry added after a last line without a newline ends that line. Drop
+    /// this newline when that gives the original bytes, and only when adding the
+    /// entry to them does add it: any other newline came from someone else.
+    fn without_added_newline(
+        &self,
+        restored: Image,
+        origin: &Origin,
+        after: &Image,
+    ) -> Result<Image> {
+        let text = restored.text("")?;
+        let Some(shorter) = text.strip_suffix('\n') else {
+            return Ok(restored);
+        };
+        let original = Image::new(shorter.strip_suffix('\r').unwrap_or(shorter), restored.mode);
+        if receipt::digest(&original.bytes)? != origin.digest {
+            return Ok(restored);
+        }
+        let added = self.put(&original, self.read(after)?.as_ref())?;
+        Ok(if added.text("")?.starts_with(text.as_str()) {
+            original
+        } else {
+            restored
+        })
     }
 }
 
@@ -116,12 +181,8 @@ fn update(document: &mut Table, path: &[&str], value: Option<Toml>) -> Result<()
     Ok(())
 }
 
-fn set(
-    text: &str,
-    path: &[&str],
-    value: Option<Toml>,
-    refuse_inline_parent: bool,
-) -> Result<String> {
+/// Set or remove `path`. An inline table above depth `leaf` is not rewritten.
+fn set(text: &str, path: &[&str], value: Option<Toml>, leaf: usize) -> Result<String> {
     let mut expected = parse(text)?;
     if lookup(&expected, path)? == value.as_ref() {
         return Ok(text.to_owned());
@@ -134,7 +195,7 @@ fn set(
         .iter()
         .find(|unit| !unit.header && prefix(unit.path.iter().map(String::as_str), path))
     {
-        if refuse_inline_parent && unit.path.len() < path.len() {
+        if unit.path.len() < leaf {
             return Err("cannot edit one entry without rewriting its inline parent; use standard TOML tables".into());
         }
         let parts = unit.path.iter().map(String::as_str).collect::<Vec<_>>();
@@ -185,7 +246,10 @@ fn set(
                     units
                         .iter()
                         .find(|unit| unit.header)
-                        .map_or(text.len(), |unit| unit.range.start)
+                        .map_or(text.len(), |unit| {
+                            // Keep the indentation of the header with it.
+                            text[..unit.range.start].trim_end_matches([' ', '\t']).len()
+                        })
                 },
                 |unit| unit.range.end,
             );

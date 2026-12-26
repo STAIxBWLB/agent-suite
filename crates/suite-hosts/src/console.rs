@@ -299,6 +299,7 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
         intent,
         before: baseline,
         after: after.clone(),
+        origin: None,
         pending: None,
     };
     Ok(Plan {

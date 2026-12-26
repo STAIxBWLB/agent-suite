@@ -1,6 +1,7 @@
 //! Spec #273: the console plugin of ajob and the file with its workspace.
 use super::{
     Fixture, Value,
+    achan::ACHAN,
     ajob::{MANIFEST, installed, refused, sync},
     home_snapshot, json,
 };
@@ -108,6 +109,7 @@ fn skew(f: &Fixture) -> Option<Value> {
 #[test]
 fn a_named_sync_writes_the_plugin_and_its_workspace() {
     let f = with_plugin();
+    ACHAN.install_into(&f);
     let directory = set(&f, "jobs");
     let before = home_snapshot(&console(&f));
     let preview = sync(&f, &NAMED);
@@ -115,7 +117,12 @@ fn a_named_sync_writes_the_plugin_and_its_workspace() {
     assert_eq!(home_snapshot(&console(&f)), before);
     // Neither the default sync nor the sync of another tool writes them.
     sync(&f, &["--apply"]);
-    f.run(&["sync", "--tools", "achan", "--apply"]);
+    assert!(
+        !sync(&f, &["--tools", "achan", "--apply"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(home_snapshot(&console(&f)), before);
 
     assert_eq!(sync(&f, &APPLY), preview);
@@ -203,9 +210,11 @@ fn a_workspace_file_without_a_receipt_is_kept() {
     let f = with_plugin();
     let directory = set(&f, "jobs");
     fs::create_dir(console(&f).join("workspaces")).unwrap();
-    // Even the content that Suite would write is not adopted.
+    // Even the content that Suite would write is not adopted, or read.
     let content = format!("{}\n", json!({"api": 1, "workspace": directory}));
     fs::write(workspace(&f), &content).unwrap();
+    let mode = |mode| fs::set_permissions(workspace(&f), fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
     let preview = sync(&f, &NAMED);
     assert_eq!(changes(&preview), expect(&f, "skipped", "add"));
     assert_eq!(sync(&f, &APPLY), preview);
@@ -226,7 +235,51 @@ fn a_workspace_file_without_a_receipt_is_kept() {
         changes(&sync(&f, &UNDO)),
         [(registration(&f), "removed".into())]
     );
+    mode(0o600);
     assert_eq!(fs::read_to_string(workspace(&f)).unwrap(), content);
+}
+
+#[test]
+fn a_directory_that_the_console_ignores_is_refused() {
+    let f = with_plugin();
+    let directory = set(&f, "jobs");
+    let root = console(&f).join("workspaces");
+    let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    fs::create_dir(&root).unwrap();
+    mode(0o775);
+    let before = home_snapshot(&console(&f));
+    assert_eq!(
+        changes(&sync(&f, &NAMED)),
+        [(root.clone(), "refused".into())]
+    );
+    refused(&f, &APPLY);
+    assert_eq!(home_snapshot(&console(&f)), before);
+    // The advice in the refusal.
+    mode(0o700);
+    sync(&f, &APPLY);
+    assert_workspace(&f, &directory);
+    assert_eq!(skew(&f), None);
+    mode(0o775);
+    let detail = skew(&f).unwrap()["detail"].as_str().unwrap().to_owned();
+    assert!(detail.contains("0700"), "{detail}");
+}
+
+#[test]
+fn the_text_output_names_both_files_and_the_restart() {
+    let f = with_plugin();
+    set(&f, "jobs");
+    for args in [&NAMED[..], &APPLY, &UNDO] {
+        let out = f.run(&[&["sync"][..], args].concat());
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        for part in [
+            "workspaces/ajob.json",
+            "plugins/ajob.json",
+            "Restart the agent-hub console",
+        ] {
+            assert_eq!(text.matches(part).count(), 1, "{part}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -274,6 +327,8 @@ fn interrupt(f: &Fixture, kind: Operation, published: bool) {
     if apply != published {
         fs::remove_file(&target.file).unwrap();
     }
+    // A killed writer of an earlier version also leaves its lock file.
+    fs::write(target.file.with_extension("json.agent-hosts.lock"), "").unwrap();
 }
 
 #[test]
@@ -326,7 +381,20 @@ fn undo_removes_the_workspace_file_after_a_rollback() {
     let f = with_plugin();
     set(&f, "jobs");
     sync(&f, &APPLY);
-    f.checked(&["rollback", "ajob", "--json"]);
-    sync(&f, &UNDO);
+    let out = f.run(&["rollback", "ajob"]);
+    assert!(out.status.success());
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    let repair = "asuite sync --hosts console --tools ajob --undo";
+    assert!(text.contains(repair), "{text}");
+    let finding = |f: &Fixture| {
+        let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+        let findings = doctor["findings"].as_array().unwrap().clone();
+        findings
+            .into_iter()
+            .find(|finding| finding["code"] == "console-version-skew")
+    };
+    assert_eq!(finding(&f).unwrap()["repair"], repair);
+    sync(&f, &["--hosts", "console", "--tools", "ajob", "--undo"]);
     assert!(!workspace(&f).exists() && !registration(&f).exists());
+    assert_eq!(finding(&f), None);
 }

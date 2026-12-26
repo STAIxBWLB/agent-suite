@@ -53,7 +53,7 @@ pub(super) fn console_file(
         let Some(plan) = plan else { return Ok(None) };
         let change = plan.change;
         if options.apply || options.undo {
-            console::apply(plan)?;
+            console::apply_workspace(plan)?;
         }
         Ok(Some(change))
     });

@@ -173,8 +173,9 @@ After changing or removing the setting, repeat the named preview and apply comma
 A later ajob release can include a panel for the agent-hub console; 0.4.0 has none. When the active release declares one and the console is installed, the same named sync also registers the panel and writes the workspace setting to `console/workspaces/ajob.json` in the agent-hub home (`~/.agenthub` or `$AGENTHUB_HOME`), where the console reads it. Restart the console after a change.
 
 - The file follows the setting. If you remove the setting, the next named apply removes the file and keeps the panel registered. `asuite status` and `asuite doctor` report a file that no longer matches.
-- Suite skips a workspace file that it did not write, and refuses to replace one that was edited since. To let Suite write it again, delete the file and repeat the named apply.
-- `asuite sync --tools ajob --undo` removes the registration and the file. `asuite update` and `asuite rollback` do not change the file.
+- Suite skips a workspace file that it did not write, and refuses to replace one that was edited since. To let Suite write it again, delete the file and repeat the named apply. It also refuses a `console/workspaces` directory that others own or can write to, because the console ignores it.
+- `asuite sync --tools ajob --undo` removes the registration and the file. `asuite update` and `asuite rollback` do not change the file. After a rollback to a release without a panel, the console still loads the newer one until you run that undo; Suite warns about it.
+- A console release that does not read `console/workspaces` loads the panel without a workspace.
 
 ### Install abot on request
 

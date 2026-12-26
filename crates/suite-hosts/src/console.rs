@@ -334,9 +334,16 @@ pub fn plan_workspace(
     let target = target(root, tool)?;
     let path = receipt::receipt_path(directory, &target)?;
     let (prior_receipt, previous) = receipt::read_receipt(&path, &target)?;
+    // The presence is enough here: a file of someone else is never read.
+    let exists = fs_safe::check_path(&target.file, false)?.is_some();
+    if previous.is_none() && (workspace.is_none() || exists) {
+        return Ok(None);
+    }
+    if workspace.is_some() {
+        check_console_reads(root)?;
+    }
     let before = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
     match &previous {
-        None if workspace.is_none() || before.bytes.is_some() => return Ok(None),
         None => {}
         Some(previous) => {
             if previous.owner.as_deref() != Some(OWNER) {
@@ -403,6 +410,22 @@ pub fn plan_workspace(
     }))
 }
 
+/// The console ignores the workspaces in a directory that others can write to
+/// or own. A missing one is created private.
+fn check_console_reads(root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let user = unsafe { libc::getuid() };
+    match fs_safe::check_path(root, true)? {
+        Some(directory) if directory.uid() != user || directory.mode() & 0o022 != 0 => Err(refuse(
+            "unsafe-path",
+            root,
+            "the console ignores a workspace directory that others own or can write to; make it yours with mode 0700, then rerun the command",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Whether Suite wrote the workspace file of a plugin and it no longer matches
 /// the setting.
 pub fn workspace_skew(
@@ -422,51 +445,60 @@ pub fn workspace_skew(
 }
 
 pub fn apply(plan: Plan) -> Result<()> {
-    fs_safe::with_config_lock(&plan.file, || {
-        let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
-        if image != plan.prior_receipt
-            || fs_safe::read_image(&plan.file, CONFIG_LIMIT)? != plan.before
-        {
-            return Err(refuse(
-                "changed-since-preview",
-                &plan.file,
-                "console manifest or receipt changed since preview",
-            ));
-        }
-        if plan.change == "unchanged"
-            && existing
-                .as_ref()
-                .is_some_and(|receipt| receipt.pending.is_none() && receipt == &plan.receipt)
-        {
-            return Ok(());
-        }
-        let mut completed = plan.receipt.clone();
-        completed.pending = None;
-        let mut journal = completed.clone();
-        let remove = plan.change == "remove";
-        journal.pending = Some(Pending {
-            kind: if remove {
-                Operation::Undo
-            } else {
-                Operation::Apply
-            },
-            start: receipt::image_digest(&plan.before)?,
-            result: receipt::image_digest(&plan.after)?,
-        });
-        let pending = receipt::write_receipt(&plan.path, &image, Some(&journal))?;
-        if let Err(error) = fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.before, &plan.after) {
+    let file = plan.file.clone();
+    fs_safe::with_config_lock(&file, || write(plan))
+}
+
+/// Apply a [`plan_workspace`]. The caller holds the store lock. Only Suite
+/// writes this file, so it needs no lock file, which a killed writer would
+/// leave in the way of the retry.
+pub fn apply_workspace(plan: Plan) -> Result<()> {
+    write(plan)
+}
+
+fn write(plan: Plan) -> Result<()> {
+    let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
+    if image != plan.prior_receipt || fs_safe::read_image(&plan.file, CONFIG_LIMIT)? != plan.before
+    {
+        return Err(refuse(
+            "changed-since-preview",
+            &plan.file,
+            "console manifest or receipt changed since preview",
+        ));
+    }
+    if plan.change == "unchanged"
+        && existing
+            .as_ref()
+            .is_some_and(|receipt| receipt.pending.is_none() && receipt == &plan.receipt)
+    {
+        return Ok(());
+    }
+    let mut completed = plan.receipt.clone();
+    completed.pending = None;
+    let mut journal = completed.clone();
+    let remove = plan.change == "remove";
+    journal.pending = Some(Pending {
+        kind: if remove {
+            Operation::Undo
+        } else {
+            Operation::Apply
+        },
+        start: receipt::image_digest(&plan.before)?,
+        result: receipt::image_digest(&plan.after)?,
+    });
+    let pending = receipt::write_receipt(&plan.path, &image, Some(&journal))?;
+    if let Err(error) = fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.before, &plan.after) {
+        fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
+        return Err(error);
+    }
+    match receipt::write_receipt(&plan.path, &pending, (!remove).then_some(&completed)) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
             fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
-            return Err(error);
+            Err(error)
         }
-        match receipt::write_receipt(&plan.path, &pending, (!remove).then_some(&completed)) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
-                fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
-                Err(error)
-            }
-        }
-    })
+    }
 }
 
 pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {

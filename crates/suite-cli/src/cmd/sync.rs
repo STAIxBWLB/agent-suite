@@ -1007,10 +1007,13 @@ fn print_actions(
             continue;
         }
         report.section(host, Some(&detail.join(", ")));
+        let mut notes = BTreeSet::new();
         for action in shown {
             let (_, kind) = kind_of(&action.target);
             let mut text = format!("{kind} {} {}", action.tool, tense(mode, &action.change));
-            if kind == "skill"
+            // A console change with a note is one of two files.
+            let note = action.reason.as_deref().filter(|_| kind == "console");
+            if (kind == "skill" || note.is_some())
                 && let Some(file) = &action.file
             {
                 text.push_str(&format!(" {}", tilde(file, home)));
@@ -1021,6 +1024,10 @@ fn print_actions(
                 Role::Value
             };
             report.note(&text, Some(role));
+            notes.extend(note);
+        }
+        for note in notes {
+            report.note(note, Some(Role::Hint));
         }
     }
 
@@ -1273,10 +1280,13 @@ fn console_actions(
     for (&id, (tool, metadata)) in &providers {
         let name = slot(tool, metadata.as_ref());
         // Written before the registration and removed after it, so that no
-        // registered plugin gets a workspace that is about to change.
+        // registered plugin gets a workspace that is about to change. Only the
+        // package that gets the slot writes it.
         if !options.undo
-            && metadata.is_some()
             && tool.uses_workspace()
+            && metadata
+                .as_ref()
+                .is_some_and(|metadata| priorities[name] == (priority_of(tool, metadata), 1))
             && let Some(action) = workspace_file(id, name)
         {
             let refused = action.change == "refused";
@@ -1388,6 +1398,7 @@ pub(super) fn refresh_console(
         let mut file = root.join(format!("{id}.json"));
         let mut pending = false;
         let mut conflict = None;
+        let mut unprovided = false;
         let refresh = (|| -> Result<()> {
             let (tool, metadata) = plugin_metadata(context, id, version)?;
             let name = slot(tool, metadata.as_ref());
@@ -1403,9 +1414,10 @@ pub(super) fn refresh_console(
                 return Ok(());
             }
             if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
-                let metadata = metadata.as_ref().ok_or_else(|| {
-                    format!("{id} {version} has no module for its managed console manifest")
-                })?;
+                let Some(metadata) = metadata.as_ref() else {
+                    unprovided = true;
+                    return Ok(());
+                };
                 let plugin = plugin(context, tool, version, metadata)?;
                 console::apply(console::plan(&root, &directory, &plugin, false)?)?;
             }
@@ -1421,6 +1433,12 @@ pub(super) fn refresh_console(
         if pending {
             warnings.push(format!(
                 "{}: console refresh skipped because an interrupted undo is pending; run asuite sync --hosts console --tools {id} --undo to finish it",
+                file.display()
+            ));
+        }
+        if unprovided {
+            warnings.push(format!(
+                "{}: {id} {version} has no console plugin, so the console still loads the one of another version; run asuite sync --hosts console --tools {id} --undo to remove it, then restart the console",
                 file.display()
             ));
         }

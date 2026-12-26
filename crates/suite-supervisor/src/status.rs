@@ -265,6 +265,12 @@ pub fn status(
         if let Some(plugin) = plugin.filter(|_| current.is_some() && tool.uses_workspace()) {
             findings.extend(console_workspace(store, id, plugin, &console_root));
         }
+        if let Some(version) = current
+            .as_ref()
+            .filter(|_| plugin.is_none() && manifest_known)
+        {
+            findings.extend(console_unprovided(store, tool, version, &console_root));
+        }
         let skills = current
             .as_ref()
             .zip(
@@ -1008,6 +1014,30 @@ struct InstalledPlugin {
     tool: String,
     module: PathBuf,
     sha256: String,
+}
+
+/// A registration of another version that stays after a rollback to a version
+/// without a plugin.
+fn console_unprovided(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+    plugins: &Path,
+) -> Option<Finding> {
+    let id = &tool.id;
+    let receipts = store.home().join("receipts");
+    console::owned_by_package(plugins, &receipts, id, &store.package_dir(id))
+        .unwrap_or(false)
+        .then(|| {
+            finding(
+                "console-version-skew",
+                format!(
+                    "{} is the console plugin of another version, and {id} {version} has none",
+                    plugins.join(format!("{id}.json")).display()
+                ),
+                format!("asuite sync --hosts console --tools {id} --undo"),
+            )
+        })
 }
 
 /// The workspace file that Suite wrote for a console plugin follows the setting.

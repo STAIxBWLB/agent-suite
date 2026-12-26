@@ -18,6 +18,8 @@ mod claude_amem;
 mod doctor_update;
 #[path = "activation/offline_release.rs"]
 mod offline_release;
+#[path = "activation/undo_origin.rs"]
+mod undo_origin;
 #[path = "activation/workspace_advice.rs"]
 mod workspace_advice;
 
@@ -3519,7 +3521,8 @@ fn undo_of_named_tools_leaves_other_owned_entries_alone() {
     assert_eq!(action["file"], broken.to_str().unwrap());
     fs::remove_file(&broken).unwrap();
     fixture.checked(&["sync", "--hosts", "claude", "--undo", "--json"]);
-    assert!(entry("second").is_null());
+    // Suite created the file, so its last undo removes it.
+    assert!(!config.exists());
 }
 
 #[test]

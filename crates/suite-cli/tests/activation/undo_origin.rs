@@ -1,0 +1,193 @@
+//! Undo gives back the host file from before Suite's first registration, in
+//! any order and after any number of replacements.
+
+use super::{
+    Fixture, Value, achan,
+    ajob::{self, sync},
+    json,
+};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+const ORDERS: [&[&str]; 3] = [&["achan,ajob"], &["achan", "ajob"], &["ajob", "achan"]];
+
+type Start = Option<&'static str>;
+
+/// The two host files before Suite, each with the content it starts from.
+const STARTS: [(Start, Start); 5] = [
+    (None, None),
+    (Some("{ \"custom\": true }\r\n"), Some("# keep")),
+    (Some("{ \"mcpServers\": {} }\n"), Some("[mcp_servers]\n")),
+    (
+        Some("{\"mcpServers\": {\"foreign\": {\"command\": \"keep\"}}}"),
+        Some("[mcp_servers.foreign]\ncommand = \"keep\""),
+    ),
+    (Some("{}"), Some("")),
+];
+
+struct Hosts {
+    f: Fixture,
+}
+
+impl Hosts {
+    fn new() -> Self {
+        let f = ajob::installed();
+        f.stage(
+            "achan",
+            "0.1.1",
+            "exit 0",
+            Some(serde_json::from_str(achan::MANIFEST).unwrap()),
+        );
+        f.checked(&["install", "achan", "--version", "0.1.1", "--json"]);
+        Self { f }
+    }
+
+    fn files(&self) -> [PathBuf; 2] {
+        [".claude.json", ".codex/config.toml"].map(|file| self.f.home.join(file))
+    }
+
+    fn start(&self, start: (Start, Start)) {
+        for (file, text) in self.files().iter().zip([start.0, start.1]) {
+            match text {
+                Some(text) => {
+                    fs::write(file, text).unwrap();
+                    fs::set_permissions(file, fs::Permissions::from_mode(0o640)).unwrap();
+                }
+                None if file.exists() => fs::remove_file(file).unwrap(),
+                None => {}
+            }
+        }
+    }
+
+    /// Point both tools at the workspace of this round and register them.
+    fn apply(&self, round: usize) {
+        let root = self.f.home.join(format!("workspace-{round}"));
+        fs::create_dir_all(&root).unwrap();
+        let tables = ["achan", "ajob"]
+            .map(|id| format!("[tools.{id}]\nworkspace = {}\n", json!(root)))
+            .concat();
+        fs::write(self.f.store.home().join("config.toml"), tables).unwrap();
+        let actions = sync(&self.f, &["--tools", "achan,ajob", "--apply"]);
+        assert_eq!(actions.as_array().unwrap().len(), 4, "{actions}");
+        assert!(
+            actions
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|action| action["change"] != "unchanged"),
+            "{actions}"
+        );
+    }
+
+    fn undo(&self, order: &[&str]) {
+        for tools in order {
+            sync(&self.f, &["--tools", tools, "--undo"]);
+        }
+    }
+
+    fn contents(&self) -> [Option<String>; 2] {
+        self.files().map(|file| {
+            file.exists().then(|| {
+                assert_eq!(
+                    fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    0o640
+                );
+                fs::read_to_string(file).unwrap()
+            })
+        })
+    }
+
+    fn assert_start(&self, start: (Start, Start), case: &str) {
+        let expected = [start.0, start.1].map(|text| text.map(str::to_owned));
+        assert_eq!(self.contents(), expected, "{case}");
+    }
+
+    /// Rewrite the entry receipts as Suite 0.1.46 and older wrote them.
+    fn drop_origins(&self) {
+        let mut found = 0;
+        for entry in fs::read_dir(self.f.store.home().join("receipts")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if !name.starts_with("entry-") || !name.ends_with(".json") {
+                continue;
+            }
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(receipt.as_object_mut().unwrap().remove("origin").is_some());
+            fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            found += 1;
+        }
+        assert_eq!(found, 4);
+    }
+}
+
+#[test]
+fn undo_restores_the_files_from_before_suite() {
+    let hosts = Hosts::new();
+    for start in STARTS {
+        for rounds in 1..=3 {
+            for order in ORDERS {
+                hosts.start(start);
+                (0..rounds).for_each(|round| hosts.apply(round));
+                hosts.undo(order);
+                hosts.assert_start(start, &format!("{start:?} {rounds} {order:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_keeps_what_others_added_to_a_container_suite_made() {
+    let hosts = Hosts::new();
+    hosts.start((None, None));
+    hosts.apply(0);
+    hosts.apply(1);
+    let [claude, codex] = hosts.files();
+    let mut value: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    value["mcpServers"]["foreign"] = json!({"command": "keep"});
+    fs::write(&claude, serde_json::to_vec(&value).unwrap()).unwrap();
+    let text = fs::read_to_string(&codex).unwrap();
+    fs::write(
+        &codex,
+        format!("{text}[mcp_servers.foreign]\ncommand = \"keep\"\n"),
+    )
+    .unwrap();
+    hosts.undo(&["achan", "ajob"]);
+    let value: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    assert_eq!(
+        value,
+        json!({"mcpServers": {"foreign": {"command": "keep"}}})
+    );
+    let value: Value = toml::from_str(&fs::read_to_string(&codex).unwrap()).unwrap();
+    assert_eq!(
+        value,
+        json!({"mcp_servers": {"foreign": {"command": "keep"}}})
+    );
+}
+
+#[test]
+fn receipts_of_released_versions_load_and_undo_as_before() {
+    let hosts = Hosts::new();
+    let start = STARTS[1];
+    hosts.start(start);
+    hosts.apply(0);
+    hosts.drop_origins();
+    hosts.undo(&["achan,ajob"]);
+    hosts.assert_start(start, "one apply");
+
+    // A replacement by an older version recorded the container as its own start,
+    // so its receipts keep the empty container.
+    hosts.start((None, None));
+    hosts.apply(0);
+    hosts.apply(1);
+    hosts.drop_origins();
+    hosts.undo(&["achan", "ajob"]);
+    assert!(hosts.files().iter().all(|file| file.exists()));
+
+    // The receipts of a first apply still tell what Suite made, so a
+    // replacement by this version records it.
+    hosts.start((None, None));
+    hosts.apply(0);
+    hosts.drop_origins();
+    hosts.apply(1);
+    hosts.undo(&["achan", "ajob"]);
+    hosts.assert_start((None, None), "replacement of an older receipt");
+}

@@ -252,6 +252,7 @@ pub fn enable(
             before: existing.map_or_else(|| current.clone(), |receipt| receipt.before),
             after: after.clone(),
             owner: Some("asuite".into()),
+            origin: None,
             pending: None,
         };
         receipt::write_receipt(&receipt_file, &receipt_image, Some(&record)).map_err(|error| {
@@ -524,6 +525,7 @@ mod tests {
             before: before.clone(),
             after: after.clone(),
             owner: None,
+            origin: None,
             pending: None,
         };
         let absent = Image::absent();

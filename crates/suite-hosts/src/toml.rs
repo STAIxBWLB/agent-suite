@@ -1,6 +1,6 @@
 use crate::{
     Result, edit_bytes,
-    receipt::{CONFIG_LIMIT, Image},
+    receipt::{CONFIG_LIMIT, Image, Origin},
 };
 use serde_json::Value;
 use std::ops::Range;
@@ -52,17 +52,30 @@ impl Codec<'_> {
         }
     }
 
-    pub fn restore(&self, before: &Image, after: &Image, current: &Image) -> Result<Image> {
+    pub fn has_container(&self, image: &Image) -> Result<bool> {
+        let document = parse(&image.text("")?)?;
+        Ok(self
+            .table
+            .first()
+            .is_some_and(|root| document.contains_key(root)))
+    }
+
+    pub fn restore(
+        &self,
+        before: &Image,
+        after: &Image,
+        current: &Image,
+        origin: Option<&Origin>,
+    ) -> Result<Image> {
         if current == after {
             return Ok(before.clone());
         }
-        let prior = parse(&before.text("")?)?;
-        let keep_empty = self
-            .table
-            .first()
-            .is_some_and(|root| prior.contains_key(root));
+        let (file, keep_empty) = match origin {
+            Some(origin) => (origin.file, origin.container),
+            None => (before.bytes.is_some(), self.has_container(before)?),
+        };
         let restored = self.edit(current, self.read(before)?.as_ref(), keep_empty)?;
-        if before.bytes.is_none() && restored.text("")?.trim().is_empty() {
+        if !file && restored.text("")?.trim().is_empty() {
             return Ok(Image {
                 bytes: None,
                 mode: current.mode,

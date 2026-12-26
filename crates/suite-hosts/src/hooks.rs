@@ -188,6 +188,7 @@ pub fn plan(file: &Path, directory: &Path, post_tool: &str, prompt: &str) -> Res
             intent,
             before,
             after,
+            origin: None,
             pending: None,
         },
     })

@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    receipt::{CONFIG_LIMIT, Image},
+    receipt::{CONFIG_LIMIT, Image, Origin},
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, ops::Range};
@@ -208,12 +208,17 @@ impl Codec<'_> {
         Ok(result)
     }
 
+    pub fn has_container(&self, image: &Image) -> Result<bool> {
+        Ok(self.document(image)?.container.is_some())
+    }
+
     pub fn restore(
         &self,
         before: &Image,
         after: &Image,
         current: &Image,
         owned_only: bool,
+        origin: Option<&Origin>,
     ) -> Result<Image> {
         if !owned_only && current == after {
             return Ok(before.clone());
@@ -244,7 +249,7 @@ impl Codec<'_> {
             previous.as_ref(),
             Put {
                 key: original_key,
-                keep_empty: original_key.is_some(),
+                keep_empty: origin.map_or(original_key.is_some(), |origin| origin.container),
                 raw: original
                     .owned()
                     .map(|member| &original.text[member.value.clone()]),
@@ -259,7 +264,8 @@ impl Codec<'_> {
                     .map(|member| &original.text[member.value.clone()]),
             },
         )?;
-        if before.bytes.is_none() && self.document(&restored)?.root.members.is_empty() {
+        let file = origin.map_or(before.bytes.is_some(), |origin| origin.file);
+        if !file && self.document(&restored)?.root.members.is_empty() {
             return Ok(Image {
                 bytes: None,
                 mode: current.mode,

@@ -8,6 +8,7 @@ One section per published release, newest first. Dates and archives are on the [
 - A preview of `asuite sync --tools ajob` or `--tools achan` shows the refusal that `--apply` gives when the entry was edited after sync registered it, or when a lock was left next to the host file.
 - `asuite sync --tools achan,ajob --apply` finishes an interrupted apply of one tool before it writes the entry of the other. While that operation cannot finish, a sync that names its tool refuses every other write to the same host file, and doctor withholds a repair that would write there. A refused retry also names the workspace setting among the options to restore.
 - The configuration lines in `asuite doctor` keep their line breaks in a narrow terminal. Doctor no longer reports a stale snapshot for ajob or achan, which do not use one.
+- `asuite sync --undo` gives back the host file from before the first registration, also after Suite replaced the entry or registered several tools in one file. A file or an MCP server table that Suite created goes away with its last entry; what others added stays. Registrations made by an older Suite undo as before.
 
 ## 0.1.46
 

@@ -1,6 +1,8 @@
 //! What the receipt of an entry says about the live file.
 
-use super::{Change, Codec, Plan, Recovery, at_result, edit_config, find_receipt, recovery};
+use super::{
+    Change, Codec, Plan, Recovery, at_result, edit_config, find_receipt, origin, recovery,
+};
 use crate::{
     Result, fs_safe,
     receipt::{Image, Operation, Pending, Receipt, Target},
@@ -28,7 +30,14 @@ pub(super) fn restore_owned(target: &Target, receipt: &Receipt, current: &Image)
         let next = if current.bytes == receipt.after.bytes {
             receipt.before.clone()
         } else {
-            Codec::new(target, false).restore(&receipt.before, &receipt.after, current, false)?
+            let restored = Codec::new(target, false).restore(
+                &receipt.before,
+                &receipt.after,
+                current,
+                false,
+                receipt.origin.as_ref(),
+            )?;
+            origin::without_added_newline(restored, receipt.origin.as_ref())?
         };
         Ok(Image {
             mode: current.mode,

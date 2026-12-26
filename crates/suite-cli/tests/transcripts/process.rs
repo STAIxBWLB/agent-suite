@@ -42,7 +42,7 @@ pub fn run(command: &mut Command, input: &[u8], expected_count: usize) -> Result
                 stderr: stderr.into_bytes(),
             });
         }
-        (Err(problem), Some(_)) => problem,
+        (Err(problem), Some(status)) => format!("{problem} ({status})"),
         (Ok(()), None) => "it did not end after the end of its input".into(),
         (Err(problem), None) => format!("{problem}, and it did not end after that"),
     };
@@ -61,17 +61,17 @@ pub fn appears(path: &Path) -> bool {
 fn read_lines(stream: impl Read + Send + 'static) -> Receiver<String> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(stream).split(b'\n') {
-            let Ok(bytes) = line else { break };
-            if bytes.is_empty() {
-                continue;
-            }
-            if sender
-                .send(String::from_utf8_lossy(&bytes).into_owned() + "\n")
-                .is_err()
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        while let Ok(1..) = reader.read_until(b'\n', &mut bytes) {
+            if bytes != b"\n"
+                && sender
+                    .send(String::from_utf8_lossy(&bytes).into_owned())
+                    .is_err()
             {
                 break;
             }
+            bytes.clear();
         }
     });
     receiver

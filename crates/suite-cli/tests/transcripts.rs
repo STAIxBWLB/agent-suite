@@ -130,8 +130,17 @@ impl InstalledFixture {
             .join("snapshots")
             .join(id)
             .join(format!("{version}.json"));
-        let captured: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
-        assert_eq!(captured["lazy"], true, "{id} fixture snapshot");
+        let captured = suite_shim::parse_snapshot(&fs::read(snapshot).unwrap()).unwrap();
+        assert!(captured.lazy, "{id} fixture snapshot");
+        if transport == Transport::Shared {
+            assert!(
+                captured
+                    .socket
+                    .is_some_and(|socket| socket.lazy && !socket.initialize.is_empty()),
+                "{id} fixture missing socket handshake: {}",
+                String::from_utf8_lossy(&install.stderr)
+            );
+        }
 
         let blocked_socket = (transport == Transport::BlockedSocket).then(|| {
             let path = suite_mux::prepare_socket_path(&suite, id, VERSION).unwrap();
@@ -219,26 +228,9 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
     let input = transcript_bytes(&case["input"]);
     let expected_count = messages(expected_stream(case)).len();
     let direct = fixture.run_direct(&input, expected_count, &config_path);
-    assert!(
-        direct.status.success(),
-        "{} direct backend: {}",
-        case["id"].as_str().unwrap(),
-        String::from_utf8_lossy(&direct.stderr)
-    );
-    assert_eq!(
-        messages(String::from_utf8_lossy(&direct.stdout).as_ref()),
-        messages(expected_stream(case)),
-        "{} direct backend",
-        case["id"].as_str().unwrap()
-    );
+    assert_recorded(case, "direct backend", Transport::Stdio, &direct);
     let output = fixture.run_shim(&input, expected_count, &config_path);
-    assert!(
-        output.status.success(),
-        "{}: {}",
-        case["id"].as_str().unwrap(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_recorded(case, fixture.transport, &output);
+    assert_recorded(case, "shim", fixture.transport, &output);
     let fell_back = String::from_utf8_lossy(&output.stderr).contains(FALLBACK_MESSAGE);
     if let Some(path) = &fixture.blocked_socket {
         assert_eq!(fs::read(path).unwrap(), SOCKET_SENTINEL);
@@ -256,28 +248,34 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
     fell_back
 }
 
-fn assert_recorded(case: &Value, transport: Transport, output: &Output) {
+fn assert_recorded(case: &Value, source: &str, transport: Transport, output: &Output) {
+    let id = case["id"].as_str().unwrap();
     let actual = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{id} {source} over {transport:?} failed with {}\n{source} stdout: {actual}\n{source} stderr: {stderr}",
+        output.status
+    );
     let parsed: Result<Vec<Value>, _> = actual.lines().map(serde_json::from_str).collect();
     assert!(
-        parsed.is_ok_and(|parsed| parsed == messages(expected_stream(case))),
-        "{} shim output over {transport:?} differs from the recorded responses: {actual}\nshim stderr: {}",
-        case["id"].as_str().unwrap(),
-        String::from_utf8_lossy(&output.stderr)
+        (actual.is_empty() || actual.ends_with('\n'))
+            && parsed.is_ok_and(|parsed| parsed == messages(expected_stream(case))),
+        "{id} {source} output over {transport:?} differs from the recorded responses: {actual}\n{source} stderr: {stderr}"
     );
 }
 
 #[test]
 fn a_mismatch_names_the_transport_and_the_shim_stderr() {
     let case = json!({"id": "case-1", "output": "{\"id\":1}\n"});
-    for stdout in ["{\"id\":2}\n", "{\"id\":", ""] {
+    for stdout in ["{\"id\":2}\n", "{\"id\":1}", "{\"id\":", ""] {
         let output = Output {
             status: ExitStatus::default(),
             stdout: stdout.into(),
             stderr: b"backend log".to_vec(),
         };
         let failure =
-            std::panic::catch_unwind(|| assert_recorded(&case, Transport::Shared, &output))
+            std::panic::catch_unwind(|| assert_recorded(&case, "shim", Transport::Shared, &output))
                 .unwrap_err();
         assert_eq!(
             failure.downcast_ref::<String>().unwrap(),
@@ -286,6 +284,41 @@ fn a_mismatch_names_the_transport_and_the_shim_stderr() {
             )
         );
     }
+}
+
+#[test]
+fn a_reply_requires_its_final_newline() {
+    let case = json!({"id": "case-1", "output": "{\"id\":1}\n"});
+    let script = r#"read -r line
+        case "$line" in
+            *backend-ready*) echo '{"id":"backend-ready","error":{"code":-32601}}'; read -r line ;;
+        esac
+        printf '%s' '{"id":1}'"#;
+    for input in ["{}\n", "{}"] {
+        let output =
+            process::run(Command::new("sh").args(["-c", script]), input.as_bytes(), 1).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, br#"{"id":1}"#);
+        assert!(
+            std::panic::catch_unwind(|| assert_recorded(&case, "shim", Transport::Shared, &output))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_failed_exit_names_the_transport_status_and_both_streams() {
+    let case = json!({"id": "case-1", "output": "{\"id\":1}\n"});
+    let script = r#"read -r line; echo '{"id":2}'; printf 'backend log' >&2; exit 17"#;
+    let output = process::run(Command::new("sh").args(["-c", script]), b"{}\n", 1).unwrap();
+    assert_eq!(output.stderr, b"backend log");
+    let failure =
+        std::panic::catch_unwind(|| assert_recorded(&case, "shim", Transport::Shared, &output))
+            .unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<String>().unwrap(),
+        "case-1 shim over Shared failed with exit status: 17\nshim stdout: {\"id\":2}\n\nshim stderr: backend log"
+    );
 }
 
 #[test]
@@ -307,6 +340,11 @@ fn a_failed_exchange_names_the_transport_and_the_stderr() {
             "read line; echo backend log >&2",
             &b"recorded"[..],
             "no answer to the readiness request",
+        ),
+        (
+            "read line; printf 'backend log' >&2; exit 17",
+            &b"{}\n"[..],
+            "exit status: 17",
         ),
     ] {
         let failure = std::panic::catch_unwind(|| {

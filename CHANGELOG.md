@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.47
+
 - `asuite doctor` asks only for the `workspace` key when the `[tools.ajob]` or `[tools.achan]` table is already there, and reports an invalid setting also when the active release has no MCP server. With a `catalog.toml` kept from Suite 0.1.45, doctor now reports the old ajob shim entry and the named sync that replaces it.
 - A preview of `asuite sync --tools ajob` or `--tools achan` shows the refusal that `--apply` gives when the entry was edited after sync registered it, or when a lock was left next to the host file.
 - `asuite sync --tools achan,ajob --apply` finishes an interrupted apply of one tool before it writes the entry of the other. While that operation cannot finish, a sync that names its tool refuses every other write to the same host file, and doctor withholds a repair that would write there. A refused retry also names the workspace setting among the options to restore.

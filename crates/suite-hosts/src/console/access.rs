@@ -6,20 +6,17 @@ use std::{
 };
 
 /// The part of a module's path that makes the console refuse the module, because
-/// others own it or can write to it, and the command to run on that part.
-// ponytail: the console also checks the rest of the package; Suite installs that
-// without write permission for others. Walk the package if one is edited later.
-pub fn refused_module_path(module: &Path) -> Result<Option<(PathBuf, &'static str)>> {
+/// others own it or can write to it.
+// ponytail: the console also checks the rest of the package. The modes that
+// Suite installs with are #279; walk the package then, if it is still needed.
+pub fn refused_module_path(module: &Path) -> Result<Option<PathBuf>> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let user = unsafe { libc::getuid() };
     for path in module.canonicalize()?.ancestors() {
         let metadata = path.metadata()?;
         let sticky = metadata.is_dir() && metadata.mode() & 0o1000 != 0;
-        if ![user, 0].contains(&metadata.uid()) {
-            return Ok(Some((path.into(), "ls -ld")));
-        }
-        if metadata.mode() & 0o022 != 0 && !sticky {
-            return Ok(Some((path.into(), "chmod go-w")));
+        if ![user, 0].contains(&metadata.uid()) || (metadata.mode() & 0o022 != 0 && !sticky) {
+            return Ok(Some(path.into()));
         }
     }
     Ok(None)

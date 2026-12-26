@@ -78,8 +78,7 @@ pub(crate) fn tool_workspace(
         }
         Err(error) => {
             findings.push(invalid_workspace(id, &error.to_string()));
-            // achan keeps its report: an invalid setting counts as unset.
-            if console { Ok(None) } else { Err(()) }
+            Err(())
         }
     }
 }

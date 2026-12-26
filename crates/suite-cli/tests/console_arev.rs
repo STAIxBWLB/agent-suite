@@ -27,7 +27,6 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let physical = root.path().canonicalize().unwrap();
         let home = physical.join("home");
         let hub = physical.join("hub");

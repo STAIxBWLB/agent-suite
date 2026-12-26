@@ -81,6 +81,7 @@ impl Codec<'_> {
         after: &Image,
         current: &Image,
         origin: Option<&Origin>,
+        pending_result: Option<&str>,
     ) -> Result<Image> {
         if current == after {
             return Ok(before.clone());
@@ -90,6 +91,40 @@ impl Codec<'_> {
             None => (before.bytes.is_some(), self.has_container(before)?),
         };
         let previous = self.read(before)?;
+        // An undo already journalled by a released version must still finish
+        // with its recorded image, even when a new undo would keep more text.
+        if let Some(result) = pending_result {
+            let old =
+                self.restore_entry(current, previous.as_ref(), after, origin, file, keep_empty)?;
+            if receipt::image_digest(&old)? == result {
+                return Ok(old);
+            }
+        }
+        if !keep_empty
+            && previous.is_none()
+            && statements(&current.text("")?)?
+                .iter()
+                .any(|unit| unit.header && unit.comment.is_some() && unit.path == self.table)
+        {
+            return self.edit(current, None, true);
+        }
+        let restored =
+            self.restore_entry(current, previous.as_ref(), after, origin, file, keep_empty)?;
+        match origin {
+            Some(origin) => rejoin_indentation(restored, origin),
+            None => Ok(restored),
+        }
+    }
+
+    fn restore_entry(
+        &self,
+        current: &Image,
+        previous: Option<&Value>,
+        after: &Image,
+        origin: Option<&Origin>,
+        file: bool,
+        keep_empty: bool,
+    ) -> Result<Image> {
         let whole = if origin.is_some() && !keep_empty && previous.is_none() {
             self.without_table(current)?
         } else {
@@ -97,7 +132,7 @@ impl Codec<'_> {
         };
         let restored = match whole {
             Some(image) => image,
-            None => self.edit(current, previous.as_ref(), keep_empty)?,
+            None => self.edit(current, previous, keep_empty)?,
         };
         if !file && restored.text("")?.trim().is_empty() {
             return Ok(Image {
@@ -135,6 +170,33 @@ impl Codec<'_> {
             restored
         })
     }
+}
+
+/// 0.1.46 inserted before the first header but after its indentation. Only
+/// the digest from before registration distinguishes that line from user text.
+fn rejoin_indentation(restored: Image, origin: &Origin) -> Result<Image> {
+    if !origin.file {
+        return Ok(restored);
+    }
+    let text = restored.text("")?;
+    let Some(header) = statements(&text)?.into_iter().find(|unit| unit.header) else {
+        return Ok(restored);
+    };
+    let start = header.range.start;
+    let Some(prefix) = text[..start].strip_suffix('\n') else {
+        return Ok(restored);
+    };
+    let prefix = prefix.strip_suffix('\r').unwrap_or(prefix);
+    let indent = prefix.rsplit('\n').next().unwrap();
+    if indent.is_empty() || !indent.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+        return Ok(restored);
+    }
+    let candidate = Image::new(format!("{prefix}{}", &text[start..]), restored.mode);
+    Ok(if receipt::digest(&candidate.bytes)? == origin.digest {
+        candidate
+    } else {
+        restored
+    })
 }
 
 fn parse(text: &str) -> Result<Table> {

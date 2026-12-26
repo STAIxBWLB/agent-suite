@@ -2,7 +2,6 @@ use super::{Context, mcp_shim, print_report, report, write_json};
 use clap::Args;
 use semver::Version;
 use serde::Serialize;
-use serde_json::Value;
 use staix_cli_output::Role;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,17 +10,14 @@ use std::{
 use suite_catalog::{Result, activate, catalog::Tool, manifest::ConsolePlugin, store::file_digest};
 use suite_hosts::{
     Refusal, console,
-    entry::{apply_entry, plan_entry, undo_entry},
+    entry::{Preview, shell_quote, undo_entry},
     hosts::{Scope, TABLE},
     paths::{
         Environment, HostEnvironment, ResolveOptions, resolve_host_paths, resolve_skill_roots,
     },
     skills,
 };
-use suite_supervisor::{
-    service::load_workspace,
-    status::{host_entry, mcp_binary},
-};
+use suite_supervisor::{service::load_workspace, status::mcp_binary};
 
 #[path = "sync_hooks.rs"]
 mod hooks;
@@ -285,10 +281,17 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     };
     let shim = context.store.home().join("bin/asuite");
     let mut actions = Vec::new();
-    let mut ordered_placements: Vec<_> = placements.iter().collect();
-    if options.undo {
-        ordered_placements.reverse();
+    if !options.undo {
+        for (&id, (executable, mcp, use_shim)) in &placements {
+            registrations.push(workspace::Registration::ordinary(
+                id,
+                mcp,
+                executable,
+                use_shim.then_some(shim.as_path()),
+            ));
+        }
     }
+    let mut preview = Preview::default();
     let mut owned: Option<OwnedReceipts> = None;
     for host in hosts {
         if host == "hooks" {
@@ -404,7 +407,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 && root.is_none_or(|root| !file.starts_with(root))
                 && file.exists()
         };
-        let entries = if options.undo {
+        let mut entries = if options.undo {
             let declared = placements
                 .iter()
                 .map(|(&id, (_, mcp, _))| (id, mcp.server.as_str()))
@@ -526,6 +529,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             if walk && directory.is_none() {
                 actions.push(Action::new(host, "*").refused(suite_path_error(&paths).as_ref()));
             }
+            entries.sort_by_cached_key(|(_, server)| workspace::priority(&paths, host, server));
             for (label, server) in entries {
                 // Already refused once for its invalid receipt.
                 if reported_invalid.contains(&server) {
@@ -550,6 +554,10 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                     .and_then(|dir| undo_entry(&paths, host, &server, dir, Some(OWNER)))
                     .and_then(|result| {
                         action.code = result.code;
+                        if let Some(reason) = result.reason {
+                            action.reason = Some(reason);
+                            return Ok("skipped".into());
+                        }
                         change_name(result.change)
                     });
                 match result {
@@ -559,36 +567,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 actions.push(action);
             }
         }
-        let mut held = None;
         for registration in workspace::in_order(&registrations, &paths, host) {
-            actions.push(registration.sync(&paths, host, &options, &variables, &mut held));
-        }
-        for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
-            if options.undo {
-                break;
-            }
-            let mut action = Action::new(host, id);
-            action.file = first_file.clone();
-            let entry = if *use_shim {
-                host_entry(host, &shim, &["mcp-shim", id], mcp, workspace.as_deref())
-            } else {
-                host_entry(host, executable, &["mcp"], mcp, workspace.as_deref())
-            };
-            let result =
-                plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {
-                    workspace::refuse_held(&plan, held.as_deref())?;
-                    if options.apply {
-                        let directory = directory.ok_or_else(|| suite_path_error(&paths))?;
-                        change_name(apply_entry(&plan, directory, &variables)?.change)
-                    } else {
-                        change_name(plan.change)
-                    }
-                });
-            match result {
-                Ok(change) => action.change = change,
-                Err(error) => action = action.refused(error.as_ref()),
-            }
-            actions.push(action);
+            actions.push(registration.sync(&paths, host, &options, &variables, &mut preview));
         }
         // An undo leaves skill roots under a missing config root alone (the
         // undo would recreate them) and reports one skipped line. Roots
@@ -762,32 +742,16 @@ impl OwnedReceipts {
 /// The tool whose launcher an owned entry's after image runs: the shim's
 /// `mcp-shim <tool>` argument, or a stable launcher binary of a catalog tool.
 fn recorded_tool(receipt: &suite_hosts::receipt::Receipt, context: &Context) -> Option<String> {
-    let entry = suite_hosts::entry::inspect_entry(&receipt.target, Some(&receipt.after))
-        .ok()
-        .flatten()?;
-    let command = entry.get("command");
-    let argv: Vec<&str> = match command.and_then(Value::as_array) {
-        Some(argv) => argv.iter().filter_map(Value::as_str).collect(),
-        None => std::iter::once(command.and_then(Value::as_str)?)
-            .chain(
-                entry
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str),
-            )
-            .collect(),
+    use suite_hosts::entry::{Launcher, recorded_launcher};
+    let binary = match recorded_launcher(receipt)? {
+        Launcher::Shim(id) => return Some(id),
+        Launcher::Binary(name) => name,
     };
-    if let Some(position) = argv.iter().position(|argument| *argument == "mcp-shim") {
-        return argv.get(position + 1).map(|tool| (*tool).to_owned());
-    }
-    let binary = Path::new(argv.first()?).file_name()?.to_str()?;
     context
         .catalog
         .tools
         .iter()
-        .find(|tool| tool.binaries.iter().any(|name| name == binary))
+        .find(|tool| tool.binaries.contains(&binary))
         .map(|tool| tool.id.clone())
 }
 
@@ -1202,9 +1166,13 @@ fn plugin(
     if !module.is_file() {
         return Err(format!("{id} console module is not a regular file").into());
     }
-    if let Some((path, command)) = console::refused_module_path(&module)? {
+    // ponytail: only for a workspace tool. A default sync would fail for the
+    // others without a repair; extend it with the install modes (#279).
+    if tool.uses_workspace()
+        && let Some(path) = console::refused_module_path(&module)?
+    {
         return Err(format!(
-            "the console loads no {id} plugin while others own or can write to {}; run {command} on it, correct it and rerun the command",
+            "the console loads no {id} panel while others own or can write to {}; Suite does not correct this, and the modes inside a package are part of its checksum",
             path.display()
         )
         .into());
@@ -1486,19 +1454,6 @@ pub(super) fn refresh_console(
         }
     }
     warnings
-}
-
-/// Quotes a value for a POSIX shell when it holds anything outside
-/// `[A-Za-z0-9_./-]`, so a printed step can be pasted as is.
-fn shell_quote(value: &str) -> std::borrow::Cow<'_, str> {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
-    {
-        return value.into();
-    }
-    format!("'{}'", value.replace('\'', "'\\''")).into()
 }
 
 fn skill_actions(

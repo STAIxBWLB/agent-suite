@@ -8,6 +8,9 @@ use super::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
+#[path = "undo_origin/remaining.rs"]
+mod remaining;
+
 const ORDERS: [&[&str]; 3] = [&["achan,ajob"], &["achan", "ajob"], &["ajob", "achan"]];
 
 type Start = Option<&'static str>;
@@ -65,7 +68,7 @@ impl Hosts {
 
     /// Round 0 registers both tools without a workspace. Every later round
     /// replaces both with a workspace of its own.
-    fn apply(&self, round: usize) {
+    fn workspace(&self, round: usize) -> &'static str {
         let root = self.f.home.join(format!("workspace-{round}"));
         fs::create_dir_all(&root).unwrap();
         let (tables, change) = if round == 0 {
@@ -77,6 +80,11 @@ impl Hosts {
             (tables, "replace")
         };
         fs::write(self.f.store.home().join("config.toml"), tables).unwrap();
+        change
+    }
+
+    fn apply(&self, round: usize) {
+        let change = self.workspace(round);
         let actions = sync(&self.f, &["--tools", "achan,ajob", "--apply"]);
         assert_eq!(actions.as_array().unwrap().len(), 4, "{actions}");
         assert!(
@@ -310,25 +318,34 @@ fn a_copied_receipt_does_not_tell_the_origin() {
     hosts.apply(0);
     let receipts = hosts.f.store.home().join("receipts");
     let codex = hosts.files()[1].clone();
-    let mut copy: Value = fs::read_dir(&receipts)
+    let copy: Value = fs::read_dir(&receipts)
         .unwrap()
         .map(|entry| fs::read(entry.unwrap().path()).unwrap())
         .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .find(|receipt| receipt["file"] == json!(codex) && receipt["name"] == "achan")
         .unwrap();
     assert_eq!(copy["origin"]["file"], false);
-    copy["name"] = json!("other");
+    let after: suite_hosts::receipt::Image = serde_json::from_value(copy["after"].clone()).unwrap();
+    let installed = String::from_utf8(after.decode().unwrap().unwrap()).unwrap();
+    let live = installed.strip_prefix("\"mcp_servers\".").unwrap();
     hosts.undo(&["achan,ajob"]);
     let backup = receipts.join("entry-backup.json");
     fs::write(&backup, serde_json::to_vec(&copy).unwrap()).unwrap();
     fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let start = STARTS[2];
-    hosts.start(start);
-    hosts.apply(0);
-    hosts.apply(1);
-    hosts.undo(&["achan", "ajob"]);
-    hosts.assert_start(start, "copied receipt");
+    // Keep the exact entry live during the scan, then remove it independently.
+    // Trusting the backup would make ajob's undo delete the pre-existing table.
+    let start = "[mcp_servers]\n";
+    fs::write(&codex, format!("{start}{live}")).unwrap();
+    sync(
+        &hosts.f,
+        &["--hosts", "codex", "--tools", "ajob", "--apply"],
+    );
+    let text = fs::read_to_string(&codex).unwrap();
+    assert!(text.contains(live));
+    fs::write(&codex, text.replacen(live, "", 1)).unwrap();
+    sync(&hosts.f, &["--hosts", "codex", "--tools", "ajob", "--undo"]);
+    assert_eq!(fs::read_to_string(codex).unwrap(), start);
 }
 
 /// Orca moves the managed Codex profile to the personal file. The receipts of

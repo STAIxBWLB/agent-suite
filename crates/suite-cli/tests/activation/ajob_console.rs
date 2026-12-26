@@ -320,13 +320,7 @@ fn a_module_that_others_can_replace_is_not_registered() {
     assert_eq!(found(), Vec::<Value>::new());
     mode(0o775);
     let part = package.canonicalize().unwrap();
-    assert_eq!(
-        found(),
-        [json!(format!("chmod go-w -- '{}'", part.display()))]
-    );
-    // The next install corrects it.
-    stage_plugin(&f, "0.5.1");
-    assert_eq!(found(), Vec::<Value>::new());
+    assert_eq!(found(), [json!(format!("ls -ld -- '{}'", part.display()))]);
 }
 
 #[test]

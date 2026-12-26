@@ -1176,7 +1176,9 @@ fn console_alignment(
         if file_digest(&module)? != plugin.sha256 {
             return Ok(Some("console-hash-skew"));
         }
-        refused = console::refused_module_path(&module)?;
+        if tool.uses_workspace() {
+            refused = console::refused_module_path(&module)?;
+        }
         Ok(Some(if refused.is_some() {
             "console-module-unsafe"
         } else {
@@ -1200,15 +1202,15 @@ fn console_alignment(
     };
     if matches!(state, "console-undo-conflict" | "console-undo-pending") {
         findings.push(console_undo(&tool.id, &path, conflict.as_deref()));
-    } else if let Some((part, command)) = refused {
+    } else if let Some(part) = refused {
         findings.push(finding(
             state,
             format!(
-                "The console does not load the {} plugin, because others own or can write to {}",
+                "The console does not load the {} panel, because others own or can write to {}; the modes inside a package are part of its checksum",
                 tool.id,
                 part.display()
             ),
-            format!("{command} -- {}", shell_quote(&part)),
+            format!("ls -ld -- {}", shell_quote(&part)),
         ));
     } else if state == "console-tool-slot-mismatch" {
         findings.push(finding(

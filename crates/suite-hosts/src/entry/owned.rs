@@ -1,8 +1,8 @@
 //! What the receipt of an entry says about the live file.
 
-use super::{Change, Codec, Plan, Recovery, at_result, edit_config, find_receipt, recovery};
+use super::{Change, Codec, Plan, Recovery, at_result, edit_config, pending, recovery};
 use crate::{
-    Result, fs_safe,
+    Result,
     receipt::{Image, Operation, Pending, Receipt, Target},
     refuse,
 };
@@ -34,6 +34,10 @@ pub(super) fn restore_owned(target: &Target, receipt: &Receipt, current: &Image)
                 current,
                 false,
                 receipt.origin.as_ref(),
+                receipt
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.result.as_str()),
             )?
         };
         Ok(Image {
@@ -60,6 +64,18 @@ pub(super) fn resume(
     after: &Image,
 ) -> Result<(Recovery, bool)> {
     if pending.kind != Operation::Apply || receipt.intent != plan.intent {
+        if pending.kind == Operation::Apply
+            && matches!(pending::recorded_launcher(receipt), Some(pending::Launcher::Shim(id)) if id == "ajob")
+        {
+            return Err(refuse(
+                "pending-operation",
+                path,
+                format!(
+                    "an interrupted ajob shim registration is pending. Run {} first, then rerun this command",
+                    pending::undo_command(receipt)
+                ),
+            ));
+        }
         let cause = if pending.kind == Operation::Apply {
             "an interrupted apply with a different tool version, launcher, --direct option or workspace setting is pending; restore those first, without a workspace setting if there was none, then rerun that command and this one"
         } else {
@@ -69,7 +85,7 @@ pub(super) fn resume(
     }
     let backup = recovery(path, &receipt.target, pending)?;
     let done = at_result(&plan.target.file, path, pending, &receipt.after, current)?;
-    if !done && *after != receipt.after {
+    if !done && !same_result(&plan.target, after, &receipt.after).unwrap_or(false) {
         return Err(refuse(
             "pending-operation",
             path,
@@ -79,19 +95,26 @@ pub(super) fn resume(
     Ok((backup, done))
 }
 
-/// Refuse in a preview what `apply_entry` refuses because of a leftover lock or
-/// the receipt.
-pub fn preview_owned(plan: &Plan, directory: &Path) -> Result<()> {
-    fs_safe::check_config_lock(&plan.target.file)?;
-    let (path, _, receipt) = find_receipt(directory, &plan.target, &plan.legacy_paths)?;
-    let Some(receipt) = receipt else {
-        return Ok(());
-    };
-    if let Some(pending) = &receipt.pending {
-        return resume(plan, &path, &receipt, pending, &plan.before, &plan.after).map(|_| ());
+/// A codec upgrade may move whitespace. Compare the whole parsed document,
+/// including foreign entries, before using the journal's exact bytes.
+fn same_result(target: &Target, next: &Image, recorded: &Image) -> Result<bool> {
+    if next == recorded {
+        return Ok(true);
     }
-    if nothing_to_apply(plan, &receipt, plan.change) {
-        return Ok(());
+    if next.mode != recorded.mode || next.bytes.is_none() || recorded.bytes.is_none() {
+        return Ok(false);
     }
-    assert_entry_unchanged(&plan.target, &receipt, &plan.before)
+    let left = next.text("")?;
+    let right = recorded.text("")?;
+    Ok(match Codec::new(target, false) {
+        Codec::Toml(_) => left.parse::<toml::Table>()? == right.parse::<toml::Table>()?,
+        Codec::Json(_) => {
+            let parse = |text: &str| -> Result<serde_json::Value> {
+                let value = serde_json::from_str(text)?;
+                crate::json::unique_keys(text, 0..text.len())?;
+                Ok(value)
+            };
+            parse(&left)? == parse(&right)?
+        }
+    })
 }

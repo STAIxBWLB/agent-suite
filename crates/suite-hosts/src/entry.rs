@@ -13,8 +13,13 @@ use std::path::{Path, PathBuf};
 
 mod origin;
 mod owned;
-pub use owned::preview_owned;
-use owned::{nothing_to_apply, restore_owned, resume};
+mod pending;
+mod preview;
+mod scan;
+use owned::restore_owned;
+pub use pending::{Launcher, recorded_launcher, shell_quote};
+pub use preview::Preview;
+use preview::Step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -45,6 +50,8 @@ pub struct Outcome {
     pub receipt: PathBuf,
     pub change: Change,
     pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 enum Codec<'a> {
@@ -89,13 +96,6 @@ impl<'a> Codec<'a> {
         }
     }
 
-    fn has_container(&self, image: &Image) -> Result<bool> {
-        match self {
-            Self::Json(codec) => codec.has_container(image),
-            Self::Toml(codec) => codec.has_container(image),
-        }
-    }
-
     fn restore(
         &self,
         before: &Image,
@@ -103,10 +103,11 @@ impl<'a> Codec<'a> {
         current: &Image,
         owned_only: bool,
         origin: Option<&Origin>,
+        pending_result: Option<&str>,
     ) -> Result<Image> {
         match self {
             Self::Json(codec) => codec.restore(before, after, current, owned_only, origin),
-            Self::Toml(codec) => codec.restore(before, after, current, origin),
+            Self::Toml(codec) => codec.restore(before, after, current, origin, pending_result),
         }
     }
 }
@@ -252,6 +253,13 @@ fn plan_images(target: &Target, before: &Image, entry: Option<&Value>) -> Result
     edit_config(target, || {
         let codec = Codec::new(target, false);
         let current = codec.read(before)?;
+        // The codec already validated the container and its accepted aliases.
+        // A matching entry needs no rename, regardless of JSON formatting.
+        if current.as_ref() == entry
+            && matches!(&codec, Codec::Json(json) if !json.aliases.is_empty())
+        {
+            return Ok((before.clone(), Change::Unchanged));
+        }
         let after = if entry.is_none() && current.is_none() {
             before.clone()
         } else {
@@ -284,46 +292,7 @@ pub fn plan_entry(
     entry: Option<Value>,
     owner: Option<&str>,
 ) -> Result<Plan> {
-    let target = target(paths, host, name)?;
-    if let Some(refusal) = &paths.suite_receipt_refusal {
-        return Err(refuse(refusal.code, &target.file, &refusal.reason));
-    }
-    if owner.is_some_and(|owner| !receipt::valid_name(owner))
-        || entry.as_ref().is_some_and(|entry| !entry.is_object())
-    {
-        return Err(refuse(
-            "invalid-entry",
-            &target.file,
-            "provide a valid owner and an entry object",
-        ));
-    }
-    if serde_json::to_vec(&entry)?.len() > CONFIG_LIMIT {
-        return Err(refuse("size-limit", &target.file, "entry exceeds 8 MiB"));
-    }
-    assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
-    host_guard(
-        &target,
-        entry.as_ref(),
-        paths
-            .refusals
-            .iter()
-            .filter(|item| item.host == host && item.code == "opencode-config-route")
-            .map(|item| item.variable.clone()),
-    )?;
-    let before = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
-    let (after, change) = plan_images(&target, &before, entry.as_ref())?;
-    let intent = receipt::digest(&(&target.host, &target.file, &target.name, &entry))?;
-    Ok(Plan {
-        target,
-        change,
-        owner: owner.map(str::to_owned),
-        entry,
-        before,
-        after,
-        intent,
-        legacy_paths: paths.legacy_paths.get(host).cloned().unwrap_or_default(),
-        suite_receipts: paths.suite_receipts.clone(),
-    })
+    Preview::default().plan(paths, host, name, entry, owner)
 }
 
 /// Whether the file is still where an interrupted operation left it, so
@@ -336,11 +305,7 @@ pub fn pending_resumable(target: &Target, pending: &Pending) -> Result<bool> {
 /// means that the file changed since, so that nothing can complete it.
 pub fn pending_written(file: &Path, pending: &Pending) -> Result<Option<bool>> {
     let actual = receipt::image_digest(&fs_safe::read_image(file, CONFIG_LIMIT)?)?;
-    Ok(if actual == pending.result {
-        Some(true)
-    } else {
-        (actual == pending.start).then_some(false)
-    })
+    Ok(pending::written(&actual, pending))
 }
 
 /// Inspect the MCP value with the same codec used by sync. An image selects a receipt
@@ -398,6 +363,7 @@ fn outcome(target: &Target, path: PathBuf, change: Change, code: Option<&'static
         receipt: path,
         change,
         code,
+        reason: None,
     }
 }
 
@@ -425,64 +391,25 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         )?;
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
         let (after, change) = plan_images(target, &current, plan.entry.as_ref())?;
-        let (path, image, previous) = find_receipt(directory, target, &plan.legacy_paths)?;
-        if let Some(previous) = &previous
-            && let Some(pending) = &previous.pending
-        {
-            let (backup, done) = resume(plan, &path, previous, pending, &current, &after)?;
-            if !done {
-                fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &after)?;
+        let (path, image, step) = preview::prepare(plan, directory, &current, after, change, &[])?;
+        let (previous, mut completed) = match step {
+            Step::Unchanged => return Ok(outcome(target, path, change, None)),
+            Step::Resume {
+                stored,
+                backup,
+                done,
+            } => {
+                if !done {
+                    fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &stored.after)?;
+                }
+                receipt::write_receipt(&path, &image, Some(&stored))?;
+                remove_recovery(backup)?;
+                return Ok(outcome(target, path, change, None));
             }
-            let mut completed = previous.clone();
-            completed.pending = None;
-            receipt::write_receipt(&path, &image, Some(&completed))?;
-            remove_recovery(backup)?;
-            return Ok(outcome(target, path, change, None));
-        }
-        if previous.as_ref().is_some_and(|previous| {
-            previous.intent == plan.intent && nothing_to_apply(plan, previous, change)
-        }) {
-            return Ok(outcome(target, path, change, None));
-        }
-        if current != plan.before || after != plan.after {
-            return Err(refuse(
-                "changed-since-preview",
-                &target.file,
-                "configuration changed since preview; generate a fresh plan",
-            ));
-        }
-        let legacy = if previous.is_none() {
-            receipt_legacy::find(directory, target, &plan.legacy_paths)?
-        } else {
-            None
-        };
-        if change == Change::Unchanged
-            && legacy.is_none()
-            && previous
-                .as_ref()
-                .is_none_or(|receipt| receipt.owner == plan.owner)
-        {
-            return Ok(outcome(target, path, change, None));
-        }
-        let baseline = if let Some(previous) = &previous {
-            restore_owned(target, previous, &current)?
-        } else if let Some(legacy) = &legacy {
-            legacy_baseline(target, legacy, &current)?
-        } else {
-            current.clone()
-        };
-        let origin = origin::first(plan, directory, previous.as_ref(), &baseline)?;
-        let mut completed = Receipt {
-            version: 1,
-            target: previous
-                .as_ref()
-                .map_or_else(|| target.clone(), |receipt| receipt.target.clone()),
-            owner: plan.owner.clone(),
-            intent: plan.intent.clone(),
-            before: baseline,
-            after,
-            origin,
-            pending: None,
+            Step::Register {
+                previous,
+                completed,
+            } => (previous, completed),
         };
         if change == Change::Unchanged {
             receipt::write_receipt(&path, &image, Some(&completed))?;
@@ -627,32 +554,35 @@ pub fn undo_entry(
         assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
         let (path, mut image, mut existing) = find_receipt(directory, &target, known)?;
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
-        if let Some(stored) = &existing {
-            if owner.is_some() && stored.owner.as_deref() != owner {
-                return Err(refuse(
-                    "invalid-receipt",
-                    &target.file,
-                    "receipt belongs to another writer",
-                ));
-            }
-            if let Some(pending) = &stored.pending
-                && pending.kind == Operation::Apply
-            {
-                if receipt::image_digest(&current)? != pending.start {
-                    // At the apply's result the apply can be retried; any
-                    // other image is a foreign edit, refused with its recovery.
-                    at_result(&target.file, &path, pending, &stored.after, &current)?;
-                    return Err(refuse(
-                        "pending-operation",
-                        &path,
-                        "rerun the interrupted apply with its original options (asuite sync --apply for this host and tool, with the same --direct and --workspace), then the undo",
-                    ));
-                }
-                let backup = recovery(&path, &stored.target, pending)?;
-                image = receipt::write_receipt(&path, &image, backup.2.as_ref())?;
-                existing = backup.2.clone();
-                remove_recovery(backup)?;
-            }
+        if let Some(stored) = &existing
+            && owner.is_some()
+            && stored.owner.as_deref() != owner
+        {
+            return Err(refuse(
+                "invalid-receipt",
+                &target.file,
+                "receipt belongs to another writer",
+            ));
+        }
+        // Refuse ambiguous names before even cancelling a journal.
+        if let Some(stored) = &existing
+            && stored.pending.is_some()
+            && host == "jcode"
+        {
+            edit_config(&target, || inspect_entry(&target, Some(&current)))?;
+        }
+        if let Some((code, reason)) = pending::prepare_undo(
+            &target,
+            known,
+            directory,
+            &current,
+            &path,
+            &mut image,
+            &mut existing,
+        )? {
+            let mut skipped = outcome(&target, path, Change::Unchanged, Some(code));
+            skipped.reason = Some(reason);
+            return Ok(skipped);
         }
         let Some(stored) = existing else {
             return if owner.is_none() {
@@ -775,7 +705,7 @@ fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<
         Ok(match legacy {
             Legacy::Memory { before, after, .. } => Image {
                 mode: current.mode,
-                ..codec.restore(before, after, current, true, None)?
+                ..codec.restore(before, after, current, true, None, None)?
             },
             Legacy::Entry {
                 key_existed,

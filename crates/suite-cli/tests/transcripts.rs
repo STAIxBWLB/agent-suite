@@ -8,7 +8,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use suite_catalog::{
     catalog::Catalog,
@@ -21,8 +21,11 @@ const VERSION: &str = "1.0.0";
 const SOCKET_SENTINEL: &[u8] = b"occupied by a non-socket";
 const FALLBACK_MESSAGE: &str = "serving this session with a stdio backend";
 const FIXTURES: &str = "../../tests/transcripts/v1";
+/// No snapshot answers this method, so its reply shows that the backend runs.
+const READY: &[u8] =
+    b"{\"jsonrpc\":\"2.0\",\"id\":\"backend-ready\",\"method\":\"fixture/ready\"}\n";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
     Stdio,
     BlockedSocket,
@@ -216,56 +219,39 @@ impl InstalledFixture {
                 }
             }
         });
+        let next = || {
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for MCP transcript response")
+        };
         let mut stdin = child.stdin.take().unwrap();
+        // The end of the input starts the shim's shutdown grace period. Input
+        // that only ends there must not also have to start the backend in it.
+        let terminated = input.ends_with(b"\n");
+        if !terminated && expected_count > 0 {
+            stdin.write_all(READY).unwrap();
+            let ready: Value = serde_json::from_str(&next()).unwrap();
+            assert_eq!(ready["id"], "backend-ready");
+        }
         stdin.write_all(input).unwrap();
         stdin.flush().unwrap();
         let mut lines = Vec::new();
-        if !input.ends_with(b"\n") {
-            drop(stdin);
-            return collect_after_eof(child, reader, receiver, lines);
-        }
-        for _ in 0..expected_count {
-            lines.push(
-                receiver
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("timed out waiting for MCP transcript response"),
-            );
+        if terminated {
+            lines.extend((0..expected_count).map(|_| next()));
         }
         drop(stdin);
         let status = child.wait().unwrap();
         reader.join().unwrap();
         lines.extend(receiver.try_iter());
-        let stdout_text = lines.concat();
-        let mut stderr = String::new();
+        let mut stderr = Vec::new();
         if let Some(mut stream) = child.stderr.take() {
-            stream.read_to_string(&mut stderr).unwrap();
+            stream.read_to_end(&mut stderr).unwrap();
         }
         Output {
             status,
-            stdout: stdout_text.into_bytes(),
-            stderr: stderr.into_bytes(),
+            stdout: lines.concat().into_bytes(),
+            stderr,
         }
-    }
-}
-
-fn collect_after_eof(
-    mut child: std::process::Child,
-    reader: thread::JoinHandle<()>,
-    receiver: mpsc::Receiver<String>,
-    mut lines: Vec<String>,
-) -> Output {
-    let status = child.wait().unwrap();
-    reader.join().unwrap();
-    lines.extend(receiver.try_iter());
-    let stdout = lines.concat();
-    let mut stderr = String::new();
-    if let Some(mut stream) = child.stderr.take() {
-        stream.read_to_string(&mut stderr).unwrap();
-    }
-    Output {
-        status,
-        stdout: stdout.into_bytes(),
-        stderr: stderr.into_bytes(),
     }
 }
 
@@ -314,7 +300,7 @@ fn expected_stream(case: &Value) -> &str {
 
 fn case_config(case: &Value) -> Value {
     let expected = messages(expected_stream(case));
-    json!({ "expected": expected })
+    json!({ "expected": expected, "startDelay": case["startDelay"].as_f64().unwrap_or(0.0) })
 }
 
 fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Value) -> bool {
@@ -351,8 +337,10 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
     let actual = String::from_utf8(output.stdout).unwrap();
     assert!(
         messages(&actual) == messages(expected_stream(case)),
-        "{} shim output differs from the recorded responses",
-        case["id"].as_str().unwrap()
+        "{} shim output over {:?} differs from the recorded responses: {actual}\nshim stderr: {}",
+        case["id"].as_str().unwrap(),
+        fixture.transport,
+        String::from_utf8_lossy(&output.stderr)
     );
     let fell_back = String::from_utf8_lossy(&output.stderr).contains(FALLBACK_MESSAGE);
     if let Some(path) = &fixture.blocked_socket {
@@ -534,6 +522,44 @@ fn exercise_family_transcripts(transport: Transport) {
         }
     }
     assert!(transport != Transport::Shared || verified_shared);
+}
+
+#[test]
+fn a_slow_backend_answers_input_without_a_final_newline() {
+    for transport in [
+        Transport::Stdio,
+        Transport::BlockedSocket,
+        Transport::Shared,
+    ] {
+        let fixture = family_fixture("amem", "agent-mem.jsonl", None, transport);
+        let temp = tempfile::tempdir().unwrap();
+        let mut cases = rows("agent-mem-protocol.jsonl");
+        cases.retain(|case| !transcript_bytes(&case["input"]).ends_with(b"\n"));
+        assert!(!cases.is_empty());
+        for (index, case) in cases.iter_mut().enumerate() {
+            // Longer than the grace period of the shim.
+            case["startDelay"] = json!(0.6);
+            run_case(&fixture, &temp, index, case);
+        }
+    }
+}
+
+#[test]
+fn the_shim_ends_after_eof_when_the_backend_does_not_answer() {
+    for transport in [Transport::Stdio, Transport::Shared] {
+        let fixture = family_fixture("amem", "agent-mem.jsonl", None, transport);
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("case.json");
+        fs::write(&config, br#"{"expected": [], "startDelay": 20}"#).unwrap();
+        let started = Instant::now();
+        let output = fixture.run_shim(b"\xff", 0, &config);
+        let elapsed = started.elapsed();
+        assert!(output.status.success() && output.stdout.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "{transport:?}: {elapsed:?}"
+        );
+    }
 }
 
 #[test]

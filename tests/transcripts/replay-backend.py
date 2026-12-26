@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 def replay(reader, writer, case_path):
@@ -17,6 +18,7 @@ def replay(reader, writer, case_path):
     fixture = json.loads(default_path.read_text())
     if case_path:
         fixture.update(json.loads(Path(case_path).read_text()))
+    time.sleep(fixture.get("startDelay", 0))
     expected = list(fixture.get("expected", []))
     tools = fixture.get("tools", [])
     server_info = fixture["serverInfo"]

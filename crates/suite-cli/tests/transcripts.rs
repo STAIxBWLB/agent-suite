@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -228,10 +228,15 @@ impl InstalledFixture {
         // The end of the input starts the shim's shutdown grace period. Input
         // that only ends there must not also have to start the backend in it.
         let terminated = input.ends_with(b"\n");
-        if !terminated && expected_count > 0 {
+        if !terminated {
             stdin.write_all(READY).unwrap();
             let ready: Value = serde_json::from_str(&next()).unwrap();
-            assert_eq!(ready["id"], "backend-ready");
+            // The shim answers for a backend that is gone with another code.
+            assert_eq!(
+                (&ready["id"], &ready["error"]["code"]),
+                (&json!("backend-ready"), &json!(-32601)),
+                "{ready}"
+            );
         }
         stdin.write_all(input).unwrap();
         stdin.flush().unwrap();
@@ -240,7 +245,7 @@ impl InstalledFixture {
             lines.extend((0..expected_count).map(|_| next()));
         }
         drop(stdin);
-        let status = child.wait().unwrap();
+        let status = wait(&mut child);
         reader.join().unwrap();
         lines.extend(receiver.try_iter());
         let mut stderr = Vec::new();
@@ -252,6 +257,21 @@ impl InstalledFixture {
             stdout: lines.concat().into_bytes(),
             stderr,
         }
+    }
+}
+
+fn wait(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the process did not end after the end of its input");
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -334,14 +354,7 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
         case["id"].as_str().unwrap(),
         String::from_utf8_lossy(&output.stderr)
     );
-    let actual = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        messages(&actual) == messages(expected_stream(case)),
-        "{} shim output over {:?} differs from the recorded responses: {actual}\nshim stderr: {}",
-        case["id"].as_str().unwrap(),
-        fixture.transport,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_recorded(case, fixture.transport, &output);
     let fell_back = String::from_utf8_lossy(&output.stderr).contains(FALLBACK_MESSAGE);
     if let Some(path) = &fixture.blocked_socket {
         assert_eq!(fs::read(path).unwrap(), SOCKET_SENTINEL);
@@ -357,6 +370,30 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
         }
     }
     fell_back
+}
+
+fn assert_recorded(case: &Value, transport: Transport, output: &Output) {
+    let actual = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        messages(actual) == messages(expected_stream(case)),
+        "{} shim output over {transport:?} differs from the recorded responses: {actual}\nshim stderr: {}",
+        case["id"].as_str().unwrap(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[should_panic(
+    expected = "case-1 shim output over Shared differs from the recorded responses: {\"id\":2}\n\nshim stderr: backend log"
+)]
+fn a_mismatch_names_the_transport_and_the_shim_stderr() {
+    let output = Output {
+        status: ExitStatus::default(),
+        stdout: b"{\"id\":2}\n".to_vec(),
+        stderr: b"backend log".to_vec(),
+    };
+    let case = json!({"id": "case-1", "output": "{\"id\":1}\n"});
+    assert_recorded(&case, Transport::Shared, &output);
 }
 
 fn family_release_manifest(tool: &str) -> &'static str {
@@ -550,14 +587,17 @@ fn the_shim_ends_after_eof_when_the_backend_does_not_answer() {
         let fixture = family_fixture("amem", "agent-mem.jsonl", None, transport);
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("case.json");
-        fs::write(&config, br#"{"expected": [], "startDelay": 20}"#).unwrap();
-        let started = Instant::now();
+        // The backend is ready, then stops reading at the input below. The
+        // harness fails if the shim waits for it.
+        fs::write(&config, br#"{"expected": [], "stall": 60}"#).unwrap();
         let output = fixture.run_shim(b"\xff", 0, &config);
-        let elapsed = started.elapsed();
-        assert!(output.status.success() && output.stdout.is_empty());
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "{transport:?}: {elapsed:?}"
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{transport:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{transport:?}: {stderr}");
+        assert!(!stderr.contains(FALLBACK_MESSAGE), "{stderr}");
+        assert_eq!(
+            temp.path().join("case.shared").exists(),
+            transport == Transport::Shared
         );
     }
 }

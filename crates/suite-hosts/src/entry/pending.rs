@@ -98,13 +98,6 @@ pub(super) fn written(actual: &str, pending: &Pending) -> Option<bool> {
     }
 }
 
-/// Successful previews of resumes retire those journals only for this preview.
-/// Writers always check the actual directory again under the config lock.
-#[derive(Default)]
-pub struct Preview {
-    pub(super) settled: Vec<Target>,
-}
-
 pub(super) fn check_apply(
     plan: &Plan,
     directory: &Path,
@@ -173,6 +166,10 @@ fn blocker(
         let host = &other.target.host;
         let id = tool(&other);
         let mut reason = format!("an interrupted sync of {id} on {host} needs this file unchanged");
+        let next = match pending.kind {
+            Operation::Undo => format!("Run {}", undo_command(&other)),
+            Operation::Apply => format!("Finish the interrupted apply of {id} on {host}"),
+        };
         let mut cancel_here = false;
         if !done
             && let Some(own) = own
@@ -189,12 +186,8 @@ fn blocker(
                 undo_command(cancel)
             ));
         } else {
-            reason.push_str(". Finish that operation first, then rerun this command");
+            reason.push_str(&format!(". {next} first, then rerun this command"));
         }
-        let next = match pending.kind {
-            Operation::Undo => format!("Run {}", undo_command(&other)),
-            Operation::Apply => format!("Finish the interrupted apply of {id} on {host}"),
-        };
         return Ok(Some(Hold {
             reason,
             cancel_here,

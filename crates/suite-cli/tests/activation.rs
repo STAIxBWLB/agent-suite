@@ -20,6 +20,8 @@ mod doctor_update;
 mod offline_release;
 #[path = "activation/pending_hold.rs"]
 mod pending_hold;
+#[path = "activation/preview_parity.rs"]
+mod preview_parity;
 #[path = "activation/undo_origin.rs"]
 mod undo_origin;
 #[path = "activation/workspace_advice.rs"]

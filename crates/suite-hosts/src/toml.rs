@@ -35,25 +35,36 @@ impl Codec<'_> {
         let text = image.text("")?;
         let path = self.path();
         let value = value.map(Toml::try_from).transpose()?;
-        let table = &path[..path.len() - 1];
-        let goes = !keep_empty
-            && value.is_none()
-            && lookup(&parse(&text)?, table)?
+        let mut output = set(&text, &path, value, path.len())?;
+        if !keep_empty {
+            let table = &path[..path.len() - 1];
+            if lookup(&parse(&output)?, table)?
                 .and_then(Toml::as_table)
-                .is_some_and(|entries| entries.keys().all(|name| name == self.name));
-        let output = if goes {
-            // Remove the table with its last entry. Emptying it first could add
-            // a header, and a line ending before it that would stay.
-            let entry = lookup(&parse(&text)?, &path)?.is_some();
-            set(&text, table, None, if entry { path.len() } else { 0 })?
-        } else {
-            set(&text, &path, value, path.len())?
-        };
+                .is_some_and(Table::is_empty)
+            {
+                output = set(&output, table, None, 0)?;
+            }
+        }
         if text == output {
             Ok(image.clone())
         } else {
             Ok(Image::new(output, image.mode))
         }
+    }
+
+    /// The image without the table when this entry is the only one in it. `edit`
+    /// empties the table first, which can add a header, and a line ending before
+    /// it that stays. Released versions did so: a receipt without an origin
+    /// keeps that result, which an interrupted undo may have recorded.
+    fn without_table(&self, image: &Image) -> Result<Option<Image>> {
+        let text = image.text("")?;
+        let path = self.path();
+        let table = &path[..path.len() - 1];
+        let only = lookup(&parse(&text)?, table)?
+            .and_then(Toml::as_table)
+            .is_some_and(|entries| entries.len() == 1 && entries.contains_key(self.name));
+        only.then(|| Ok(Image::new(set(&text, table, None, path.len())?, image.mode)))
+            .transpose()
     }
 
     pub fn has_container(&self, image: &Image) -> Result<bool> {
@@ -78,7 +89,16 @@ impl Codec<'_> {
             Some(origin) => (origin.file, origin.container),
             None => (before.bytes.is_some(), self.has_container(before)?),
         };
-        let restored = self.edit(current, self.read(before)?.as_ref(), keep_empty)?;
+        let previous = self.read(before)?;
+        let whole = if origin.is_some() && !keep_empty && previous.is_none() {
+            self.without_table(current)?
+        } else {
+            None
+        };
+        let restored = match whole {
+            Some(image) => image,
+            None => self.edit(current, previous.as_ref(), keep_empty)?,
+        };
         if !file && restored.text("")?.trim().is_empty() {
             return Ok(Image {
                 bytes: None,

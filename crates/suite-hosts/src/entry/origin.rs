@@ -64,7 +64,8 @@ fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Or
 /// Suite's receipts for other entries in the same file, in a stable order. The
 /// scan only finds their names; the lookup is the one their own commands use.
 /// An unreadable one is skipped here: the command for its own entry reports it.
-/// One from a legacy path counts only if its entry moved to this file.
+/// One without its entry in this file tells nothing about it: the file was
+/// replaced, or it is not the one that the entry of a legacy path moved to.
 fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec<Receipt>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -107,8 +108,9 @@ fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec
                 .ok()?
                 .2?;
             let codec = Codec::new(&target, false);
+            let live = codec.read(baseline).ok()??;
             let here = receipt.target.file == target.file
-                || codec.read(baseline).ok()?? == codec.read(&receipt.after).ok()??;
+                || Some(live) == codec.read(&receipt.after).ok()?;
             (here && receipt.owner.as_deref() == Some("asuite")).then_some(receipt)
         })
         .collect())

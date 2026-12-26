@@ -206,6 +206,41 @@ fn receipts_of_released_versions_load_and_undo_as_before() {
     hosts.apply(1);
     hosts.undo(&["achan", "ajob"]);
     hosts.assert_start((None, None), "replacement of an older receipt");
+
+    // The bytes that 0.1.46 recorded for an undo it could not finish.
+    hosts.start((None, None));
+    hosts.apply(0);
+    hosts.drop_origins();
+    let codex = &hosts.files()[1];
+    let text = fs::read_to_string(codex).unwrap();
+    fs::write(codex, text + "[features]\nweb = true").unwrap();
+    hosts.undo(&["ajob", "achan"]);
+    assert_eq!(
+        fs::read_to_string(codex).unwrap(),
+        "[features]\nweb = true\n"
+    );
+}
+
+/// The receipt of `achan` stays when the file it was registered in is replaced.
+#[test]
+fn a_receipt_without_its_entry_does_not_tell_the_origin() {
+    let hosts = Hosts::new();
+    hosts.start((None, None));
+    hosts.apply(0);
+    hosts.undo(&["ajob"]);
+    let start = ["{ \"mcpServers\": {} }\n", "[mcp_servers] # keep\n"];
+    hosts.start((Some(start[0]), Some(start[1])));
+    sync(&hosts.f, &["--tools", "ajob", "--apply"]);
+    let later = [" ", "# later\n"];
+    for (file, later) in hosts.files().iter().zip(later) {
+        let text = fs::read_to_string(file).unwrap();
+        fs::write(file, text + later).unwrap();
+    }
+    hosts.undo(&["ajob"]);
+    assert_eq!(
+        hosts.contents(),
+        [0, 1].map(|index| Some(start[index].to_owned() + later[index]))
+    );
 }
 
 /// The older receipt of the second tool has the first one in its before image,
@@ -213,15 +248,16 @@ fn receipts_of_released_versions_load_and_undo_as_before() {
 #[test]
 fn replacement_of_older_receipts_finds_the_oldest_before_image() {
     let hosts = Hosts::new();
-    let start = (Some("{\"mcpServers\": {}}"), Some("[mcp_servers]"));
-    for rounds in 1..=2 {
+    let tie = (Some("{\"mcpServers\": {}}"), Some("[mcp_servers]"));
+    for start in STARTS.into_iter().chain([tie]) {
         for order in ORDERS {
             hosts.start(start);
             hosts.apply(0);
             hosts.drop_origins();
-            (1..=rounds).for_each(|round| hosts.apply(round));
+            hosts.apply(1);
+            hosts.apply(2);
             hosts.undo(order);
-            hosts.assert_start(start, &format!("{rounds} {order:?}"));
+            hosts.assert_start(start, &format!("{start:?} {order:?}"));
         }
     }
 }

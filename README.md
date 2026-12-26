@@ -151,7 +151,7 @@ Installation runs no job command, registers no scheduler or service, and leaves 
 
 An existing `~/.local/bin/ajob` stays in place. To switch a standalone symlink to Suite, check its target before running the version-specific `--adopt` command printed by the installer. The JSON report includes that command in `ajob_takeover`. Suite refuses to adopt a regular file.
 
-Without `--version`, `asuite install ajob` selects the latest release at or above 0.4.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Versions 0.1.0 to 0.3.0 have no manifest and no MCP server. Before rolling back to one of them, undo the registration with `asuite sync --tools ajob --undo`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
+Without `--version`, `asuite install ajob` selects the latest release at or above 0.4.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Versions 0.1.0 to 0.3.0 have no manifest and no MCP server. Before rolling back to one of them, undo the registration with `asuite sync --tools ajob --undo`. Antigravity registers ajob per host project, so also run `asuite sync --hosts agy --tools ajob --workspace <project> --undo` for each project you registered. That `<project>` is the Antigravity project, not the job workspace in `[tools.ajob]`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
 
 The [0.4.0 manifest](contracts/agent-jobs-v0.4.0/manifest.json) declares three read-only MCP tools, `ajob_status`, `ajob_next` and `ajob_receipts`. Suite registers ajob only when you name it. Preview with `asuite sync --tools ajob` and register with `asuite sync --tools ajob --apply`. Default sync ignores the workspace setting and preserves existing ajob entries.
 
@@ -164,7 +164,7 @@ The server reads one job workspace. Choose how it finds it:
   workspace = "/absolute/path/to/workspace"
   ```
 
-  Hosts run the stable `<suite home>/bin/ajob mcp --workspace <path>` launcher.
+  Hosts run the stable `<suite home>/bin/ajob mcp --workspace <path>` launcher. ajob refuses a workspace that is itself a symbolic link, so name the directory the link leads to. A parent directory can be a link.
 
 - **Use the host's launch directory.** Leave the setting out. Hosts run `<suite home>/bin/ajob mcp`.
 

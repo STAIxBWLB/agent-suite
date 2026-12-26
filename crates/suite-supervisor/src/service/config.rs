@@ -33,8 +33,8 @@ struct Tool {
     workspace: Option<toml::Value>,
 }
 
-/// Workspaces by tool ID.
-type Workspaces = BTreeMap<&'static str, String>;
+/// Workspace settings by tool ID, not checked yet.
+type Workspaces = BTreeMap<&'static str, toml::Value>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +64,25 @@ pub(super) fn config_error(
     format!("{}: {detail}; correct the file and retry", file.display()).into()
 }
 
+/// The location, key and cause of a TOML error. Its own text also quotes the
+/// source line, and a type error quotes the value, either of which can be private.
+fn toml_error(text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    let cause = match message.rsplit_once(", expected ") {
+        Some((found, expected)) if found.starts_with("invalid ") && found.contains(": ") => {
+            let kind = found.split(": ").next().unwrap_or(found);
+            format!("{kind}, expected {expected}")
+        }
+        _ => message.to_owned(),
+    };
+    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
+        return format!("TOML parse error: {cause}");
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    format!("TOML parse error at line {line}, column {column}: {cause}")
+}
+
 pub(super) fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
@@ -84,18 +103,38 @@ pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>>
 pub fn load_workspace(suite_home: &Path, id: &str) -> Result<Option<String>> {
     let file = suite_home.join("config.toml");
     let (_, mut workspaces) = settings(&file, &read_config(&file)?)?;
-    let workspace = workspaces.remove(id);
+    let Some(value) = workspaces.remove(id) else {
+        return Ok(None);
+    };
+    let workspace = workspace_text(&file, id, value)?;
     // A moved or unmounted workspace must not disable unrelated services or
     // the other tool.
-    if let Some(dir) = workspace.as_deref().map(Path::new)
-        && (!dir.is_absolute() || !dir.is_dir())
-    {
+    let dir = Path::new(&workspace);
+    if !dir.is_absolute() || !dir.is_dir() {
         return Err(config_error(
             &file,
             format!("tools.{id}.workspace must be an absolute path to an existing directory"),
         ));
     }
-    Ok(workspace)
+    // ajob refuses to start on a link, also one written as `link/` or `link/.`,
+    // which the components leave out. A parent directory may be a link.
+    if id == "ajob" && dir.components().collect::<PathBuf>().is_symlink() {
+        return Err(config_error(
+            &file,
+            "tools.ajob.workspace is a symbolic link, which ajob refuses; name the directory it leads to",
+        ));
+    }
+    Ok(Some(workspace))
+}
+
+fn workspace_text(file: &Path, id: &str, value: toml::Value) -> Result<String> {
+    match value {
+        toml::Value::String(dir) => Ok(dir),
+        _ => Err(config_error(
+            file,
+            format!("tools.{id}.workspace must be a string"),
+        )),
+    }
 }
 
 fn read_config(file: &Path) -> Result<String> {
@@ -122,7 +161,8 @@ fn read_config(file: &Path) -> Result<String> {
 }
 
 fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Workspaces)> {
-    let raw: RawConfig = toml::from_str(text).map_err(|error| config_error(file, error))?;
+    let raw: RawConfig =
+        toml::from_str(text).map_err(|error| config_error(file, toml_error(text, &error)))?;
     match raw.version {
         Some(1) => {}
         None if raw.services.is_empty() => {}
@@ -136,15 +176,8 @@ fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Workspaces)> {
     }
     let mut workspaces = Workspaces::new();
     for (id, tool) in [("achan", raw.tools.achan), ("ajob", raw.tools.ajob)] {
-        match tool.and_then(|tool| tool.workspace) {
-            None => {}
-            Some(toml::Value::String(dir)) => {
-                workspaces.insert(id, dir);
-            }
-            Some(_) => {
-                let detail = format!("tools.{id}.workspace must be a string");
-                return Err(config_error(file, detail));
-            }
+        if let Some(value) = tool.and_then(|tool| tool.workspace) {
+            workspaces.insert(id, value);
         }
     }
     Ok((raw.services, workspaces))
@@ -156,7 +189,10 @@ pub(super) fn parse_config(
     suite_home: &Path,
     catalog: &Catalog,
 ) -> Result<Vec<Service>> {
-    let (declared, _) = settings(file, text)?;
+    let (declared, workspaces) = settings(file, text)?;
+    for (id, value) in workspaces {
+        workspace_text(file, id, value)?;
+    }
     let mut names = BTreeSet::new();
     let mut addresses = BTreeSet::new();
     let mut services = Vec::new();
@@ -348,6 +384,17 @@ binaries = ["asuite"]
         assert!(load_workspace(home.path(), "achan").unwrap().is_some());
         let error = load_workspace(home.path(), "ajob").unwrap_err().to_string();
         assert!(error.contains("tools.ajob.workspace must be"), "{error}");
+        // So is a value of the wrong type, in either direction.
+        for (valid, invalid) in [("achan", "ajob"), ("ajob", "achan")] {
+            let text = format!("{}[tools.{invalid}]\nworkspace = 1\n", table(valid));
+            fs::write(&file, text).unwrap();
+            let loaded = load_workspace(home.path(), valid).unwrap();
+            assert_eq!(loaded.as_deref(), Some(workspace));
+            let error = load_workspace(home.path(), invalid).unwrap_err();
+            let key = format!("tools.{invalid}.workspace must be a string");
+            assert!(error.to_string().contains(&key), "{error}");
+            assert!(load_config(home.path(), &catalog()).is_err());
+        }
         for invalid in [
             "[tools.achan]\nworkspace = 1",
             "[tools.achan]\nworkdir = 1",
@@ -356,6 +403,63 @@ binaries = ["asuite"]
             "[tools.other]",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ajob_workspace_must_not_be_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        fs::create_dir_all(root.join("real/jobs")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/jobs"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("parent")).unwrap();
+        for (path, linked) in [
+            ("link", true),
+            ("link/", true),
+            ("link/.", true),
+            ("real/jobs/", false),
+            ("parent/jobs", false),
+        ] {
+            let dir = format!("{}/{path}", root.to_str().unwrap());
+            for id in ["achan", "ajob"] {
+                let text = format!("[tools.{id}]\nworkspace = {dir:?}\n");
+                fs::write(root.join("config.toml"), text).unwrap();
+                match load_workspace(root, id) {
+                    Ok(loaded) => {
+                        assert!(!linked || id == "achan", "{id}: {path}");
+                        assert_eq!(loaded.as_deref(), Some(&*dir));
+                    }
+                    Err(error) => {
+                        assert!(linked && id == "ajob", "{id}: {path}: {error}");
+                        let error = error.to_string();
+                        assert!(
+                            error.contains("config.toml: tools.ajob.workspace is a symbolic link"),
+                            "{error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toml_errors_name_the_place_and_not_the_value() {
+        for (text, expected) in [
+            (
+                "version = 1\n[tools.ajob]\nworkdir = \"private\"",
+                "at line 3, column 1: unknown field `workdir`, expected `workspace`",
+            ),
+            (
+                "version = \"private, expected private\"",
+                "at line 1, column 11: invalid type, expected u32",
+            ),
+            ("[tools.ajob]\nworkspace = \"private", "at line 2, column "),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(
+                error.contains(expected) && !error.contains("private"),
+                "{error}"
+            );
         }
     }
 

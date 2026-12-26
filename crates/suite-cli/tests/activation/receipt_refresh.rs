@@ -132,6 +132,73 @@ fn an_alias_added_with_a_foreign_entry_survives_undo() {
     assert_eq!(kept, json!({"mcpServers":{"other":{"command":"keep"}}}));
 }
 
+fn refresh_second_jcode_entry(start: &str, original_name: Option<&str>) {
+    let f = super::pending_hold::pair();
+    let file = f.home.join(".jcode/mcp.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, start).unwrap();
+    sync(&f, &["--hosts", "jcode", "--tools", "achan", "--apply"]);
+    let first = fs::read_to_string(&file).unwrap();
+    let args = ["--hosts", "jcode", "--tools", "ajob"];
+    let apply = [&args[..], &["--apply"]].concat();
+    let workspace = |name: &str| {
+        let dir = f.home.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            f.store.home().join("config.toml"),
+            format!("[tools.ajob]\nworkspace = {}\n", json!(dir)),
+        )
+        .unwrap();
+    };
+    workspace("first");
+    sync(&f, &apply);
+    let target = Target {
+        host: "jcode".into(),
+        name: "ajob".into(),
+        file: file.clone(),
+    };
+    let path = receipt_path(&f.store.home().join("receipts"), &target).unwrap();
+    let stored = read_receipt(&path, &target).unwrap().1.unwrap();
+    let origin = stored.origin.unwrap();
+    assert_eq!(origin.container, original_name.is_some());
+    assert_eq!(origin.container_name.as_deref(), original_name);
+    assert_eq!(stored.before.decode().unwrap().unwrap(), first.as_bytes());
+
+    // The first registration is in the second receipt's before image, even
+    // when there was no container before either tool was registered.
+    workspace("second");
+    let live = fs::read_to_string(&file)
+        .unwrap()
+        .replace("\"servers\"", "\"mcpServers\"")
+        .replace("/first\"", "/second\"")
+        .replace("\"old\"", "\"new\"");
+    fs::write(&file, &live).unwrap();
+    assert_eq!(sync(&f, &apply)[0]["change"], "unchanged");
+    assert_eq!(fs::read_to_string(&file).unwrap(), live);
+    assert_eq!(
+        sync(&f, &[&args[..], &["--undo"]].concat())[0]["change"],
+        "removed"
+    );
+    let expected = first.replace("\"old\"", "\"new\"").replace(
+        "\"servers\"",
+        &json!(original_name.unwrap_or("mcpServers")).to_string(),
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), expected);
+}
+
+#[test]
+fn shared_jcode_refresh_keeps_the_live_name_when_suite_created_the_container() {
+    refresh_second_jcode_entry("{ \"style\": \"old\" }\r\n", None);
+}
+
+#[test]
+fn shared_jcode_refresh_restores_the_original_container_name() {
+    for key in ["servers", "mcpServers"] {
+        let start = format!("{{ \"style\": \"old\", \"{key}\": {{}} }}\r\n");
+        refresh_second_jcode_entry(&start, Some(key));
+    }
+}
+
 #[test]
 fn matching_apply_allows_immediate_undo_in_json() {
     apply_then_undo("claude", "mcpServers");

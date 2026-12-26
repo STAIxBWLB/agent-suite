@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- `asuite sync` previews the combined size of entries in each config file and reports leftover locks for ordinary tools. It leaves matching Jcode entries under `mcpServers` in place. A blocked sync now identifies the interrupted apply or the undo to run.
+- When the configured `achan` workspace is unavailable, `asuite doctor` asks you to correct the setting before syncing.
 - `asuite sync` protects interrupted operations across tools and hosts that share a config file. Preview, apply and undo identify the tool to settle first. When two operations stopped before writing, Suite names the one to cancel with `--undo`. If an entry remains registered, the command says when to repeat the undo. A host visited before another host finishes a shared file's interrupted operation may need a second sync. Undo can clear an old ajob shim registration, and a retry restores the exact bytes a previous version recorded for an indented Codex config.
 - After replacing MCP entries, `asuite sync --undo` restores the original Jcode container name and the original file when Kimi and Pi share `mcp.json`. If a Jcode file contains both `servers` and `mcpServers`, Suite refuses registration, replacement and their previews. Undo refuses only when Suite has a receipt for the entry. Keep the entries in one object, remove the other and rerun the command. Without a Suite receipt, `asuite sync --undo` reports `no-receipt` and succeeds without reading the file.
 - Undo restores Codex table indentation split by Suite 0.1.46 when it can verify the original bytes. It keeps comments added to the server table header and refuses inconsistent file origins in receipts before writing.

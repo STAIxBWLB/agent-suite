@@ -1,10 +1,8 @@
 //! What the receipt of an entry says about the live file.
 
-use super::{
-    Change, Codec, Plan, Preview, Recovery, at_result, edit_config, find_receipt, pending, recovery,
-};
+use super::{Change, Codec, Plan, Recovery, at_result, edit_config, pending, recovery};
 use crate::{
-    Result, fs_safe,
+    Result,
     receipt::{Image, Operation, Pending, Receipt, Target},
     refuse,
 };
@@ -119,41 +117,4 @@ fn same_result(target: &Target, next: &Image, recorded: &Image) -> Result<bool> 
             parse(&left)? == parse(&right)?
         }
     })
-}
-
-pub fn preview_owned(plan: &Plan, directory: &Path) -> Result<()> {
-    Preview::default().owned(plan, directory)
-}
-
-impl Preview {
-    pub fn owned(&mut self, plan: &Plan, directory: &Path) -> Result<()> {
-        fs_safe::check_config_lock(&plan.target.file)?;
-        self.check(plan, directory, true)
-    }
-
-    pub fn ordinary(&mut self, plan: &Plan, directory: &Path) -> Result<()> {
-        self.check(plan, directory, false)
-    }
-
-    fn check(&mut self, plan: &Plan, directory: &Path, owned: bool) -> Result<()> {
-        let (path, _, receipt) = find_receipt(directory, &plan.target, &plan.legacy_paths)?;
-        pending::check_apply(
-            plan,
-            directory,
-            &plan.before,
-            plan.change,
-            receipt.as_ref(),
-            &self.settled,
-        )?;
-        let Some(receipt) = receipt else {
-            return Ok(());
-        };
-        if let Some(pending) = &receipt.pending {
-            resume(plan, &path, &receipt, pending, &plan.before, &plan.after)?;
-            self.settled.push(receipt.target);
-        } else if owned && !nothing_to_apply(plan, &receipt, plan.change) {
-            assert_entry_unchanged(&plan.target, &receipt, &plan.before)?;
-        }
-        Ok(())
-    }
 }

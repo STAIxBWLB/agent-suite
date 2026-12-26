@@ -16,7 +16,7 @@ use suite_hosts::{
 #[path = "pending_hold/competition.rs"]
 mod competition;
 
-fn pair() -> Fixture {
+pub(super) fn pair() -> Fixture {
     let f = installed();
     ACHAN.install_into(&f);
     f
@@ -174,7 +174,8 @@ fn unselected_workspace_tool_holds_the_file() {
     let f = pair();
     pending_apply(&f, "ajob");
     let actions = blocked(&f, "claude", "achan");
-    assert!(reason(find(&actions, "claude", "achan")).contains("ajob"));
+    let advice = reason(find(&actions, "claude", "achan"));
+    assert!(advice.contains("interrupted apply of ajob"), "{advice}");
     apply(&f, "ajob");
     apply(&f, "achan");
 }
@@ -221,8 +222,14 @@ fn serverless_release_still_holds_a_pending_undo() {
     f.stage("ajob", "0.1.0", "exit 0", None);
     f.checked(&["install", "ajob", "--version", "0.1.0", "--json"]);
     let actions = blocked(&f, "claude", "achan,ajob");
-    assert!(reason(find(&actions, "claude", "achan")).contains("ajob"));
-    sync(&f, &["--hosts", "claude", "--tools", "ajob", "--undo"]);
+    let advice = reason(find(&actions, "claude", "achan"));
+    let undo = ["--hosts", "claude", "--tools", "ajob", "--undo"];
+    assert!(
+        advice.contains(&format!("asuite sync {}", undo.join(" "))),
+        "{advice}"
+    );
+    sync(&f, &undo);
+    assert!(!path(&f, &claude(&f, "ajob")).exists());
     apply(&f, "achan");
 }
 

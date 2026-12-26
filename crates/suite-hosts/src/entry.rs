@@ -14,10 +14,12 @@ use std::path::{Path, PathBuf};
 mod origin;
 mod owned;
 mod pending;
+mod preview;
 mod scan;
-pub use owned::preview_owned;
-use owned::{nothing_to_apply, restore_owned, resume};
-pub use pending::{Launcher, Preview, recorded_launcher, shell_quote};
+use owned::restore_owned;
+pub use pending::{Launcher, recorded_launcher, shell_quote};
+pub use preview::Preview;
+use preview::Step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -251,6 +253,13 @@ fn plan_images(target: &Target, before: &Image, entry: Option<&Value>) -> Result
     edit_config(target, || {
         let codec = Codec::new(target, false);
         let current = codec.read(before)?;
+        // The codec already validated the container and its accepted aliases.
+        // A matching entry needs no rename, regardless of JSON formatting.
+        if current.as_ref() == entry
+            && matches!(&codec, Codec::Json(json) if !json.aliases.is_empty())
+        {
+            return Ok((before.clone(), Change::Unchanged));
+        }
         let after = if entry.is_none() && current.is_none() {
             before.clone()
         } else {
@@ -283,46 +292,7 @@ pub fn plan_entry(
     entry: Option<Value>,
     owner: Option<&str>,
 ) -> Result<Plan> {
-    let target = target(paths, host, name)?;
-    if let Some(refusal) = &paths.suite_receipt_refusal {
-        return Err(refuse(refusal.code, &target.file, &refusal.reason));
-    }
-    if owner.is_some_and(|owner| !receipt::valid_name(owner))
-        || entry.as_ref().is_some_and(|entry| !entry.is_object())
-    {
-        return Err(refuse(
-            "invalid-entry",
-            &target.file,
-            "provide a valid owner and an entry object",
-        ));
-    }
-    if serde_json::to_vec(&entry)?.len() > CONFIG_LIMIT {
-        return Err(refuse("size-limit", &target.file, "entry exceeds 8 MiB"));
-    }
-    assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
-    host_guard(
-        &target,
-        entry.as_ref(),
-        paths
-            .refusals
-            .iter()
-            .filter(|item| item.host == host && item.code == "opencode-config-route")
-            .map(|item| item.variable.clone()),
-    )?;
-    let before = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
-    let (after, change) = plan_images(&target, &before, entry.as_ref())?;
-    let intent = receipt::digest(&(&target.host, &target.file, &target.name, &entry))?;
-    Ok(Plan {
-        target,
-        change,
-        owner: owner.map(str::to_owned),
-        entry,
-        before,
-        after,
-        intent,
-        legacy_paths: paths.legacy_paths.get(host).cloned().unwrap_or_default(),
-        suite_receipts: paths.suite_receipts.clone(),
-    })
+    Preview::default().plan(paths, host, name, entry, owner)
 }
 
 /// Whether the file is still where an interrupted operation left it, so
@@ -421,65 +391,25 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         )?;
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
         let (after, change) = plan_images(target, &current, plan.entry.as_ref())?;
-        let (path, image, previous) = find_receipt(directory, target, &plan.legacy_paths)?;
-        pending::check_apply(plan, directory, &current, change, previous.as_ref(), &[])?;
-        if let Some(previous) = &previous
-            && let Some(pending) = &previous.pending
-        {
-            let (backup, done) = resume(plan, &path, previous, pending, &current, &after)?;
-            if !done {
-                fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &previous.after)?;
+        let (path, image, step) = preview::prepare(plan, directory, &current, after, change, &[])?;
+        let (previous, mut completed) = match step {
+            Step::Unchanged => return Ok(outcome(target, path, change, None)),
+            Step::Resume {
+                stored,
+                backup,
+                done,
+            } => {
+                if !done {
+                    fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &stored.after)?;
+                }
+                receipt::write_receipt(&path, &image, Some(&stored))?;
+                remove_recovery(backup)?;
+                return Ok(outcome(target, path, change, None));
             }
-            let mut completed = previous.clone();
-            completed.pending = None;
-            receipt::write_receipt(&path, &image, Some(&completed))?;
-            remove_recovery(backup)?;
-            return Ok(outcome(target, path, change, None));
-        }
-        if previous.as_ref().is_some_and(|previous| {
-            previous.intent == plan.intent && nothing_to_apply(plan, previous, change)
-        }) {
-            return Ok(outcome(target, path, change, None));
-        }
-        if current != plan.before || after != plan.after {
-            return Err(refuse(
-                "changed-since-preview",
-                &target.file,
-                "configuration changed since preview; generate a fresh plan",
-            ));
-        }
-        let legacy = if previous.is_none() {
-            receipt_legacy::find(directory, target, &plan.legacy_paths)?
-        } else {
-            None
-        };
-        if change == Change::Unchanged
-            && legacy.is_none()
-            && previous
-                .as_ref()
-                .is_none_or(|receipt| receipt.owner == plan.owner)
-        {
-            return Ok(outcome(target, path, change, None));
-        }
-        let baseline = if let Some(previous) = &previous {
-            restore_owned(target, previous, &current)?
-        } else if let Some(legacy) = &legacy {
-            legacy_baseline(target, legacy, &current)?
-        } else {
-            current.clone()
-        };
-        let origin = origin::first(plan, directory, previous.as_ref(), &baseline)?;
-        let mut completed = Receipt {
-            version: 1,
-            target: previous
-                .as_ref()
-                .map_or_else(|| target.clone(), |receipt| receipt.target.clone()),
-            owner: plan.owner.clone(),
-            intent: plan.intent.clone(),
-            before: baseline,
-            after,
-            origin,
-            pending: None,
+            Step::Register {
+                previous,
+                completed,
+            } => (previous, completed),
         };
         if change == Change::Unchanged {
             receipt::write_receipt(&path, &image, Some(&completed))?;

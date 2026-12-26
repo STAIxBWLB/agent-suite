@@ -4,10 +4,7 @@ use std::path::{Path, PathBuf};
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
     Refusal,
-    entry::{
-        Change, Preview, apply_entry, inspect_entry, pending_written, plan_entry,
-        read_entry_receipt,
-    },
+    entry::{Change, Preview, apply_entry, inspect_entry, pending_written, read_entry_receipt},
     paths::{Environment, HostPaths},
     receipt::{Receipt, Target},
 };
@@ -165,7 +162,7 @@ impl Registration {
             &self.mcp,
             options.workspace.as_deref(),
         );
-        let plan = match plan_entry(paths, host, server, Some(entry), Some(OWNER)) {
+        let plan = match preview.plan(paths, host, server, Some(entry), Some(OWNER)) {
             Ok(plan) => plan,
             // An inline table cannot be edited, but it can hold an entry that
             // Suite would leave alone anyway.
@@ -200,12 +197,7 @@ impl Registration {
         action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change
         } else {
-            if workspace {
-                preview.owned(&plan, directory)?;
-            } else {
-                preview.ordinary(&plan, directory)?;
-            }
-            plan.change
+            preview.accept(plan, directory)?
         })?;
         Ok(action)
     }

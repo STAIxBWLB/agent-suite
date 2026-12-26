@@ -1,6 +1,6 @@
 //! What the receipt of an entry says about the live file.
 
-use super::{Change, Codec, Plan, Recovery, at_result, edit_config, pending, recovery};
+use super::{Codec, Plan, Recovery, at_result, edit_config, pending, recovery};
 use crate::{
     Result,
     receipt::{Image, Operation, Pending, Receipt, Target},
@@ -47,10 +47,46 @@ pub(super) fn restore_owned(target: &Target, receipt: &Receipt, current: &Image)
     })
 }
 
-/// Whether applying the plan needs no write and no new receipt because the file
-/// holds the entry and the receipt has the same owner.
-pub(super) fn nothing_to_apply(plan: &Plan, receipt: &Receipt, change: Change) -> bool {
-    change == Change::Unchanged && receipt.owner == plan.owner
+/// The live entry already matches the plan. Only settle a Suite registration
+/// whose last recorded entry differs, even if its intent is still the same.
+pub(super) fn refresh_owned(
+    plan: &Plan,
+    stored: &Receipt,
+    current: &Image,
+) -> Result<Option<Receipt>> {
+    if stored.owner.as_deref() != Some("asuite")
+        || plan.entry.is_none()
+        || stored.after.bytes == current.bytes
+    {
+        return Ok(None);
+    }
+    edit_config(&plan.target, || {
+        let codec = Codec::new(&plan.target, false);
+        if codec.read(&stored.after)? == plan.entry {
+            return Ok(None);
+        }
+        // Immediate undo restores before wholesale. Rebuild it from the live
+        // file so that it includes edits to everything except our entry.
+        let origin = stored.origin.as_ref();
+        let before = match codec {
+            Codec::Json(json) => json.restore(&stored.before, current, current, true, origin)?,
+            // The recorded after differs from current, so TOML restores only
+            // this entry and can still recognize the newline it originally added.
+            Codec::Toml(toml) => {
+                toml.restore(&stored.before, &stored.after, current, origin, None)?
+            }
+        };
+        Ok(Some(Receipt {
+            version: stored.version,
+            target: stored.target.clone(),
+            owner: stored.owner.clone(),
+            intent: plan.intent.clone(),
+            before,
+            after: current.clone(),
+            origin: stored.origin.clone(),
+            pending: None,
+        }))
+    })
 }
 
 /// Check that `plan` can complete the interrupted operation of `receipt`.

@@ -115,8 +115,10 @@ fn ajob_preview_agrees_with_apply_on_an_edited_entry() {
     };
     setting("first");
     sync(&f, &named);
+    // Include a second receipt that must stay untouched.
+    sync(&f, &["--hosts", "codex", "--tools", "ajob", "--apply"]);
     let installed = fs::read(&file).unwrap();
-    // The entry already has the new workspace, so there is nothing to write.
+    // The entry already has the new workspace. Only its receipt needs it.
     setting("second");
     let edited = String::from_utf8(installed.clone()).unwrap();
     let edited = edited.replace("/first\"", "/second\"");
@@ -124,14 +126,33 @@ fn ajob_preview_agrees_with_apply_on_an_edited_entry() {
     fs::write(&file, &edited).unwrap();
     let before = snapshot(&f);
     let preview = sync(&f, &CLAUDE);
+    assert_eq!(snapshot(&f), before);
     assert_eq!(find(&preview, "claude", "ajob")["change"], "unchanged");
     assert_eq!(sync(&f, &named), preview);
-    assert_eq!(snapshot(&f), before);
+    let [hosts, mut receipts] = before;
+    let [after, mut updated] = snapshot(&f);
+    assert_eq!(after, hosts);
+    let target = Target {
+        host: "claude".into(),
+        file: file.clone(),
+        name: "ajob".into(),
+    };
+    let path = receipt::receipt_path(&f.store.home().join("receipts"), &target).unwrap();
+    let key = PathBuf::from(path.file_name().unwrap());
+    assert_ne!(
+        receipts.remove(&key).unwrap().1,
+        updated.remove(&key).unwrap().1
+    );
+    assert_eq!(updated, receipts);
 
-    // An apply that stopped between the journal and the host file.
+    // Start a fresh registration to interrupt between journal and host file.
+    sync(&f, &[&CLAUDE[..], &["--undo"]].concat());
     setting("first");
+    sync(&f, &named);
+    assert_eq!(fs::read(&file).unwrap(), installed);
     interrupt_apply(&f, &original);
     // The file is neither the start nor the result.
+    fs::write(&file, &edited).unwrap();
     assert_refused(&f, "pending-operation");
     // Another setting is not the interrupted command.
     fs::write(&file, &original).unwrap();

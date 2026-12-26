@@ -263,12 +263,20 @@ impl Codec<'_> {
         if present != previous && present != expected {
             return Err("managed entry changed".into());
         }
+        // The before image can contain a container created by another Suite
+        // entry. Only the origin tells us whether it predates the first one.
+        let had_container = origin.map_or(original_key.is_some(), |origin| origin.container);
+        let key = if owned_only && !self.prefer_canonical && !had_container {
+            installed_key
+        } else {
+            original_key
+        };
         let restored = self.edit(
             current,
             previous.as_ref(),
             Put {
-                key: original_key,
-                keep_empty: origin.map_or(original_key.is_some(), |origin| origin.container),
+                key,
+                keep_empty: had_container,
                 raw: original
                     .owned()
                     .map(|member| &original.text[member.value.clone()]),

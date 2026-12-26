@@ -102,17 +102,13 @@ fn preview_checks_an_ordinary_tools_lock_without_creating_one() {
     assert_eq!(planned, applied);
 }
 
-#[test]
-fn preview_keeps_a_matching_owned_jcode_alias() {
+const JCODE: [&str; 4] = ["--hosts", "jcode", "--tools", "ajob"];
+
+fn jcode_with_new_workspace() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
     let f = installed();
     let file = f.home.join(".jcode/mcp.json");
     fs::create_dir(file.parent().unwrap()).unwrap();
-    let args = ["--hosts", "jcode", "--tools", "ajob"];
-    let write = [&args[..], &["--apply"]].concat();
-    sync(&f, &write);
-    let previous = fs::read_to_string(&file)
-        .unwrap()
-        .replace("\"servers\"", "\"mcpServers\"");
+    sync(&f, &[&JCODE[..], &["--apply"]].concat());
     let workspace = f.home.join("jobs");
     fs::create_dir(&workspace).unwrap();
     fs::write(
@@ -120,6 +116,12 @@ fn preview_keeps_a_matching_owned_jcode_alias() {
         format!("[tools.ajob]\nworkspace = {}\n", json!(workspace)),
     )
     .unwrap();
+    (f, file, workspace)
+}
+
+#[test]
+fn preview_keeps_a_matching_owned_jcode_alias() {
+    let (f, file, workspace) = jcode_with_new_workspace();
     // A person has already made the desired edit, using the accepted alias.
     let matching = format!(
         " {{ \"mcpServers\": {{ \"ajob\": {{\"shared\":false,\"args\":[\"mcp\",\"--workspace\",{}],\"command\":{}}}, \"keep\": {{}} }} }}\n",
@@ -127,23 +129,48 @@ fn preview_keeps_a_matching_owned_jcode_alias() {
         json!(f.store.home().join("bin/ajob"))
     );
     fs::write(&file, &matching).unwrap();
-    let planned = preview(&f, &args);
+    let planned = preview(&f, &JCODE);
     assert_eq!(
         find(&planned, "jcode", "ajob")["change"],
         "unchanged",
         "{planned}"
     );
-    assert_eq!(sync(&f, &write), planned);
+    assert_eq!(sync(&f, &[&JCODE[..], &["--apply"]].concat()), planned);
     assert_eq!(fs::read_to_string(&file).unwrap(), matching);
-    // A genuinely different registered entry still needs a replacement.
+    // Reverting just the entry now disagrees with both the receipt and the plan.
+    let old = matching.replace(&format!(",\"--workspace\",{}", json!(workspace)), "");
+    assert_ne!(old, matching);
+    fs::write(&file, old).unwrap();
+    let before = super::workspace_advice::snapshot(&f);
+    let planned = preview(&f, &JCODE);
+    assert_eq!(
+        find(&planned, "jcode", "ajob")["code"],
+        "managed-entry-changed"
+    );
+    for mode in ["--apply", "--undo"] {
+        let actions = refused(&f, &[&JCODE[..], &[mode]].concat());
+        assert_eq!(
+            find(&actions, "jcode", "ajob")["code"],
+            "managed-entry-changed"
+        );
+        assert_eq!(super::workspace_advice::snapshot(&f), before);
+    }
+}
+
+#[test]
+fn preview_replaces_a_registered_jcode_alias_when_the_workspace_changes() {
+    let (f, file, workspace) = jcode_with_new_workspace();
+    let previous = fs::read_to_string(&file)
+        .unwrap()
+        .replace("\"servers\"", "\"mcpServers\"");
     fs::write(&file, previous).unwrap();
-    let replacement = preview(&f, &args);
+    let replacement = preview(&f, &JCODE);
     assert_eq!(
         find(&replacement, "jcode", "ajob")["change"],
         "replace",
         "{replacement}"
     );
-    assert_eq!(sync(&f, &write), replacement);
+    assert_eq!(sync(&f, &[&JCODE[..], &["--apply"]].concat()), replacement);
     let current: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(
         current["servers"]["ajob"]["args"],

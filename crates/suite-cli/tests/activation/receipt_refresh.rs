@@ -199,6 +199,117 @@ fn shared_jcode_refresh_restores_the_original_container_name() {
     }
 }
 
+/// Register one at a time so the second receipt's before image contains
+/// the first tool. Only rename the live container, with no intervening apply.
+fn renamed_jcode_pair(start: Option<&str>) -> (Fixture, Target, String) {
+    let f = super::pending_hold::pair();
+    let file = f.home.join(".jcode/mcp.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    if let Some(start) = start {
+        fs::write(&file, start).unwrap();
+    }
+    let register = |id: &str| {
+        let added = sync(&f, &["--hosts", "jcode", "--tools", id, "--apply"]);
+        assert_eq!(find(&added, "jcode", id)["change"], "add");
+    };
+    register("achan");
+    let first = fs::read_to_string(&file).unwrap();
+    register("ajob");
+    let both = fs::read_to_string(&file).unwrap();
+    let live = both.replace("\"servers\"", "\"mcpServers\"");
+    assert_ne!(live, both);
+    fs::write(&file, live).unwrap();
+    (
+        f,
+        Target {
+            host: "jcode".into(),
+            name: "ajob".into(),
+            file,
+        },
+        first,
+    )
+}
+
+fn remove_jcode(f: &Fixture, tool: &str) {
+    let removed = sync(f, &["--hosts", "jcode", "--tools", tool, "--undo"]);
+    assert_eq!(find(&removed, "jcode", tool)["change"], "removed");
+}
+
+#[test]
+fn ordinary_jcode_undo_keeps_the_live_alias_until_the_last_entry() {
+    for start in [Some("{ \"style\" : \"keep\" }\r\n"), None] {
+        let (f, target, first) = renamed_jcode_pair(start);
+        remove_jcode(&f, "ajob");
+        let expected = first.replace("\"servers\"", "\"mcpServers\"");
+        assert_eq!(fs::read_to_string(&target.file).unwrap(), expected);
+        remove_jcode(&f, "achan");
+        if let Some(start) = start {
+            assert_eq!(fs::read_to_string(&target.file).unwrap(), start);
+        } else {
+            assert!(!target.file.try_exists().unwrap());
+        }
+    }
+}
+
+#[test]
+fn ordinary_jcode_undo_restores_the_recorded_name() {
+    for key in ["servers", "mcpServers"] {
+        let start = format!("{{ \"{key}\": {{}} }}\r\n");
+        let (f, target, first) = renamed_jcode_pair(Some(&start));
+        remove_jcode(&f, "ajob");
+        let expected = first.replace("\"servers\"", &json!(key).to_string());
+        assert_eq!(fs::read_to_string(&target.file).unwrap(), expected);
+        remove_jcode(&f, "achan");
+        assert_eq!(fs::read_to_string(&target.file).unwrap(), start);
+    }
+}
+
+#[test]
+fn ordinary_jcode_undo_without_an_origin_uses_its_before_image() {
+    let (f, target, first) = renamed_jcode_pair(None);
+    let path = receipt_path(&f.store.home().join("receipts"), &target).unwrap();
+    let (image, stored) = read_receipt(&path, &target).unwrap();
+    let mut stored = stored.unwrap();
+    stored.origin = None;
+    suite_hosts::receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    remove_jcode(&f, "ajob");
+    assert_eq!(fs::read_to_string(target.file).unwrap(), first);
+}
+
+#[test]
+fn ordinary_jcode_undo_resumes_the_recorded_result() {
+    use suite_hosts::receipt::{Image, Operation, Pending, image_digest, write_receipt};
+    for key in ["servers", "mcpServers"] {
+        let (f, target, first) = renamed_jcode_pair(None);
+        let path = receipt_path(&f.store.home().join("receipts"), &target).unwrap();
+        let (image, stored) = read_receipt(&path, &target).unwrap();
+        let mut stored = stored.unwrap();
+        let live = fs::read(&target.file).unwrap();
+        let mode = stored.after.mode;
+        let digest = |bytes: &[u8]| image_digest(&Image::new(bytes, mode)).unwrap();
+        let undo = |result: &str| Pending {
+            kind: Operation::Undo,
+            start: digest(&live),
+            result: digest(result.as_bytes()),
+        };
+        // Neither candidate matches this result. Keep the journal and file.
+        stored.pending = Some(undo("{}"));
+        let journal = write_receipt(&path, &image, Some(&stored)).unwrap();
+        let before = snapshot(&f);
+        let actions = refused(&f, &["--hosts", "jcode", "--tools", "ajob", "--undo"]);
+        assert_eq!(find(&actions, "jcode", "ajob")["code"], "pending-operation");
+        assert_eq!(snapshot(&f), before);
+
+        // Older versions recorded servers. A new undo records the live name.
+        let expected = first.replace("\"servers\"", &json!(key).to_string());
+        stored.pending = Some(undo(&expected));
+        write_receipt(&path, &journal, Some(&stored)).unwrap();
+        remove_jcode(&f, "ajob");
+        assert_eq!(fs::read_to_string(target.file).unwrap(), expected);
+        assert!(!path.try_exists().unwrap());
+    }
+}
+
 #[test]
 fn matching_apply_allows_immediate_undo_in_json() {
     apply_then_undo("claude", "mcpServers");

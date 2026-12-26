@@ -425,7 +425,7 @@ fn object(text: &str, start: usize) -> Result<Object> {
     Ok(Object { close: at, members })
 }
 
-fn unique_keys(text: &str, range: Range<usize>) -> Result<()> {
+pub(crate) fn unique_keys(text: &str, range: Range<usize>) -> Result<()> {
     let data = text.as_bytes();
     let mut at = range.start;
     let mut scopes: Vec<Option<BTreeSet<String>>> = Vec::new();

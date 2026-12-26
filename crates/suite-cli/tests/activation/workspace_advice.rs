@@ -12,7 +12,7 @@ use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
 
 /// Leave the entries and receipts that Suite 0.1.45 wrote: its own shim with
 /// the tool name.
-fn register_shim(f: &Fixture) {
+pub(super) fn register_shim(f: &Fixture) {
     sync(f, &["--tools", "ajob", "--apply"]);
     let shim = json!(f.store.home().join("bin/asuite"));
     for (host, file) in [
@@ -52,7 +52,7 @@ fn interrupt_apply(f: &Fixture, original: &[u8]) {
     interrupt(f, "ajob", original, Operation::Apply);
 }
 
-fn interrupt(f: &Fixture, id: &str, original: &[u8], kind: Operation) {
+pub(super) fn interrupt(f: &Fixture, id: &str, original: &[u8], kind: Operation) {
     let target = Target {
         host: "claude".into(),
         file: f.home.join(".claude.json"),
@@ -77,7 +77,7 @@ fn interrupt(f: &Fixture, id: &str, original: &[u8], kind: Operation) {
 
 const CLAUDE: [&str; 4] = ["--hosts", "claude", "--tools", "ajob"];
 
-fn snapshot(f: &Fixture) -> [std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>; 2] {
+pub(super) fn snapshot(f: &Fixture) -> [std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>; 2] {
     [
         home_snapshot(&f.home),
         home_snapshot(&f.store.home().join("receipts")),

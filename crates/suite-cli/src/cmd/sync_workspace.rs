@@ -1,7 +1,10 @@
 //! Named sync of a tool with one workspace, which is the configured one or the
 //! host's launch directory.
 use super::{Action, Context, OWNER, Options, change_name, host_entry, suite_path_error};
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
     Refusal, console,
@@ -74,11 +77,25 @@ pub(super) fn console_file(
         }
         Ok(None) => {
             // Nothing is planned: either a file without a receipt, or no file.
-            action.file.as_ref()?.symlink_metadata().ok()?;
+            match action.file.as_ref()?.symlink_metadata() {
+                Ok(_) => {}
+                // The console cannot read a file there either.
+                Err(error) if !options.undo && error.kind() != ErrorKind::NotFound => {
+                    return Some(action.refused(&error));
+                }
+                Err(_) => return None,
+            }
+            let advice = if options.undo {
+                String::new()
+            } else {
+                format!(
+                    " Review it; to follow tools.{id}.workspace, delete the file and rerun the named sync."
+                )
+            };
             action.skipped(
                 "existing-console-workspace",
                 format!(
-                    "Suite preserved the existing {slot} console workspace file because it has no Suite receipt. Review it; to follow tools.{id}.workspace, delete the file and rerun the named sync."
+                    "Suite preserved the existing {slot} console workspace file because it has no Suite receipt.{advice}"
                 ),
             )
         }

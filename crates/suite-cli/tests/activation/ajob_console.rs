@@ -209,7 +209,10 @@ fn the_workspace_file_follows_the_setting() {
 fn a_workspace_file_without_a_receipt_is_kept() {
     let f = with_plugin();
     let directory = set(&f, "jobs");
-    fs::create_dir(console(&f).join("workspaces")).unwrap();
+    let root = console(&f).join("workspaces");
+    fs::create_dir(&root).unwrap();
+    // The console ignores a directory that a loose umask leaves writable.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     // Even the content that Suite would write is not adopted, or read.
     let content = format!("{}\n", json!({"api": 1, "workspace": directory}));
     fs::write(workspace(&f), &content).unwrap();
@@ -238,6 +241,17 @@ fn a_workspace_file_without_a_receipt_is_kept() {
             (workspace(&f), "skipped".into())
         ]
     );
+    // Nothing writes the file again after an undo, so nothing asks to delete it.
+    let actions = sync(&f, &UNDO);
+    let reason = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["change"] == "skipped")
+        .unwrap()["reason"]
+        .as_str()
+        .unwrap();
+    assert!(!reason.contains("delete"), "{reason}");
     mode(0o600);
     assert_eq!(fs::read_to_string(workspace(&f)).unwrap(), content);
 }
@@ -418,24 +432,127 @@ fn an_interrupted_registration_is_finished_or_undone() {
     }
 }
 
+fn repairs(f: &Fixture) -> Vec<(String, String)> {
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    let status = f.checked(&["status", "--json"]);
+    let read = |report: &Value| -> Vec<_> {
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| ["code", "repair"].map(|key| finding[key].as_str().unwrap().to_owned()))
+            .filter(|[code, _]| code.starts_with("console-"))
+            .map(|[code, repair]| (code, repair))
+            .collect()
+    };
+    assert_eq!(read(&doctor), read(&status));
+    read(&doctor)
+}
+
+/// However far an undo got, and whatever the setting and the active release are
+/// by then, the only advice is to finish it.
 #[test]
-fn the_repair_of_an_interrupted_undo_is_an_undo() {
-    for published in [true, false] {
+fn an_interrupted_undo_asks_for_nothing_but_an_undo() {
+    let undo = "asuite sync --hosts console --tools ajob --undo";
+    // The registration, then the workspace file: `None` before its journal.
+    for (registration_published, file_published, rollback) in [
+        (false, None, true),
+        (true, None, false),
+        (true, Some(false), true),
+        (true, Some(true), false),
+    ] {
         let f = with_plugin();
-        set(&f, "jobs");
+        set(&f, "first");
         sync(&f, &APPLY);
-        // The undo removes the registration, then stops at the workspace file.
-        let file = workspace(&f);
-        interrupt(&f, file.clone(), Operation::Undo, published);
-        let receipts = f.store.home().join("receipts");
-        let plugins = console(&f).join("plugins");
-        suite_hosts::console::undo_unshared(&plugins, &receipts, "ajob").unwrap();
-        let repair = skew(&f).unwrap()["repair"].as_str().unwrap().to_owned();
-        assert_eq!(repair, "asuite sync --hosts console --tools ajob --undo");
+        let pending = |state: &str| {
+            assert_eq!(
+                repairs(&f),
+                [("console-undo-pending".into(), undo.into())],
+                "{registration_published} {file_published:?} {state}"
+            );
+        };
+        interrupt(
+            &f,
+            registration(&f),
+            Operation::Undo,
+            registration_published,
+        );
+        if let Some(published) = file_published {
+            interrupt(&f, workspace(&f), Operation::Undo, published);
+        }
+        pending("as it was");
+        set(&f, "second");
+        pending("another setting");
+        if rollback {
+            assert!(f.run(&["rollback", "ajob"]).status.success());
+            pending("a release without a plugin");
+        } else {
+            unset(&f);
+            pending("no setting");
+        }
         sync(&f, &["--hosts", "console", "--tools", "ajob", "--undo"]);
-        assert!(!file.exists() && !registration(&f).exists());
-        assert_eq!(skew(&f), None);
+        assert!(!workspace(&f).exists() && !registration(&f).exists());
+        assert_eq!(repairs(&f), []);
     }
+}
+
+#[test]
+fn an_undo_that_cannot_remove_the_workspace_file_stays_pending() {
+    let f = with_plugin();
+    set(&f, "jobs");
+    sync(&f, &APPLY);
+    fs::write(workspace(&f), "{}\n").unwrap();
+    assert_eq!(
+        changes(&refused(&f, &UNDO)),
+        [
+            (registration(&f), "removed".into()),
+            (workspace(&f), "refused".into())
+        ]
+    );
+    assert_eq!(repairs(&f)[0].0, "console-undo-pending");
+    // The advice in the refusal: delete the file, then rerun.
+    fs::remove_file(workspace(&f)).unwrap();
+    sync(&f, &UNDO);
+    assert_eq!(repairs(&f), []);
+    assert_eq!(changes(&sync(&f, &UNDO)), []);
+}
+
+/// An apply that stopped between the two files, then a rollback.
+#[test]
+fn a_workspace_file_without_a_plugin_is_reported() {
+    let f = with_plugin();
+    set(&f, "jobs");
+    sync(&f, &APPLY);
+    let receipts = f.store.home().join("receipts");
+    let plugins = console(&f).join("plugins");
+    suite_hosts::console::undo_unshared(&plugins, &receipts, "ajob", || true).unwrap();
+    assert_eq!(repairs(&f), []);
+    assert!(f.run(&["rollback", "ajob"]).status.success());
+    let undo = "asuite sync --hosts console --tools ajob --undo";
+    assert_eq!(
+        repairs(&f),
+        [("console-workspace-skew".into(), undo.into())]
+    );
+    sync(&f, &["--hosts", "console", "--tools", "ajob", "--undo"]);
+    assert!(!workspace(&f).exists());
+    assert_eq!(repairs(&f), []);
+}
+
+/// Without a setting, a file that cannot be looked up is not a missing one.
+#[test]
+fn a_directory_that_cannot_be_searched_is_refused_without_a_setting() {
+    let f = with_plugin();
+    let root = console(&f).join("workspaces");
+    fs::create_dir(&root).unwrap();
+    let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o600);
+    let actions = refused(&f, &APPLY);
+    let registered = registration(&f).exists();
+    mode(0o700);
+    assert_eq!(changes(&actions), [(workspace(&f), "refused".into())]);
+    assert!(!registered);
+    sync(&f, &APPLY);
+    assert!(registration(&f).is_file());
 }
 
 #[test]

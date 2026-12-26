@@ -1298,17 +1298,19 @@ fn console_actions(
         }
         let mut action = Action::new("console", id);
         action.file = Some(root.join(format!("{name}.json")));
+        let mut removed = None;
         let result = if options.undo {
             console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))
                 .and_then(|owned| Ok(owned || console::pending_undo(&root, &directory, name)?))
                 .and_then(|owned| {
-                    if owned {
-                        let undo = if tool.uses_workspace() {
-                            console::undo_unshared
-                        } else {
-                            console::undo
-                        };
-                        undo(&root, &directory, name).map(Some)
+                    if owned && tool.uses_workspace() {
+                        console::undo_unshared(&root, &directory, name, || {
+                            removed = Some(workspace_file(id, name));
+                            !matches!(&removed, Some(Some(file)) if file.change == "refused")
+                        })
+                        .map(Some)
+                    } else if owned {
+                        console::undo(&root, &directory, name).map(Some)
                     } else {
                         Ok(None)
                     }
@@ -1378,7 +1380,8 @@ fn console_actions(
             Err(error) => actions.push(action.refused(error.as_ref())),
         }
         if options.undo && !refused && tool.uses_workspace() {
-            actions.extend(workspace_file(id, name));
+            // Without a registration, the file can still be there on its own.
+            actions.extend(removed.unwrap_or_else(|| workspace_file(id, name)));
         }
     }
     Ok(actions)

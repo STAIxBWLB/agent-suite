@@ -91,21 +91,20 @@ fn target(root: &Path, tool: &str) -> Result<Target> {
 }
 
 pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Path) -> Result<bool> {
+    // A slot with an interrupted undo is not refreshed implicitly: only
+    // `asuite sync --undo` finishes it, or an explicit apply plans over it.
+    Ok(!pending_undo(root, directory, tool)? && registered_by(root, directory, tool, package)?)
+}
+
+/// Whether the slot has an asuite receipt for a module of `package`, also while
+/// its undo is interrupted.
+pub fn registered_by(root: &Path, directory: &Path, tool: &str, package: &Path) -> Result<bool> {
     let target = target(root, tool)?;
     let path = receipt::receipt_path(directory, &target)?;
     let (_, stored) = receipt::read_receipt(&path, &target)?;
     let Some(stored) = stored.filter(|receipt| receipt.owner.as_deref() == Some(OWNER)) else {
         return Ok(false);
     };
-    // A slot with an interrupted undo is not refreshed implicitly: only
-    // `asuite sync --undo` finishes it, or an explicit apply plans over it.
-    if stored
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.kind == Operation::Undo)
-    {
-        return Ok(false);
-    }
     let manifest: serde_json::Value = serde_json::from_str(&stored.after.text("{}")?)?;
     Ok(manifest["module"]
         .as_str()
@@ -514,11 +513,22 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
     if receipt::read_receipt(&path, &target)?.1.is_none() {
         return Ok("unchanged");
     }
-    fs_safe::with_config_lock(&target.file, || undo_unshared(root, directory, tool))
+    fs_safe::with_config_lock(&target.file, || {
+        undo_unshared(root, directory, tool, || true)
+    })
 }
 
 /// [`undo`] for a file that only Suite writes, see [`apply_unshared`].
-pub fn undo_unshared(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
+///
+/// `dependents` runs once the file is undone and removes what belongs to the
+/// slot. The journal stays until it returns true, so that an undo that stops
+/// anywhere is still reported as one.
+pub fn undo_unshared(
+    root: &Path,
+    directory: &Path,
+    tool: &str,
+    dependents: impl FnOnce() -> bool,
+) -> Result<&'static str> {
     let target = target(root, tool)?;
     let path = receipt::receipt_path(directory, &target)?;
     let (image, Some(mut stored)) = receipt::read_receipt(&path, &target)? else {
@@ -541,7 +551,9 @@ pub fn undo_unshared(root: &Path, directory: &Path, tool: &str) -> Result<&'stat
     let mut interrupted_apply = false;
     if let Some(pending) = &stored.pending {
         if pending.kind == Operation::Undo && digest == pending.result {
-            receipt::write_receipt(&path, &image, None)?;
+            if dependents() {
+                receipt::write_receipt(&path, &image, None)?;
+            }
             return Ok(change);
         }
         if digest != pending.start && digest != pending.result {
@@ -565,6 +577,8 @@ pub fn undo_unshared(root: &Path, directory: &Path, tool: &str) -> Result<&'stat
     });
     let journal = receipt::write_receipt(&path, &image, Some(&stored))?;
     fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &stored.before)?;
-    receipt::write_receipt(&path, &journal, None)?;
+    if dependents() {
+        receipt::write_receipt(&path, &journal, None)?;
+    }
     Ok(change)
 }

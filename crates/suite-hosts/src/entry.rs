@@ -603,21 +603,15 @@ pub fn undo_entry(
     }
     let known = paths.legacy_paths.get(host).map_or(&[][..], Vec::as_slice);
     let (path, _, existing) = find_receipt(directory, &target, known)?;
-    if existing.is_none() {
-        let legacy = (owner.is_none() || host == "jcode")
-            && receipt_legacy::find(directory, &target, known)?.is_some();
-        if !legacy && host == "jcode" {
-            // Report ambiguous containers even if the first registration failed.
-            edit_config(&target, || inspect_entry(&target, None))?;
-        }
-        if owner.is_some() || !legacy {
-            return Ok(outcome(
-                &target,
-                path,
-                Change::Unchanged,
-                Some("no-receipt"),
-            ));
-        }
+    if existing.is_none()
+        && (owner.is_some() || receipt_legacy::find(directory, &target, known)?.is_none())
+    {
+        return Ok(outcome(
+            &target,
+            path,
+            Change::Unchanged,
+            Some("no-receipt"),
+        ));
     }
     if let Some(refusal) = &paths.suite_receipt_refusal {
         return Err(refuse(refusal.code, &target.file, &refusal.reason));

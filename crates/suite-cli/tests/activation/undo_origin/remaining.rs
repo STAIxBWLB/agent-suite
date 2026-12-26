@@ -25,7 +25,9 @@ fn reintroduce_alias(file: &Path) {
     fs::write(file, format!("{prefix},{FOREIGN_ALIAS}}}")).unwrap();
 }
 
-fn assert_jcode_refuses_both(hosts: &Hosts, tools: &str) {
+const OWNED_ACTIONS: &[&str] = &["preview", "--apply", "--undo"];
+
+fn assert_jcode_refuses_both(hosts: &Hosts, tools: &str, actions: &[&str]) {
     let file = hosts.f.home.join(".jcode/mcp.json");
     let receipts = hosts.f.store.home().join("receipts");
     let snapshot = || {
@@ -37,7 +39,7 @@ fn assert_jcode_refuses_both(hosts: &Hosts, tools: &str) {
         )
     };
     let before = snapshot();
-    for action in ["preview", "--apply", "--undo"] {
+    for &action in actions {
         let mut args = vec!["--hosts", "jcode", "--tools", tools];
         if tools == "amem" && action != "--undo" {
             args.push("--direct");
@@ -67,6 +69,23 @@ fn assert_jcode_refuses_both(hosts: &Hosts, tools: &str) {
     }
 }
 
+fn assert_jcode_no_receipt(hosts: &Hosts, tool: &str) {
+    let file = hosts.f.home.join(".jcode/mcp.json");
+    let receipts = hosts.f.store.home().join("receipts");
+    let snapshot = || {
+        receipts
+            .exists()
+            .then(|| super::super::home_snapshot(&receipts))
+    };
+    let before = fs::read(&file).unwrap();
+    let saved = snapshot();
+    let skipped = jcode(hosts, tool, "--undo");
+    assert_eq!(skipped[0]["change"], "unchanged", "{skipped}");
+    assert_eq!(skipped[0]["code"], "no-receipt", "{skipped}");
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert_eq!(snapshot(), saved);
+}
+
 #[test]
 fn undo_jcode_refuses_both_names_from_the_start() {
     let hosts = Hosts::new();
@@ -77,21 +96,31 @@ fn undo_jcode_refuses_both_names_from_the_start() {
         r#"{"servers":{},"mcpServers":{}}"#,
     ] {
         fs::write(&file, text).unwrap();
-        assert_jcode_refuses_both(&hosts, "achan");
+        assert_jcode_refuses_both(&hosts, "achan", &["preview", "--apply"]);
+        assert_jcode_no_receipt(&hosts, "achan");
     }
+}
+
+#[test]
+fn undo_jcode_skips_malformed_config_without_a_receipt() {
+    let hosts = Hosts::new();
+    let file = hosts.f.home.join(".jcode/mcp.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, r#"{"servers":"#).unwrap();
+    assert_jcode_no_receipt(&hosts, "achan");
 }
 
 fn check_jcode_receipts(hosts: &Hosts, tools: &str) {
     let paths = hosts.entry_receipts();
     assert_eq!(paths.len(), tools.split(',').count());
-    assert_jcode_refuses_both(hosts, tools);
+    assert_jcode_refuses_both(hosts, tools, OWNED_ACTIONS);
     for path in paths {
         let mut stored: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let origin = stored.origin.as_mut().unwrap();
         assert!(origin.container_name.take().is_some());
         fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
     }
-    assert_jcode_refuses_both(hosts, tools);
+    assert_jcode_refuses_both(hosts, tools, OWNED_ACTIONS);
 }
 
 #[test]
@@ -129,7 +158,7 @@ fn undo_jcode_refuses_both_names_before_cancelling_an_apply() {
         result: receipt::image_digest(&stored.after).unwrap(),
     });
     fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
-    assert_jcode_refuses_both(&hosts, "achan");
+    assert_jcode_refuses_both(&hosts, "achan", OWNED_ACTIONS);
 }
 
 // Adopt the MCP change from the tagged agent-mem receipt under Jcode's alias.
@@ -203,10 +232,7 @@ fn undo_jcode_legacy_without_a_suite_receipt_still_prefers_servers() {
         .replace("mcpServers", "servers");
     fs::write(&file, text).unwrap();
     reintroduce_alias(&file);
-    let before = fs::read(&file).unwrap();
-    let skipped = jcode(&hosts, "amem", "--undo");
-    assert_eq!(skipped[0]["code"], "no-receipt", "{skipped}");
-    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_jcode_no_receipt(&hosts, "amem");
     undo_entry(&paths, "jcode", "amem", &dir, None).unwrap();
     let text = fs::read_to_string(file).unwrap();
     assert!(text.contains(FOREIGN_ALIAS));

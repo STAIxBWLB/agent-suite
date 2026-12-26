@@ -4,7 +4,7 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
-- After replacing MCP entries, `asuite sync --undo` restores the original Jcode container name and the original file when Kimi and Pi share `mcp.json`. For Jcode files with both `servers` and `mcpServers`, Suite refuses registration, replacement and undo, including previews. Keep the entries in one object, remove the other and rerun the command. Legacy undo without a Suite receipt is unchanged.
+- After replacing MCP entries, `asuite sync --undo` restores the original Jcode container name and the original file when Kimi and Pi share `mcp.json`. If a Jcode file contains both `servers` and `mcpServers`, Suite refuses registration, replacement and their previews. Undo refuses only when Suite has a receipt for the entry. Keep the entries in one object, remove the other and rerun the command. Without a Suite receipt, `asuite sync --undo` reports `no-receipt` and succeeds without reading the file.
 - Undo restores Codex table indentation split by Suite 0.1.46 when it can verify the original bytes. It keeps comments added to the server table header and refuses inconsistent file origins in receipts before writing.
 
 ## 0.1.47

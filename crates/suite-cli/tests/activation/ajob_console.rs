@@ -233,7 +233,10 @@ fn a_workspace_file_without_a_receipt_is_kept() {
     );
     assert_eq!(
         changes(&sync(&f, &UNDO)),
-        [(registration(&f), "removed".into())]
+        [
+            (registration(&f), "removed".into()),
+            (workspace(&f), "skipped".into())
+        ]
     );
     mode(0o600);
     assert_eq!(fs::read_to_string(workspace(&f)).unwrap(), content);
@@ -262,6 +265,29 @@ fn a_directory_that_the_console_ignores_is_refused() {
     mode(0o775);
     let detail = skew(&f).unwrap()["detail"].as_str().unwrap().to_owned();
     assert!(detail.contains("0700"), "{detail}");
+    // The console reports the directory without a setting too.
+    unset(&f);
+    refused(&f, &APPLY);
+    assert!(workspace(&f).is_file());
+    // An undo needs no console that reads the directory.
+    sync(&f, &UNDO);
+    assert!(!workspace(&f).exists() && !registration(&f).exists());
+    // A file of someone else is kept, and no plugin is registered beside it.
+    fs::write(workspace(&f), "{}\n").unwrap();
+    refused(&f, &APPLY);
+    assert!(!registration(&f).exists());
+    assert_eq!(fs::read_to_string(workspace(&f)).unwrap(), "{}\n");
+}
+
+#[test]
+fn a_plugin_that_cannot_be_registered_gets_no_workspace_file() {
+    let f = with_plugin();
+    set(&f, "jobs");
+    fs::create_dir(console(&f).join("plugins")).unwrap();
+    fs::write(registration(&f), "{}\n").unwrap();
+    let before = home_snapshot(&console(&f));
+    f.run(&["sync", "--tools", "ajob", "--apply"]);
+    assert_eq!(home_snapshot(&console(&f)), before);
 }
 
 #[test]
@@ -301,12 +327,12 @@ fn an_edited_workspace_file_is_refused() {
     assert_workspace(&f, &directory);
 }
 
-/// Rewrites the receipt as an operation leaves it that stopped before or after
-/// it published `result`.
-fn interrupt(f: &Fixture, kind: Operation, published: bool) {
+/// Rewrites the receipt of `file` as an operation leaves it that stopped before
+/// or after it published `result`.
+fn interrupt(f: &Fixture, file: PathBuf, kind: Operation, published: bool) {
     let target = Target {
         host: "console".into(),
-        file: workspace(f),
+        file,
         name: "ajob".into(),
     };
     let path = receipt::receipt_path(&f.store.home().join("receipts"), &target).unwrap();
@@ -344,7 +370,7 @@ fn an_interrupted_workspace_write_is_finished_or_undone() {
                 } else {
                     Operation::Undo
                 };
-                interrupt(&f, kind, published);
+                interrupt(&f, workspace(&f), kind, published);
                 assert!(skew(&f).is_some());
                 if undo {
                     sync(&f, &UNDO);
@@ -363,6 +389,52 @@ fn an_interrupted_workspace_write_is_finished_or_undone() {
                 assert_eq!(skew(&f), None);
             }
         }
+    }
+}
+
+#[test]
+fn an_interrupted_registration_is_finished_or_undone() {
+    for kind in [Operation::Apply, Operation::Undo] {
+        for published in [true, false] {
+            for args in [&APPLY, &UNDO] {
+                let f = with_plugin();
+                let directory = set(&f, "jobs");
+                sync(&f, &APPLY);
+                interrupt(&f, registration(&f), kind.clone(), published);
+                // An interrupted undo is finished before the next apply.
+                if kind == Operation::Undo && args == &APPLY {
+                    sync(&f, &UNDO);
+                }
+                sync(&f, args);
+                if args == &APPLY {
+                    assert!(registration(&f).is_file());
+                    assert_workspace(&f, &directory);
+                } else {
+                    assert!(!workspace(&f).exists() && !registration(&f).exists());
+                }
+                assert_eq!(skew(&f), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_repair_of_an_interrupted_undo_is_an_undo() {
+    for published in [true, false] {
+        let f = with_plugin();
+        set(&f, "jobs");
+        sync(&f, &APPLY);
+        // The undo removes the registration, then stops at the workspace file.
+        let file = workspace(&f);
+        interrupt(&f, file.clone(), Operation::Undo, published);
+        let receipts = f.store.home().join("receipts");
+        let plugins = console(&f).join("plugins");
+        suite_hosts::console::undo_unshared(&plugins, &receipts, "ajob").unwrap();
+        let repair = skew(&f).unwrap()["repair"].as_str().unwrap().to_owned();
+        assert_eq!(repair, "asuite sync --hosts console --tools ajob --undo");
+        sync(&f, &["--hosts", "console", "--tools", "ajob", "--undo"]);
+        assert!(!file.exists() && !registration(&f).exists());
+        assert_eq!(skew(&f), None);
     }
 }
 

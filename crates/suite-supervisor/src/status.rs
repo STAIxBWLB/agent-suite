@@ -243,27 +243,19 @@ pub fn status(
         }
         let plugin = tool.plugin_for(manifest.as_ref());
         let console = current.as_ref().zip(plugin).and_then(|(version, plugin)| {
-            let slot = plugin
-                .tool
-                .as_deref()
-                .or_else(|| {
-                    tool.console_plugin
-                        .as_ref()
-                        .and_then(|plugin| plugin.tool.as_deref())
-                })
-                .unwrap_or(id);
             console_alignment(
                 store,
                 tool,
                 version,
-                slot,
+                tool.console_slot(Some(plugin)),
                 plugin,
                 &console_root,
                 &mut findings,
             )
         });
         if let Some(plugin) = plugin.filter(|_| current.is_some() && tool.uses_workspace()) {
-            findings.extend(console_workspace(store, id, plugin, &console_root));
+            let slot = tool.console_slot(Some(plugin));
+            findings.extend(console_workspace(store, id, slot, &console_root));
         }
         if let Some(version) = current
             .as_ref()
@@ -1025,15 +1017,16 @@ fn console_unprovided(
     plugins: &Path,
 ) -> Option<Finding> {
     let id = &tool.id;
+    let slot = tool.console_slot(None);
     let receipts = store.home().join("receipts");
-    console::owned_by_package(plugins, &receipts, id, &store.package_dir(id))
+    console::owned_by_package(plugins, &receipts, slot, &store.package_dir(id))
         .unwrap_or(false)
         .then(|| {
             finding(
                 "console-version-skew",
                 format!(
                     "{} is the console plugin of another version, and {id} {version} has none",
-                    plugins.join(format!("{id}.json")).display()
+                    plugins.join(format!("{slot}.json")).display()
                 ),
                 format!("asuite sync --hosts console --tools {id} --undo"),
             )
@@ -1042,21 +1035,27 @@ fn console_unprovided(
 
 /// The workspace file that Suite wrote for a console plugin follows the setting.
 /// An invalid setting has its own finding.
-fn console_workspace(
-    store: &Store,
-    id: &str,
-    plugin: &ConsolePlugin,
-    plugins: &Path,
-) -> Option<Finding> {
+fn console_workspace(store: &Store, id: &str, slot: &str, plugins: &Path) -> Option<Finding> {
     let setting = crate::service::load_workspace(store.home(), id).ok()?;
-    let slot = plugin.tool.as_deref().unwrap_or(id);
     let root = console::workspaces_root(plugins);
     let file = root.join(format!("{slot}.json"));
     let receipts = store.home().join("receipts");
-    let (detail, repair) = match console::workspace_skew(&root, &receipts, slot, setting.as_deref())
-    {
-        Ok(false) => return None,
-        Ok(true) => (
+    let skew = console::workspace_skew(&root, &receipts, slot, setting.as_deref());
+    // An undo removes the registration first. The interrupted removal of a file
+    // whose plugin stays registered followed the setting instead.
+    let registered = || {
+        console::owned_by_package(plugins, &receipts, slot, &store.package_dir(id)).unwrap_or(false)
+    };
+    let (detail, repair) = match skew {
+        Ok(None) => return None,
+        Ok(Some(Operation::Undo)) if !registered() => (
+            format!(
+                "an interrupted undo of the {id} console plugin left {}",
+                file.display()
+            ),
+            format!("asuite sync --hosts console --tools {id} --undo"),
+        ),
+        Ok(Some(_)) => (
             format!(
                 "{} does not match the tools.{id}.workspace setting",
                 file.display()

@@ -49,14 +49,20 @@ pub(super) fn console_file(
     let root = console::workspaces_root(plugins);
     let mut action = Action::new("console", id);
     action.file = Some(root.join(format!("{slot}.json")));
-    let result = console::plan_workspace(&root, receipts, slot, setting).and_then(|plan| {
-        let Some(plan) = plan else { return Ok(None) };
+    let result = (|| -> Result<_> {
+        // An undo leaves no plugin that needs the directory.
+        if !options.undo {
+            console::check_console_reads(&root)?;
+        }
+        let Some(plan) = console::plan_workspace(&root, receipts, slot, setting)? else {
+            return Ok(None);
+        };
         let change = plan.change;
         if options.apply || options.undo {
-            console::apply_workspace(plan)?;
+            console::apply_unshared(plan)?;
         }
         Ok(Some(change))
-    });
+    })();
     Some(match result {
         Ok(Some("remove")) if options.undo => {
             action.change = "removed".into();
@@ -68,9 +74,7 @@ pub(super) fn console_file(
         }
         Ok(None) => {
             // Nothing is planned: either a file without a receipt, or no file.
-            if options.undo || action.file.as_ref()?.symlink_metadata().is_err() {
-                return None;
-            }
+            action.file.as_ref()?.symlink_metadata().ok()?;
             action.skipped(
                 "existing-console-workspace",
                 format!(

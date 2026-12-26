@@ -1191,17 +1191,6 @@ fn plugin_metadata<'a>(
     Ok((tool, metadata))
 }
 
-fn slot<'a>(tool: &'a Tool, metadata: Option<&'a ConsolePlugin>) -> &'a str {
-    metadata
-        .and_then(|metadata| metadata.tool.as_deref())
-        .or_else(|| {
-            tool.console_plugin
-                .as_ref()
-                .and_then(|metadata| metadata.tool.as_deref())
-        })
-        .unwrap_or(&tool.id)
-}
-
 fn plugin(
     context: &Context,
     tool: &Tool,
@@ -1218,7 +1207,7 @@ fn plugin(
     })?;
     Ok(console::Plugin {
         api,
-        tool: slot(tool, Some(metadata)).into(),
+        tool: tool.console_slot(Some(metadata)).into(),
         sha256: file_digest(&module).map_err(|error| format!(
             "hash console module {} for {id} {version}: {error}; inspect its permissions or reinstall", module.display()
         ))?,
@@ -1233,6 +1222,16 @@ pub(super) fn package_path(
     relative: &Path,
 ) -> Result<PathBuf> {
     context.store.package_asset(tool, version, relative)
+}
+
+/// Only Suite registers the plugin of a workspace tool. Other tools' setups
+/// also write their slots, and share a lock file with Suite.
+fn apply_console(tool: &Tool, plan: console::Plan) -> Result<()> {
+    if tool.uses_workspace() {
+        console::apply_unshared(plan)
+    } else {
+        console::apply(plan)
+    }
 }
 
 fn console_actions(
@@ -1268,7 +1267,7 @@ fn console_actions(
         if let Some(metadata) = metadata {
             let priority = priority_of(tool, metadata);
             let best = priorities
-                .entry(slot(tool, Some(metadata)))
+                .entry(tool.console_slot(Some(metadata)))
                 .or_insert((priority, 0));
             if priority > best.0 {
                 *best = (priority, 1);
@@ -1278,15 +1277,17 @@ fn console_actions(
         }
     }
     for (&id, (tool, metadata)) in &providers {
-        let name = slot(tool, metadata.as_ref());
+        let name = tool.console_slot(metadata.as_ref());
         // Written before the registration and removed after it, so that no
         // registered plugin gets a workspace that is about to change. Only the
-        // package that gets the slot writes it.
+        // package that gets the slot writes it, once it can be registered.
         if !options.undo
             && tool.uses_workspace()
             && metadata
                 .as_ref()
-                .is_some_and(|metadata| priorities[name] == (priority_of(tool, metadata), 1))
+                .filter(|metadata| priorities[name] == (priority_of(tool, metadata), 1))
+                .and_then(|metadata| plugin(context, tool, &current[id], metadata).ok())
+                .is_some_and(|plugin| console::plan(&root, &directory, &plugin, true).is_ok())
             && let Some(action) = workspace_file(id, name)
         {
             let refused = action.change == "refused";
@@ -1302,7 +1303,12 @@ fn console_actions(
                 .and_then(|owned| Ok(owned || console::pending_undo(&root, &directory, name)?))
                 .and_then(|owned| {
                     if owned {
-                        console::undo(&root, &directory, name).map(Some)
+                        let undo = if tool.uses_workspace() {
+                            console::undo_unshared
+                        } else {
+                            console::undo
+                        };
+                        undo(&root, &directory, name).map(Some)
                     } else {
                         Ok(None)
                     }
@@ -1351,7 +1357,7 @@ fn console_actions(
                     })?;
                     let change = plan.change;
                     if options.apply {
-                        console::apply(plan)?;
+                        apply_console(tool, plan)?;
                     }
                     Ok(Some(change))
                 })
@@ -1401,7 +1407,7 @@ pub(super) fn refresh_console(
         let mut unprovided = false;
         let refresh = (|| -> Result<()> {
             let (tool, metadata) = plugin_metadata(context, id, version)?;
-            let name = slot(tool, metadata.as_ref());
+            let name = tool.console_slot(metadata.as_ref());
             file = root.join(format!("{name}.json"));
             // A foreign edit during the undo makes --undo refuse: name the
             // receipt and its before image instead.
@@ -1419,7 +1425,7 @@ pub(super) fn refresh_console(
                     return Ok(());
                 };
                 let plugin = plugin(context, tool, version, metadata)?;
-                console::apply(console::plan(&root, &directory, &plugin, false)?)?;
+                apply_console(tool, console::plan(&root, &directory, &plugin, false)?)?;
             }
             Ok(())
         })();

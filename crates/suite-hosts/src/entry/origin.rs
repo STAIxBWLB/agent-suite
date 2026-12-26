@@ -61,20 +61,27 @@ fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Or
     })
 }
 
+fn unreadable(directory: &Path, error: &std::io::Error) -> String {
+    format!(
+        "cannot list the receipts in {}: {error}; check its permissions",
+        directory.display()
+    )
+}
+
 /// Suite's receipts for other entries in the same file, in a stable order. The
 /// scan only finds their names; the lookup is the one their own commands use.
 /// An unreadable one is skipped here: the command for its own entry reports it.
-/// One without its entry in this file tells nothing about it: the file was
-/// replaced, or it is not the one that the entry of a legacy path moved to.
+/// One whose entry is not in this file as Suite left it tells nothing about it:
+/// the file was replaced, or the entry of a legacy path did not move here.
 fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec<Receipt>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(unreadable(directory, &error).into()),
     };
     let mut names = BTreeSet::new();
     for entry in entries {
-        let path = entry?.path();
+        let path = entry.map_err(|error| unreadable(directory, &error))?.path();
         if !path
             .file_name()
             .and_then(|name| name.to_str())
@@ -109,8 +116,7 @@ fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec
                 .2?;
             let codec = Codec::new(&target, false);
             let live = codec.read(baseline).ok()??;
-            let here = receipt.target.file == target.file
-                || Some(live) == codec.read(&receipt.after).ok()?;
+            let here = Some(live) == codec.read(&receipt.after).ok()?;
             (here && receipt.owner.as_deref() == Some("asuite")).then_some(receipt)
         })
         .collect())

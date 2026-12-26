@@ -50,7 +50,7 @@ impl Hosts {
         [".claude.json", ".codex/config.toml"].map(|file| self.f.home.join(file))
     }
 
-    fn start(&self, start: (Start, Start)) {
+    fn start(&self, start: (Option<&str>, Option<&str>)) {
         for (file, text) in self.files().iter().zip([start.0, start.1]) {
             match text {
                 Some(text) => {
@@ -63,13 +63,19 @@ impl Hosts {
         }
     }
 
-    /// Point both tools at the workspace of this round and register them.
+    /// Round 0 registers both tools without a workspace. Every later round
+    /// replaces both with a workspace of its own.
     fn apply(&self, round: usize) {
         let root = self.f.home.join(format!("workspace-{round}"));
         fs::create_dir_all(&root).unwrap();
-        let tables = ["achan", "ajob"]
-            .map(|id| format!("[tools.{id}]\nworkspace = {}\n", json!(root)))
-            .concat();
+        let (tables, change) = if round == 0 {
+            (String::new(), "add")
+        } else {
+            let tables = ["achan", "ajob"]
+                .map(|id| format!("[tools.{id}]\nworkspace = {}\n", json!(root)))
+                .concat();
+            (tables, "replace")
+        };
         fs::write(self.f.store.home().join("config.toml"), tables).unwrap();
         let actions = sync(&self.f, &["--tools", "achan,ajob", "--apply"]);
         assert_eq!(actions.as_array().unwrap().len(), 4, "{actions}");
@@ -78,7 +84,7 @@ impl Hosts {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|action| action["change"] != "unchanged"),
+                .all(|action| action["change"] == change),
             "{actions}"
         );
     }
@@ -221,26 +227,41 @@ fn receipts_of_released_versions_load_and_undo_as_before() {
     );
 }
 
-/// The receipt of `achan` stays when the file it was registered in is replaced.
+/// The receipt of `achan` stays when the file it was registered in is replaced,
+/// also by one with another entry of that name, which its owner removes later.
 #[test]
 fn a_receipt_without_its_entry_does_not_tell_the_origin() {
-    let hosts = Hosts::new();
-    hosts.start((None, None));
-    hosts.apply(0);
-    hosts.undo(&["ajob"]);
-    let start = ["{ \"mcpServers\": {} }\n", "[mcp_servers] # keep\n"];
-    hosts.start((Some(start[0]), Some(start[1])));
-    sync(&hosts.f, &["--tools", "ajob", "--apply"]);
+    let foreign = [
+        "\"achan\": {\"command\": \"other\"}",
+        "achan = {command = \"other\"}\n",
+    ];
     let later = [" ", "# later\n"];
-    for (file, later) in hosts.files().iter().zip(later) {
-        let text = fs::read_to_string(file).unwrap();
-        fs::write(file, text + later).unwrap();
+    for foreign in [["", ""], foreign] {
+        let hosts = Hosts::new();
+        hosts.start((None, None));
+        hosts.apply(0);
+        hosts.undo(&["ajob"]);
+        let claude = format!("{{ \"mcpServers\": {{{}}} }}\n", foreign[0]);
+        let codex = format!("[mcp_servers] # keep\n{}", foreign[1]);
+        hosts.start((Some(&claude), Some(&codex)));
+        sync(&hosts.f, &["--tools", "ajob", "--apply"]);
+        for (index, file) in hosts.files().iter().enumerate() {
+            let mut text = fs::read_to_string(file).unwrap();
+            if !foreign[index].is_empty() {
+                let entry = [format!("{},", foreign[index]), foreign[index].to_owned()]
+                    .into_iter()
+                    .find(|entry| text.contains(entry))
+                    .unwrap();
+                text = text.replacen(&entry, "", 1);
+            }
+            fs::write(file, text + later[index]).unwrap();
+        }
+        hosts.undo(&["ajob"]);
+        let [claude, codex] = hosts.contents().map(Option::unwrap);
+        let value: Value = serde_json::from_str(&claude).unwrap();
+        assert_eq!(value, json!({"mcpServers": {}}));
+        assert_eq!(codex, "[mcp_servers] # keep\n# later\n");
     }
-    hosts.undo(&["ajob"]);
-    assert_eq!(
-        hosts.contents(),
-        [0, 1].map(|index| Some(start[index].to_owned() + later[index]))
-    );
 }
 
 /// The older receipt of the second tool has the first one in its before image,
@@ -304,8 +325,8 @@ fn a_copied_receipt_does_not_tell_the_origin() {
 
     let start = STARTS[2];
     hosts.start(start);
+    hosts.apply(0);
     hosts.apply(1);
-    hosts.apply(2);
     hosts.undo(&["achan", "ajob"]);
     hosts.assert_start(start, "copied receipt");
 }

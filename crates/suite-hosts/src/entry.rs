@@ -11,6 +11,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod owned;
+pub use owned::preview_owned;
+use owned::{already_applied, restore_owned};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Change {
@@ -439,8 +443,7 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         }
         if previous
             .as_ref()
-            .is_some_and(|previous| previous.intent == plan.intent && previous.owner == plan.owner)
-            && change == Change::Unchanged
+            .is_some_and(|previous| already_applied(plan, previous, change))
         {
             return Ok(outcome(target, path, change, None));
         }
@@ -590,28 +593,6 @@ fn remove_recovery(backup: (PathBuf, Image, Option<Receipt>)) -> Result<()> {
         receipt::write_receipt(&backup.0, &backup.1, None)?;
     }
     Ok(())
-}
-
-fn restore_owned(target: &Target, receipt: &Receipt, current: &Image) -> Result<Image> {
-    edit_config(target, || {
-        let codec = Codec::new(target, false);
-        if codec.read(current)? != codec.read(&receipt.after)? {
-            return Err(refuse(
-                "managed-entry-changed",
-                &target.file,
-                "managed entry changed since installation; compare the named config with the receipt and reconcile the entry before retrying",
-            ));
-        }
-        let next = if current.bytes == receipt.after.bytes {
-            receipt.before.clone()
-        } else {
-            codec.restore(&receipt.before, &receipt.after, current, false)?
-        };
-        Ok(Image {
-            mode: current.mode,
-            ..next
-        })
-    })
 }
 
 pub fn undo_entry(

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
     Refusal,
-    entry::{Change, apply_entry, inspect_entry, plan_entry, read_entry_receipt},
+    entry::{Change, apply_entry, inspect_entry, plan_entry, preview_owned, read_entry_receipt},
     paths::{Environment, HostPaths},
     receipt::{Receipt, Target},
 };
@@ -142,6 +142,9 @@ impl Registration {
         action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change
         } else {
+            if let Some(receipt) = &receipt {
+                preview_owned(&plan, receipt)?;
+            }
             plan.change
         })?;
         Ok(action)

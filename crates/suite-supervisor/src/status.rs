@@ -236,6 +236,9 @@ pub fn status(
                 }
             }
         }
+        if current.is_some() && mcp.is_none() && tool.uses_workspace() {
+            findings.extend(crate::doctor::check_workspace(store.home(), id));
+        }
         let plugin = tool.plugin_for(manifest.as_ref());
         let console = current.as_ref().zip(plugin).and_then(|(version, plugin)| {
             let slot = plugin

@@ -48,6 +48,13 @@ pub fn load_workspace(suite_home: &Path, id: &str) -> Result<Option<String>> {
     Ok(Some(workspace))
 }
 
+/// Whether a `[tools.<id>]` table can be added at the end of the file. TOML
+/// refuses a second table of one name and additions to an inline table.
+pub(crate) fn accepts_table(suite_home: &Path, id: &str) -> bool {
+    read_config(&suite_home.join("config.toml"))
+        .is_ok_and(|text| DeTable::parse(&format!("{text}\n[tools.{id}]\n")).is_ok())
+}
+
 /// Read the setting of one tool. Only the table of that tool must be valid. The
 /// parsed document has the position and the key of each value, and unlike a
 /// derived struct it never reads an array as a table.

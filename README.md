@@ -168,7 +168,7 @@ The server reads one job workspace. Choose how it finds it:
 
 - **Use the host's launch directory.** Leave the setting out. Hosts run `<suite home>/bin/ajob mcp`.
 
-After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools ajob --undo`. `asuite doctor` prints the table to add when the setting is missing.
+After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools ajob --undo`. `asuite doctor` prints what to add when the setting is missing.
 
 ### Install abot on request
 

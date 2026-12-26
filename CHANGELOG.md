@@ -4,6 +4,9 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- `asuite doctor` asks only for the `workspace` key when the `[tools.ajob]` or `[tools.achan]` table is already there, and reports an invalid setting also when the active release has no MCP server. With a `catalog.toml` kept from Suite 0.1.45, doctor now reports the old ajob shim entry and the named sync that replaces it.
+- A preview of `asuite sync --tools ajob` or `--tools achan` shows the refusal that `--apply` gives when the entry was edited after sync registered it.
+
 ## 0.1.46
 
 - Raise the opt-in ajob minimum to 0.4.0. Run `asuite sync --tools ajob` to preview its read-only MCP server. Set `workspace` in the `[tools.ajob]` table of `<suite home>/config.toml` to name the job workspace, a directory you can read and search; without it the server uses the directory the host starts it in. Default sync skips ajob. If Suite 0.1.45 registered ajob, run `asuite sync --tools ajob --apply` to replace that entry. Undo the registration before rolling back to ajob 0.1.0-0.3.0, in each Antigravity project too. Remove the `[tools.ajob]` table before rolling back Suite, because an older asuite refuses it.

@@ -214,11 +214,13 @@ fn ajob_named_sync_replaces_the_shim_entry() {
         let file = f.home.join(".claude.json");
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, text.replace("mcp-shim", "edited")).unwrap();
-        let edited = refused(&f, &["--hosts", "claude", "--tools", "ajob", "--apply"]);
-        assert_eq!(
-            find(&edited, "claude", "ajob")["code"],
-            "managed-entry-changed"
-        );
+        let named = ["--hosts", "claude", "--tools", "ajob"];
+        let preview = sync(&f, &named);
+        let edited = refused(&f, &[&named[..], &["--apply"]].concat());
+        assert_eq!(edited, preview);
+        let action = find(&edited, "claude", "ajob");
+        assert_eq!(action["change"], "refused");
+        assert_eq!(action["code"], "managed-entry-changed");
         fs::write(&file, text).unwrap();
         assert_eq!(home_snapshot(&f.home), shimmed);
 
@@ -429,6 +431,84 @@ fn ajob_and_achan_sync_together() {
     }
 }
 
+/// Following the advice gives a config that loads, however the table is written.
+#[test]
+fn ajob_workspace_advice_fits_an_existing_table() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let workspace = format!("workspace = {}", json!(f.home));
+    for (config, header, followed) in [
+        ("", true, "{advice}"),
+        ("[tools.achan]\n", true, "[tools.achan]\n{advice}"),
+        ("[tools.ajob]\n", false, "[tools.ajob]\n{advice}"),
+        (
+            "[tools.ajob]\n[tools.achan]\n",
+            false,
+            "[tools.ajob]\n{advice}[tools.achan]\n",
+        ),
+        (
+            "[tools]\najob = {}\n",
+            false,
+            "[tools]\najob = { {advice} }\n",
+        ),
+        (
+            "tools = { ajob = {} }\n",
+            false,
+            "tools = { ajob = { {advice} } }\n",
+        ),
+        (
+            "tools = { achan = {} }\n",
+            false,
+            "tools = { achan = {}, ajob = { {advice} } }\n",
+        ),
+    ] {
+        fs::write(&file, config).unwrap();
+        let findings = ajob_findings(&f);
+        assert_eq!(findings.len(), 1, "{config}: {findings:?}");
+        assert_eq!(findings[0]["code"], "ajob-workspace-unset");
+        let repair = findings[0]["repair"].as_str().unwrap();
+        let (text, lines) = repair.split_once(":\n").unwrap();
+        assert_eq!(lines.contains("[tools.ajob]"), header, "{config}: {repair}");
+        assert_eq!(
+            !text.contains("this key to the tools.ajob table"),
+            header,
+            "{config}: {repair}"
+        );
+        let lines = lines.replace("workspace = \"/absolute/path/to/workspace\"", &workspace);
+        let end = if followed.contains("{advice} ") {
+            ""
+        } else {
+            "\n"
+        };
+        fs::write(&file, followed.replace("{advice}", &(lines + end))).unwrap();
+        assert!(ajob_findings(&f).is_empty(), "{config}");
+        assert_changes(&sync(&f, &["--tools", "ajob"]), "add");
+    }
+}
+
+/// Suite 0.1.45 left ajob in the shim, and a kept catalog.toml still does.
+#[test]
+fn ajob_shim_entry_is_skewed_with_an_older_catalog() {
+    let f = installed();
+    register_shim(&f);
+    let config = format!("[tools.ajob]\nworkspace = {}\n", json!(f.home));
+    fs::write(f.store.home().join("config.toml"), config).unwrap();
+    let catalog = include_str!("../../../../catalog/v1.toml");
+    let (before, entry) = catalog.split_once("id = \"ajob\"\n").unwrap();
+    let (entry, after) = entry.split_once("[[tools]]").unwrap();
+    let (entry, _) = entry.split_once("shim = false\n").unwrap();
+    let older = format!("{before}id = \"ajob\"\n{entry}\n[[tools]]{after}");
+    fs::write(f.store.home().join("catalog.toml"), older).unwrap();
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    let skewed = doctor["findings"].as_array().unwrap().iter().filter(|x| {
+        x["code"] == "host-entry-skew" && x["repair"].as_str().unwrap().contains("--tools ajob")
+    });
+    assert_eq!(skewed.count(), 2, "{doctor}");
+    assert_changes(&sync(&f, &["--tools", "ajob", "--apply"]), "replace");
+    assert_entries(&f, json!(["mcp", "--workspace", f.home]));
+    assert!(ajob_findings(&f).is_empty());
+}
+
 /// A setting that became invalid says nothing about the registered entry.
 #[test]
 fn ajob_doctor_separates_an_invalid_setting_from_skew() {
@@ -498,8 +578,13 @@ fn ajob_setting_is_checked_without_a_server() {
         assert!(!receipts.exists());
     }
     assert_eq!(sync(&f, &["--apply"]), json!([]));
+    let findings = ajob_findings(&f);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["code"], "ajob-workspace-invalid");
+    assert!(!findings[0]["repair"].as_str().unwrap().contains("sync"));
     // A valid setting changes nothing for the release without a server.
     fs::write(&file, "version = 1\n").unwrap();
+    assert!(ajob_findings(&f).is_empty());
     let actions = sync(&f, &["--tools", "achan,ajob", "--apply"]);
     assert_eq!(actions.as_array().unwrap().len(), 2, "{actions}");
     for host in ["claude", "codex"] {

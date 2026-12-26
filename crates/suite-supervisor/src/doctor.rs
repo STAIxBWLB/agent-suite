@@ -26,10 +26,10 @@ pub(crate) fn tool_workspace(
 ) -> std::result::Result<Option<String>, ()> {
     // Only achan has a console plugin that Suite leaves out.
     let console = id == "achan";
-    let (unset, invalid) = if console {
-        ("achan-workspace-unset", "achan-workspace-invalid")
+    let unset = if console {
+        "achan-workspace-unset"
     } else {
-        ("ajob-workspace-unset", "ajob-workspace-invalid")
+        "ajob-workspace-unset"
     };
     match crate::service::load_workspace(home, id) {
         Ok(Some(dir)) => {
@@ -48,23 +48,45 @@ pub(crate) fn tool_workspace(
             } else {
                 ""
             };
+            let file = home.join("config.toml");
+            let file = file.display();
+            let (place, header) = if crate::service::accepts_table(home, id) {
+                (format!("this to {file}"), format!("[tools.{id}]\n"))
+            } else {
+                let place = format!("this key to the tools.{id} table in {file}");
+                (place, String::new())
+            };
             findings.push(finding(
                 unset,
                 format!("Default sync skips {id} MCP{plugin}. Named sync uses the host launch directory."),
-                format!("For a fixed MCP workspace, add this to {} and preview with asuite sync --tools {id}:\n[tools.{id}]\nworkspace = \"/absolute/path/to/workspace\"", home.join("config.toml").display()),
+                format!("For a fixed MCP workspace, add {place} and preview with asuite sync --tools {id}:\n{header}workspace = \"/absolute/path/to/workspace\""),
             ));
             Ok(None)
         }
         Err(error) => {
-            findings.push(finding(
-                invalid,
-                error.to_string(),
-                format!("Correct tools.{id}.workspace and rerun asuite doctor."),
-            ));
+            findings.push(invalid_workspace(id, &error.to_string()));
             // achan keeps its report: an invalid setting counts as unset.
             if console { Ok(None) } else { Err(()) }
         }
     }
+}
+
+fn invalid_workspace(id: &str, error: &str) -> Finding {
+    finding(
+        if id == "achan" {
+            "achan-workspace-invalid"
+        } else {
+            "ajob-workspace-invalid"
+        },
+        error,
+        format!("Correct tools.{id}.workspace and rerun asuite doctor."),
+    )
+}
+
+/// The setting also stops a named sync of a release without an MCP server.
+pub(crate) fn check_workspace(home: &Path, id: &str) -> Option<Finding> {
+    let error = crate::service::load_workspace(home, id).err()?;
+    Some(invalid_workspace(id, &error.to_string()))
 }
 
 #[derive(Serialize)]

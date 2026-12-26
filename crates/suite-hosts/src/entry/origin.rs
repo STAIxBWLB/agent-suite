@@ -1,15 +1,16 @@
 //! What a host file was before Suite's first registration in it.
 
-use super::{Codec, Plan, edit_config};
+use super::{Codec, Plan, edit_config, find_receipt};
 use crate::{
     Result, fs_safe,
     receipt::{self, Image, Origin, RECEIPT_LIMIT, Receipt, Target},
 };
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 /// The origin to record for a Suite entry whose before image is `baseline`.
 /// The previous receipt and those of other Suite entries in the same file may
 /// be older. One without the file or the container proves that Suite made it.
+/// Of the others, the before image with the fewest Suite entries is the oldest.
 pub(super) fn first(
     plan: &Plan,
     directory: &Path,
@@ -19,77 +20,90 @@ pub(super) fn first(
     if plan.owner.as_deref() != Some("asuite") {
         return Ok(None);
     }
-    let others = other_receipts(&plan.target, directory)?;
+    let others = other_receipts(plan, directory)?;
+    let names = others
+        .iter()
+        .map(|receipt| receipt.target.name.as_str())
+        .chain([plan.target.name.as_str()])
+        .collect::<Vec<_>>();
     let mut candidates = Vec::new();
     for receipt in previous.into_iter().chain(&others) {
         candidates.push(match &receipt.origin {
-            Some(origin) => origin.clone(),
-            None => of_image(&receipt.target, &receipt.before)?,
+            Some(origin) => (0, origin.clone()),
+            None => of_image(&receipt.target, &receipt.before, &names)?,
         });
     }
-    candidates.push(of_image(&plan.target, baseline)?);
+    candidates.push(of_image(&plan.target, baseline, &names)?);
     // The first of equal candidates wins, and the baseline comes last.
     Ok(candidates
         .into_iter()
-        .min_by_key(|origin| (origin.file, origin.container)))
+        .min_by_key(|(entries, origin)| (origin.file, origin.container, *entries))
+        .map(|(_, origin)| origin))
 }
 
-fn of_image(target: &Target, image: &Image) -> Result<Origin> {
-    Ok(Origin {
-        file: image.bytes.is_some(),
-        container: edit_config(target, || Codec::new(target, false).has_container(image))?,
-        digest: receipt::digest(&image.bytes)?,
+/// The image as an origin, with the number of `names` registered in it.
+fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Origin)> {
+    edit_config(target, || {
+        let mut entries = 0;
+        for name in names {
+            let target = Target {
+                name: (*name).to_owned(),
+                ..target.clone()
+            };
+            entries += usize::from(Codec::new(&target, false).read(image)?.is_some());
+        }
+        let origin = Origin {
+            file: image.bytes.is_some(),
+            container: Codec::new(target, false).has_container(image)?,
+            digest: receipt::digest(&image.bytes)?,
+        };
+        Ok((entries, origin))
     })
 }
 
-/// Suite's receipts for other entries in the same file, in a stable order. An
-/// unreadable one is skipped here: the command for its own entry reports it.
-fn other_receipts(target: &Target, directory: &Path) -> Result<Vec<Receipt>> {
+/// Suite's receipts for other entries in the same file, in a stable order. The
+/// scan only finds their names; the lookup is the one their own commands use.
+/// An unreadable one is skipped here: the command for its own entry reports it.
+fn other_receipts(plan: &Plan, directory: &Path) -> Result<Vec<Receipt>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    let mut paths = entries
-        .map(|entry| Ok(entry?.path()))
-        .collect::<Result<Vec<_>>>()?;
-    paths.retain(|path| {
-        path.file_name()
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        if !path
+            .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("entry-") && name.ends_with(".json"))
-    });
-    paths.sort();
-    Ok(paths
-        .iter()
-        .filter_map(|path| {
-            let bytes = fs_safe::read_image(path, RECEIPT_LIMIT)
-                .ok()?
-                .decode()
-                .ok()??;
-            let found: Target = serde_json::from_slice(&bytes).ok()?;
-            if found.host != target.host || found.file != target.file || found.name == target.name {
-                return None;
-            }
-            receipt::read_receipt(path, &found).ok()?.1
+        {
+            continue;
+        }
+        let Some(found) = fs_safe::read_image(&path, RECEIPT_LIMIT)
+            .and_then(|image| image.decode())
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Target>(&bytes).ok())
+        else {
+            continue;
+        };
+        if found.host == plan.target.host
+            && found.name != plan.target.name
+            && (found.file == plan.target.file || plan.legacy_paths.contains(&found.file))
+        {
+            names.insert(found.name);
+        }
+    }
+    Ok(names
+        .into_iter()
+        .filter_map(|name| {
+            let target = Target {
+                name,
+                ..plan.target.clone()
+            };
+            find_receipt(directory, &target, &plan.legacy_paths).ok()?.2
         })
         .filter(|receipt| receipt.owner.as_deref() == Some("asuite"))
         .collect())
-}
-
-/// Adding a TOML entry ends the last line of a file that had no final newline.
-/// Drop that newline when this gives the original bytes.
-pub(super) fn without_added_newline(image: Image, origin: Option<&Origin>) -> Result<Image> {
-    let (Some(origin), Some(bytes)) = (origin, image.decode()?) else {
-        return Ok(image);
-    };
-    let Some(shorter) = bytes.strip_suffix(b"\n") else {
-        return Ok(image);
-    };
-    let shorter = shorter.strip_suffix(b"\r").unwrap_or(shorter);
-    let shorter = Image::new(shorter, image.mode);
-    Ok(if receipt::digest(&shorter.bytes)? == origin.digest {
-        shorter
-    } else {
-        image
-    })
 }

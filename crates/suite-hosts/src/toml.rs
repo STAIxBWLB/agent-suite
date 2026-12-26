@@ -1,6 +1,6 @@
 use crate::{
     Result, edit_bytes,
-    receipt::{CONFIG_LIMIT, Image, Origin},
+    receipt::{self, CONFIG_LIMIT, Image, Origin},
 };
 use serde_json::Value;
 use std::ops::Range;
@@ -81,7 +81,35 @@ impl Codec<'_> {
                 mode: current.mode,
             });
         }
-        Ok(restored)
+        match origin {
+            Some(origin) => self.without_added_newline(restored, origin, after),
+            None => Ok(restored),
+        }
+    }
+
+    /// An entry added after a last line without a newline ends that line. Drop
+    /// this newline when that gives the original bytes, and only when adding the
+    /// entry to them does add it: any other newline came from someone else.
+    fn without_added_newline(
+        &self,
+        restored: Image,
+        origin: &Origin,
+        after: &Image,
+    ) -> Result<Image> {
+        let text = restored.text("")?;
+        let Some(shorter) = text.strip_suffix('\n') else {
+            return Ok(restored);
+        };
+        let original = Image::new(shorter.strip_suffix('\r').unwrap_or(shorter), restored.mode);
+        if receipt::digest(&original.bytes)? != origin.digest {
+            return Ok(restored);
+        }
+        let added = self.put(&original, self.read(after)?.as_ref())?;
+        Ok(if added.text("")?.starts_with(text.as_str()) {
+            original
+        } else {
+            restored
+        })
     }
 }
 
@@ -198,7 +226,10 @@ fn set(
                     units
                         .iter()
                         .find(|unit| unit.header)
-                        .map_or(text.len(), |unit| unit.range.start)
+                        .map_or(text.len(), |unit| {
+                            // Keep the indentation of the header with it.
+                            text[..unit.range.start].trim_end_matches([' ', '\t']).len()
+                        })
                 },
                 |unit| unit.range.end,
             );

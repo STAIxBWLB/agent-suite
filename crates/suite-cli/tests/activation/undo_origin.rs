@@ -13,7 +13,7 @@ const ORDERS: [&[&str]; 3] = [&["achan,ajob"], &["achan", "ajob"], &["ajob", "ac
 type Start = Option<&'static str>;
 
 /// The two host files before Suite, each with the content it starts from.
-const STARTS: [(Start, Start); 5] = [
+const STARTS: [(Start, Start); 6] = [
     (None, None),
     (Some("{ \"custom\": true }\r\n"), Some("# keep")),
     (Some("{ \"mcpServers\": {} }\n"), Some("[mcp_servers]\n")),
@@ -22,6 +22,7 @@ const STARTS: [(Start, Start); 5] = [
         Some("[mcp_servers.foreign]\ncommand = \"keep\""),
     ),
     (Some("{}"), Some("")),
+    (Some("{\n  }\n"), Some("  [features]\n  web = true\n")),
 ];
 
 struct Hosts {
@@ -190,4 +191,114 @@ fn receipts_of_released_versions_load_and_undo_as_before() {
     hosts.apply(1);
     hosts.undo(&["achan", "ajob"]);
     hosts.assert_start((None, None), "replacement of an older receipt");
+}
+
+/// The older receipt of the second tool has the first one in its before image,
+/// and the same file and container as the original.
+#[test]
+fn replacement_of_older_receipts_finds_the_oldest_before_image() {
+    let hosts = Hosts::new();
+    let start = (Some("{\"mcpServers\": {}}"), Some("[mcp_servers]"));
+    for rounds in 1..=2 {
+        for order in ORDERS {
+            hosts.start(start);
+            hosts.apply(0);
+            hosts.drop_origins();
+            (1..=rounds).for_each(|round| hosts.apply(round));
+            hosts.undo(order);
+            hosts.assert_start(start, &format!("{rounds} {order:?}"));
+        }
+    }
+}
+
+#[test]
+fn undo_keeps_a_final_newline_that_suite_did_not_add() {
+    let hosts = Hosts::new();
+    // The entry goes inside the object, and above the first table.
+    let start = (Some("{}"), Some("[features]\nweb = true"));
+    for newline in ["\n", "\r\n"] {
+        hosts.start(start);
+        hosts.apply(0);
+        for file in hosts.files() {
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(&file, text + newline).unwrap();
+        }
+        hosts.undo(&["achan", "ajob"]);
+        assert_eq!(
+            hosts.contents(),
+            [start.0, start.1].map(|text| Some(text.unwrap().to_owned() + newline))
+        );
+    }
+}
+
+#[test]
+fn a_copied_receipt_does_not_tell_the_origin() {
+    let hosts = Hosts::new();
+    hosts.start((None, None));
+    hosts.apply(0);
+    let receipts = hosts.f.store.home().join("receipts");
+    let codex = hosts.files()[1].clone();
+    let mut copy: Value = fs::read_dir(&receipts)
+        .unwrap()
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .find(|receipt| receipt["file"] == json!(codex) && receipt["name"] == "achan")
+        .unwrap();
+    assert_eq!(copy["origin"]["file"], false);
+    copy["name"] = json!("other");
+    hosts.undo(&["achan,ajob"]);
+    let backup = receipts.join("entry-backup.json");
+    fs::write(&backup, serde_json::to_vec(&copy).unwrap()).unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let start = STARTS[2];
+    hosts.start(start);
+    hosts.apply(1);
+    hosts.apply(2);
+    hosts.undo(&["achan", "ajob"]);
+    hosts.assert_start(start, "copied receipt");
+}
+
+/// Orca moves the managed Codex profile to the personal file. The receipts of
+/// earlier registrations keep the profile's path.
+#[test]
+fn a_receipt_from_before_a_redirect_tells_the_origin() {
+    let hosts = Hosts::new();
+    let orca = hosts.f.home.join("orca");
+    let profile = orca.join("codex-accounts/test/home");
+    let personal = hosts.files()[1].clone();
+    let run = |tools: &str, action: &str, orca_home: &std::path::Path| {
+        let output = hosts
+            .f
+            .command(env!("CARGO_BIN_EXE_asuite"))
+            .env("CODEX_HOME", &profile)
+            .env("ORCA_USER_DATA_PATH", orca_home)
+            .args([
+                "sync", "--hosts", "codex", "--tools", tools, action, "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let workspace = |id: &str| format!("[tools.{id}]\nworkspace = {}\n", json!(hosts.f.home));
+    fs::write(
+        hosts.f.store.home().join("config.toml"),
+        workspace("achan") + &workspace("ajob"),
+    )
+    .unwrap();
+    for order in [["achan", "ajob"], ["ajob", "achan"]] {
+        fs::create_dir_all(&profile).unwrap();
+        run("achan", "--apply", &hosts.f.home.join("unmanaged"));
+        fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        fs::rename(profile.join("config.toml"), &personal).unwrap();
+        run("ajob", "--apply", &orca);
+        for tools in order {
+            run(tools, "--undo", &orca);
+        }
+        assert!(!personal.exists(), "{order:?}");
+    }
 }

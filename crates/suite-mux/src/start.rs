@@ -841,6 +841,21 @@ mod tests {
     use crate::SocketListener;
     use std::os::{fd::AsFd, unix::fs::symlink};
 
+    // Only the child opens the launcher for writing. A concurrent test's fork
+    // cannot inherit a writable descriptor that would cause ETXTBSY at exec.
+    fn write_launcher(path: &Path, script: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let written = child.stdin.take().unwrap().write_all(script.as_bytes());
+        let status = child.wait().unwrap();
+        written.unwrap();
+        assert!(status.success(), "write launcher {path:?}: {status}");
+    }
+
     #[test]
     fn explicit_socket_requires_a_private_directory() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -901,12 +916,10 @@ if sys.argv[-1] == "hang":
             fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let lease = open_start_lock(&home.path().join("lease")).unwrap();
             let launcher = home.path().join("backend");
-            fs::write(
+            write_launcher(
                 &launcher,
-                format!("#!/bin/sh\nexec python3 -c '{script}' \"$@\" {mode}\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+                &format!("#!/bin/sh\nexec python3 -c '{script}' \"$@\" {mode}\n"),
+            );
             let (stream, owned) = connect_or_start_at(
                 &home.path().join("s.sock"),
                 "fixture",
@@ -947,12 +960,10 @@ if sys.argv[-1] == "hang":
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
         let launcher = home.path().join("backend");
-        fs::write(
+        write_launcher(
             &launcher,
             "#!/bin/sh\n/bin/sleep 30 &\nprintf 'wrapper failed\\n' >&2\nexit 42\n",
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let error = connect_or_launch(
             &path,
             &launcher,
@@ -988,12 +999,10 @@ if sys.argv[-1] == "hang":
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let path = prepare_socket_path(home.path(), "fixture", "1.0.0").unwrap();
         let launcher = home.path().join("backend");
-        fs::write(
+        write_launcher(
             &launcher,
             "#!/bin/sh\n/bin/sleep 30 &\nprintf '%s' \"$!\" > descendant\nwait\n",
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let error = connect_or_launch(
             &path,
             &launcher,
@@ -1021,15 +1030,13 @@ if sys.argv[-1] == "hang":
         let go = home.path().join("go");
         for message in ["first", "second"] {
             let _ = fs::remove_file(&go);
-            fs::write(
+            write_launcher(
                 &launcher,
-                format!(
+                &format!(
                     "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ]; do i=$((i+1)); [ $i -gt 500 ] && exit 1; sleep 0.01; done\nprintf '{message} stdout\n'\nprintf '{message} stderr\n' >&2\n",
                     go.display()
                 ),
-            )
-            .unwrap();
-            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            );
             let mut backend =
                 spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lease, None).unwrap();
             // A second, independently opened description writes after the
@@ -1059,8 +1066,7 @@ if sys.argv[-1] == "hang":
         fs::write(&not_executable, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o600)).unwrap();
         let broken = home.path().join("broken-backend");
-        fs::write(&broken, "#!/nonexistent/interpreter\n").unwrap();
-        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        write_launcher(&broken, "#!/nonexistent/interpreter\n");
         for launcher in [&missing, &not_executable, &broken] {
             let error = connect_or_launch(
                 &path,
@@ -1078,12 +1084,10 @@ if sys.argv[-1] == "hang":
         // env runs, cannot find the interpreter and exits 127 after writing
         // the cause to the log: name the launcher and the log.
         let env_launcher = home.path().join("env-backend");
-        fs::write(
+        write_launcher(
             &env_launcher,
             "#!/usr/bin/env fixture-missing-interpreter\n",
-        )
-        .unwrap();
-        fs::set_permissions(&env_launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let error = connect_or_launch(
             &path,
             &env_launcher,
@@ -1134,8 +1138,7 @@ if sys.argv[-1] == "hang":
     fn shared_backend_starts_in_its_own_process_group_and_session() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let launcher = home.path().join("backend");
-        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        write_launcher(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n");
         let lock = open_start_lock(&home.path().join("fixture.start.lock")).unwrap();
         lock.try_lock().unwrap();
         let child = spawn_backend(
@@ -1170,8 +1173,7 @@ if sys.argv[-1] == "hang":
     fn shared_backend_inherits_the_host_umask() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let launcher = home.path().join("backend");
-        fs::write(&launcher, "#!/bin/sh\numask > observed-mask\n").unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        write_launcher(&launcher, "#!/bin/sh\numask > observed-mask\n");
         let lock = open_start_lock(&home.path().join("fixture.start.lock")).unwrap();
         lock.try_lock().unwrap();
         let expected = Command::new("/bin/sh")
@@ -1208,8 +1210,7 @@ if sys.argv[-1] == "hang":
         let lock = open_start_lock(&path.with_extension("start.lock")).unwrap();
         lock.try_lock().unwrap();
         let launcher = home.path().join("backend");
-        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        write_launcher(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n");
         let backend = StartingChild(Some(
             spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock, None).unwrap(),
         ));
@@ -1311,8 +1312,7 @@ if sys.argv[-1] == "hang":
         let lock = open_start_lock(&path.with_extension("start.lock")).unwrap();
         lock.try_lock().unwrap();
         let launcher = home.path().join("holder");
-        fs::write(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        write_launcher(&launcher, "#!/bin/sh\nexec /bin/sleep 30\n");
         let holder = StartingChild(Some(
             spawn_backend(&path, &launcher, &[], Duration::from_secs(1), &lock, None).unwrap(),
         ));

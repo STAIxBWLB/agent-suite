@@ -2,7 +2,7 @@
 //! before image for another entry, including one reached through another host.
 use super::{
     Change, Plan, Recovery, assert_suite_owner, find_receipt, host_guard, legacy_baseline, origin,
-    owned::{nothing_to_apply, restore_owned, resume},
+    owned::{refresh_owned, restore_owned, resume},
     pending, plan_images, target,
 };
 use crate::{
@@ -127,6 +127,7 @@ pub(super) fn prepare(
     let target = &plan.target;
     let (path, image, previous) = find_receipt(directory, target, &plan.legacy_paths)?;
     pending::check_apply(plan, directory, current, change, previous.as_ref(), settled)?;
+    let mut refreshed = None;
     let previous = match previous {
         Some(mut stored) => {
             if let Some(pending) = stored.pending.take() {
@@ -141,8 +142,11 @@ pub(super) fn prepare(
                     },
                 ));
             }
-            if stored.intent == plan.intent && nothing_to_apply(plan, &stored, change) {
-                return Ok((path, image, Step::Unchanged));
+            if change == Change::Unchanged && stored.owner == plan.owner {
+                refreshed = refresh_owned(plan, &stored, current)?;
+                if refreshed.is_none() && stored.intent == plan.intent {
+                    return Ok((path, image, Step::Unchanged));
+                }
             }
             Some(stored)
         }
@@ -153,6 +157,16 @@ pub(super) fn prepare(
             "changed-since-preview",
             &target.file,
             "configuration changed since preview; generate a fresh plan",
+        ));
+    }
+    if let Some(completed) = refreshed {
+        return Ok((
+            path,
+            image,
+            Step::Register {
+                previous,
+                completed,
+            },
         ));
     }
     let legacy = if previous.is_none() {

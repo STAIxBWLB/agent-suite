@@ -263,11 +263,18 @@ impl Codec<'_> {
         if present != previous && present != expected {
             return Err("managed entry changed".into());
         }
+        // When refreshing a receipt with no original container, keep the name
+        // the user chose for other entries. Legacy undo prefers the canonical key.
+        let key = if owned_only && !self.prefer_canonical {
+            original_key.or(installed_key)
+        } else {
+            original_key
+        };
         let restored = self.edit(
             current,
             previous.as_ref(),
             Put {
-                key: original_key,
+                key,
                 keep_empty: origin.map_or(original_key.is_some(), |origin| origin.container),
                 raw: original
                     .owned()

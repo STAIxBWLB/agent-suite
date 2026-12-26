@@ -4,6 +4,7 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- When you edit a registered MCP entry to match the new settings, `asuite sync --apply` updates its receipt without rewriting the host file. `asuite doctor` clears the drift warning, and undo keeps edits to other settings.
 - `asuite sync --tools ajob` registers the console panel of an ajob release that declares one, and writes the `[tools.ajob]` workspace to `console/workspaces/ajob.json` in the agent-hub home for it. The panel needs an agent-hub console that reads this file; restart the console after a change. Default sync leaves both alone, `--undo` removes both, and `asuite doctor` reports a file that no longer matches the setting. ajob 0.4.0 has no panel, so nothing changes for it.
 - `asuite sync` previews the combined size of entries in each config file and reports leftover locks for ordinary tools. It leaves matching Jcode entries under `mcpServers` in place. A blocked sync now identifies the interrupted apply or the undo to run.
 - When the configured `achan` workspace is unavailable, `asuite doctor` asks you to correct the setting before syncing.

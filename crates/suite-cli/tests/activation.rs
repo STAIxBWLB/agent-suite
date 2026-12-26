@@ -24,6 +24,8 @@ mod offline_release;
 mod pending_hold;
 #[path = "activation/preview_parity.rs"]
 mod preview_parity;
+#[path = "activation/receipt_refresh.rs"]
+mod receipt_refresh;
 #[path = "activation/undo_origin.rs"]
 mod undo_origin;
 #[path = "activation/workspace_advice.rs"]

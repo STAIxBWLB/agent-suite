@@ -89,13 +89,6 @@ impl<'a> Codec<'a> {
         }
     }
 
-    fn has_container(&self, image: &Image) -> Result<bool> {
-        match self {
-            Self::Json(codec) => codec.has_container(image),
-            Self::Toml(codec) => codec.has_container(image),
-        }
-    }
-
     fn restore(
         &self,
         before: &Image,
@@ -103,10 +96,11 @@ impl<'a> Codec<'a> {
         current: &Image,
         owned_only: bool,
         origin: Option<&Origin>,
+        pending_result: Option<&str>,
     ) -> Result<Image> {
         match self {
             Self::Json(codec) => codec.restore(before, after, current, owned_only, origin),
-            Self::Toml(codec) => codec.restore(before, after, current, origin),
+            Self::Toml(codec) => codec.restore(before, after, current, origin, pending_result),
         }
     }
 }
@@ -635,6 +629,11 @@ pub fn undo_entry(
                     "receipt belongs to another writer",
                 ));
             }
+            // A journal can be cancelled or completed before the ordinary
+            // undo reads the live entry. Reject both Jcode names first.
+            if host == "jcode" && stored.pending.is_some() {
+                edit_config(&target, || inspect_entry(&target, Some(&current)))?;
+            }
             if let Some(pending) = &stored.pending
                 && pending.kind == Operation::Apply
             {
@@ -775,7 +774,7 @@ fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<
         Ok(match legacy {
             Legacy::Memory { before, after, .. } => Image {
                 mode: current.mode,
-                ..codec.restore(before, after, current, true, None)?
+                ..codec.restore(before, after, current, true, None, None)?
             },
             Legacy::Entry {
                 key_existed,

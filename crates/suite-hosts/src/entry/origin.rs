@@ -1,11 +1,11 @@
 //! What a host file was before Suite's first registration in it.
 
-use super::{Codec, Plan, edit_config, find_receipt};
+use super::{Codec, Format, Plan, TABLE, edit_config};
 use crate::{
     Result, fs_safe,
     receipt::{self, Image, Origin, RECEIPT_LIMIT, Receipt, Target},
 };
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 /// The origin to record for a Suite entry whose before image is `baseline`.
 /// The previous receipt and those of other Suite entries in the same file may
@@ -35,10 +35,33 @@ pub(super) fn first(
     }
     candidates.push(of_image(&plan.target, baseline, &names)?);
     // The first of equal candidates wins, and the baseline comes last.
-    Ok(candidates
+    let mut first = candidates
         .into_iter()
         .min_by_key(|(entries, origin)| (origin.file, origin.container, *entries))
-        .map(|(_, origin)| origin))
+        .map(|(_, origin)| origin);
+    // 0.1.47 recorded a digest but no spelling. On replacement only, recover
+    // the name from an image or another origin for those exact bytes.
+    if let Some(origin) = &mut first
+        && origin.container
+        && origin.container_name.is_none()
+        && let Codec::Json(codec) = Codec::new(&plan.target, false)
+        && !codec.aliases.is_empty()
+    {
+        for prior in previous.into_iter().chain(&others) {
+            if let Some(known) = &prior.origin
+                && known.digest == origin.digest
+                && known.container_name.is_some()
+            {
+                origin.container_name.clone_from(&known.container_name);
+                break;
+            }
+            if receipt::digest(&prior.before.bytes)? == origin.digest {
+                origin.container_name = codec.container_name(&prior.before)?;
+                break;
+            }
+        }
+    }
+    Ok(first)
 }
 
 /// The image as an origin, with the number of `names` registered in it.
@@ -52,9 +75,17 @@ fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Or
             };
             entries += usize::from(Codec::new(&target, false).read(image)?.is_some());
         }
+        let (container, container_name) = match Codec::new(target, false) {
+            Codec::Json(codec) => {
+                let name = codec.container_name(image)?;
+                (name.is_some(), name.filter(|_| !codec.aliases.is_empty()))
+            }
+            Codec::Toml(codec) => (codec.has_container(image)?, None),
+        };
         let origin = Origin {
             file: image.bytes.is_some(),
-            container: Codec::new(target, false).has_container(image)?,
+            container,
+            container_name,
             digest: receipt::digest(&image.bytes)?,
         };
         Ok((entries, origin))
@@ -68,8 +99,15 @@ fn unreadable(directory: &Path, error: &std::io::Error) -> String {
     )
 }
 
-/// Suite's receipts for other entries in the same file, in a stable order. The
-/// scan only finds their names; the lookup is the one their own commands use.
+fn same_container(left: &Target, right: &Target) -> bool {
+    left.host == right.host
+        || matches!(
+            (&TABLE.hosts[&left.host].format, TABLE.hosts.get(&right.host).map(|host| &host.format)),
+            (Format::Json { key, .. }, Some(Format::Json { key: other, .. })) if key == other
+        )
+}
+
+/// Suite's receipts for other entries in the same file, in a stable order.
 /// An unreadable one is skipped here: the command for its own entry reports it.
 /// One whose entry is not in this file as Suite left it tells nothing about it:
 /// the file was replaced, or the entry of a legacy path did not move here.
@@ -79,7 +117,7 @@ fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(unreadable(directory, &error).into()),
     };
-    let mut names = BTreeSet::new();
+    let mut targets = BTreeMap::new();
     for entry in entries {
         let path = entry.map_err(|error| unreadable(directory, &error))?.path();
         if !path
@@ -97,23 +135,30 @@ fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec
         else {
             continue;
         };
-        if found.host == plan.target.host
-            && found.name != plan.target.name
-            && (found.file == plan.target.file || plan.legacy_paths.contains(&found.file))
+        if found.name == plan.target.name
+            || !receipt::valid_name(&found.name)
+            || !same_container(&plan.target, &found)
+            || path != receipt::receipt_path(directory, &found)?
         {
-            names.insert(found.name);
+            continue;
+        }
+        // Match find_receipt's current-before-legacy order. The path encodes
+        // file and name only, so validate against the actual writer's host.
+        let rank = std::iter::once(&plan.target.file)
+            .chain(&plan.legacy_paths)
+            .position(|file| file == &found.file);
+        if let Some(rank) = rank
+            && targets
+                .get(&found.name)
+                .is_none_or(|(old, _, _)| rank < *old)
+        {
+            targets.insert(found.name.clone(), (rank, path, found));
         }
     }
-    Ok(names
-        .into_iter()
-        .filter_map(|name| {
-            let target = Target {
-                name,
-                ..plan.target.clone()
-            };
-            let receipt = find_receipt(directory, &target, &plan.legacy_paths)
-                .ok()?
-                .2?;
+    Ok(targets
+        .into_values()
+        .filter_map(|(_, path, target)| {
+            let receipt = receipt::read_receipt(&path, &target).ok()?.1?;
             let codec = Codec::new(&target, false);
             let live = codec.read(baseline).ok()??;
             let here = Some(live) == codec.read(&receipt.after).ok()?;

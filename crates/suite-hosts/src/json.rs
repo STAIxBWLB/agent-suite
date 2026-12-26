@@ -76,6 +76,20 @@ impl Codec<'_> {
                 .collect()
         };
         if containers.len() > 1 {
+            let first = &root.members[containers[0]].name;
+            if let Some(other) = containers
+                .iter()
+                .map(|&i| &root.members[i].name)
+                .find(|name| *name != first)
+            {
+                return Err(crate::refuse(
+                    "invalid-configuration",
+                    std::path::Path::new(""),
+                    format!(
+                        "found both {first} and {other}. Keep the entries in one object, remove the other and rerun the command"
+                    ),
+                ));
+            }
             return Err("ambiguous MCP container".into());
         }
         let container = containers.first().copied();
@@ -208,8 +222,11 @@ impl Codec<'_> {
         Ok(result)
     }
 
-    pub fn has_container(&self, image: &Image) -> Result<bool> {
-        Ok(self.document(image)?.container.is_some())
+    pub fn container_name(&self, image: &Image) -> Result<Option<String>> {
+        Ok(self
+            .document(image)?
+            .container()
+            .map(|member| member.name.clone()))
     }
 
     pub fn restore(
@@ -232,7 +249,9 @@ impl Codec<'_> {
         let previous = original.entry()?;
         let expected = installed.entry()?;
         let present = live.entry()?;
-        let original_key = original.container().map(|member| member.name.as_str());
+        let original_key = origin
+            .and_then(|origin| origin.container_name.as_deref())
+            .or_else(|| original.container().map(|member| member.name.as_str()));
         let installed_key = installed.container().map(|member| member.name.as_str());
         let pending_layout = original_key.is_some()
             && installed_key.is_some()

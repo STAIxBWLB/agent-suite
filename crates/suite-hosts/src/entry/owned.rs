@@ -34,6 +34,10 @@ pub(super) fn restore_owned(target: &Target, receipt: &Receipt, current: &Image)
                 current,
                 false,
                 receipt.origin.as_ref(),
+                receipt
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.result.as_str()),
             )?
         };
         Ok(Image {

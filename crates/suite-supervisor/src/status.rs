@@ -260,7 +260,14 @@ pub fn status(
             findings.extend(console_unprovided(store, tool, version, &console_root));
         }
         if current.is_some() && tool.uses_workspace() && (plugin.is_some() || manifest_known) {
-            findings.extend(console_workspace(store, tool, plugin, &console_root));
+            // The apply that this advises would refuse the panel, too.
+            let refused = console
+                .as_ref()
+                .is_some_and(|alignment| alignment.state == "console-module-unsafe");
+            findings.extend(
+                console_workspace(store, tool, plugin, &console_root)
+                    .filter(|finding| !(refused && finding.repair.ends_with(" --apply"))),
+            );
         }
         let skills = current
             .as_ref()
@@ -1134,7 +1141,14 @@ fn console_alignment(
     let path = root.join(format!("{slot}.json"));
     let module_root = store.version_dir(&tool.id, version);
     let mut conflict = None;
-    let mut refused = None;
+    // Of the active release, whatever is registered: an apply registers that one.
+    let refused = tool
+        .uses_workspace()
+        .then(|| {
+            let module = store.package_asset(tool, version, Path::new(&declared.path));
+            console::refused_module_path(&module.ok()?).ok()?
+        })
+        .flatten();
     let mut inspect = || -> Result<Option<&'static str>> {
         if let Some(receipt) =
             console::pending_undo_conflict(root, &store.home().join("receipts"), slot)?
@@ -1151,7 +1165,9 @@ fn console_alignment(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(owned.then_some("console-manifest-missing"));
+                // Without a console, there is nothing to register the panel in.
+                let expected = refused.is_some() && root.parent().is_some_and(Path::is_dir);
+                return Ok((owned || expected).then_some("console-manifest-missing"));
             }
             Err(error) => return Err(error.into()),
         };
@@ -1176,17 +1192,21 @@ fn console_alignment(
         if file_digest(&module)? != plugin.sha256 {
             return Ok(Some("console-hash-skew"));
         }
-        if tool.uses_workspace() {
-            refused = console::refused_module_path(&module)?;
-        }
-        Ok(Some(if refused.is_some() {
-            "console-module-unsafe"
-        } else {
-            "aligned"
-        }))
+        Ok(Some("aligned"))
     };
     let state = match inspect() {
-        Ok(state) => state?,
+        Ok(state) => match state? {
+            "aligned"
+            | "console-version-skew"
+            | "console-hash-skew"
+            | "console-manifest-missing"
+            | "console-entry-drift"
+                if refused.is_some() =>
+            {
+                "console-module-unsafe"
+            }
+            state => state,
+        },
         Err(error) => {
             findings.push(finding(
                 "console-manifest-unreadable",
@@ -1202,7 +1222,7 @@ fn console_alignment(
     };
     if matches!(state, "console-undo-conflict" | "console-undo-pending") {
         findings.push(console_undo(&tool.id, &path, conflict.as_deref()));
-    } else if let Some(part) = refused {
+    } else if let Some(part) = refused.filter(|_| state == "console-module-unsafe") {
         findings.push(finding(
             state,
             format!(

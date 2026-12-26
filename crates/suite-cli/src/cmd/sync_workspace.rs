@@ -1,10 +1,19 @@
 //! Finish interrupted registrations first, across ordinary and workspace tools.
-use super::{Action, Context, OWNER, Options, change_name, suite_path_error};
+use super::{
+    Action, Context, OWNER, Options, change_name, console_providers, plugin, priority_of,
+    suite_path_error,
+};
+use semver::Version;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-use suite_catalog::{Result, manifest::Mcp};
+use suite_catalog::{
+    Result,
+    catalog::Tool,
+    manifest::{ConsolePlugin, Mcp},
+};
 use suite_hosts::{
     Refusal, console,
     entry::{Change, Preview, apply_entry, inspect_entry, pending_written, read_entry_receipt},
@@ -21,7 +30,7 @@ enum Previous {
 }
 
 pub(super) struct Registration {
-    id: String,
+    pub(super) id: String,
     launcher: PathBuf,
     mcp: Mcp,
     launch: Launch,
@@ -39,6 +48,34 @@ pub(super) fn restart_note(mut action: Action) -> Action {
         action.reason = Some("Restart the agent-hub console to load this change.".into());
     }
     action
+}
+
+/// The workspace tools whose panel this sync will refuse because others can
+/// replace it. The sync then writes nothing for them in any host. The console
+/// step reports the refusal, and every other failure, itself.
+pub(super) fn refused_panels<'a>(
+    context: &'a Context,
+    tools: &BTreeSet<&'a str>,
+    current: &BTreeMap<String, Version>,
+    options: &Options,
+) -> BTreeSet<&'a str> {
+    let Ok((providers, priorities)) = console_providers(context, tools, current, options) else {
+        return BTreeSet::new();
+    };
+    let refused = |id: &str, tool: &Tool, metadata: &ConsolePlugin| {
+        let wins = (priority_of(tool, metadata), 1);
+        tool.uses_workspace()
+            && priorities[tool.console_slot(Some(metadata))] == wins
+            && plugin(context, tool, &current[id], metadata).is_err_and(|error| {
+                error
+                    .downcast_ref::<Refusal>()
+                    .is_some_and(|refusal| refusal.code == "console-module-unsafe")
+            })
+    };
+    providers
+        .iter()
+        .filter_map(|(&id, (tool, metadata))| refused(id, tool, metadata.as_ref()?).then_some(id))
+        .collect()
 }
 
 /// The file that gives the console the workspace of a plugin. It follows the

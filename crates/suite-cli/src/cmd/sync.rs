@@ -291,6 +291,17 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             ));
         }
     }
+    // Known before the first host write, like an invalid workspace.
+    let visits_console = hosts.contains("console")
+        && (explicit_hosts
+            || hub_home(&home, &variables)
+                .is_ok_and(|hub| matches!(missing(&hub.join("console")), Ok(false))));
+    let refused_panels = if visits_console && !options.undo {
+        workspace::refused_panels(context, &tools, &current, &options)
+    } else {
+        BTreeSet::new()
+    };
+    let skill_tools = &tools - &refused_panels;
     let mut preview = Preview::default();
     let mut owned: Option<OwnedReceipts> = None;
     for host in hosts {
@@ -568,6 +579,15 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             }
         }
         for registration in workspace::in_order(&registrations, &paths, host) {
+            if refused_panels.contains(registration.id.as_str()) {
+                let mut action = Action::new(host, &registration.id).skipped(
+                    "console-module-unsafe",
+                    "left alone, because the console panel of the tool is refused".into(),
+                );
+                action.file = first_file.clone();
+                actions.push(action);
+                continue;
+            }
             actions.push(registration.sync(&paths, host, &options, &variables, &mut preview));
         }
         // An undo leaves skill roots under a missing config root alone (the
@@ -610,7 +630,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             &environment,
             host,
             directory,
-            &tools,
+            &skill_tools,
             &current,
             &options,
         ) {
@@ -1169,13 +1189,15 @@ fn plugin(
     // ponytail: only for a workspace tool. A default sync would fail for the
     // others without a repair; extend it with the install modes (#279).
     if tool.uses_workspace()
-        && let Some(path) = console::refused_module_path(&module)?
+        && let Some(file) = console::refused_module_path(&module)?
     {
-        return Err(format!(
-            "the console loads no {id} panel while others own or can write to {}; Suite does not correct this, and the modes inside a package are part of its checksum",
-            path.display()
-        )
-        .into());
+        return Err(Box::new(Refusal {
+            code: "console-module-unsafe",
+            file,
+            reason: format!(
+                "the console loads no {id} panel while others own or can write to this path, and the modes inside a package are part of its checksum"
+            ),
+        }));
     }
     let api = metadata.api.ok_or_else(|| {
         format!("{id} has no console plugin API in its manifest or catalog entry")
@@ -1209,6 +1231,49 @@ fn apply_console(tool: &Tool, plan: console::Plan) -> Result<()> {
     }
 }
 
+type Providers<'a> = BTreeMap<&'a str, (&'a Tool, Option<ConsolePlugin>)>;
+type Priorities = BTreeMap<String, (i32, usize)>;
+
+fn priority_of(tool: &Tool, metadata: &ConsolePlugin) -> i32 {
+    tool.console_plugin
+        .as_ref()
+        .map_or(metadata.priority, |catalog| catalog.priority)
+}
+
+/// The packages this sync considers for the console, and for each slot the best
+/// priority with the number of packages that have it.
+fn console_providers<'a>(
+    context: &'a Context,
+    tools: &BTreeSet<&'a str>,
+    current: &BTreeMap<String, Version>,
+    options: &Options,
+) -> Result<(Providers<'a>, Priorities)> {
+    let mut providers = Providers::new();
+    for &id in tools {
+        let (tool, metadata) = plugin_metadata(context, id, &current[id])?;
+        // Default sync leaves the entries of a workspace tool alone.
+        if !options.undo && options.tools == "all" && tool.uses_workspace() {
+            continue;
+        }
+        providers.insert(id, (tool, metadata));
+    }
+    let mut priorities = Priorities::new();
+    for (tool, metadata) in providers.values() {
+        if let Some(metadata) = metadata {
+            let priority = priority_of(tool, metadata);
+            let best = priorities
+                .entry(tool.console_slot(Some(metadata)).into())
+                .or_insert((priority, 0));
+            if priority > best.0 {
+                *best = (priority, 1);
+            } else if priority == best.0 {
+                best.1 += 1;
+            }
+        }
+    }
+    Ok((providers, priorities))
+}
+
 fn console_actions(
     context: &Context,
     variables: &Environment,
@@ -1223,34 +1288,7 @@ fn console_actions(
         workspace::console_file(&root, &directory, id, name, setting, options)
     };
     let mut actions = Vec::new();
-    let mut providers = BTreeMap::new();
-    for &id in tools {
-        let (tool, metadata) = plugin_metadata(context, id, &current[id])?;
-        // Default sync leaves the entries of a workspace tool alone.
-        if !options.undo && options.tools == "all" && tool.uses_workspace() {
-            continue;
-        }
-        providers.insert(id, (tool, metadata));
-    }
-    let priority_of = |tool: &Tool, metadata: &ConsolePlugin| {
-        tool.console_plugin
-            .as_ref()
-            .map_or(metadata.priority, |catalog| catalog.priority)
-    };
-    let mut priorities = BTreeMap::<&str, (i32, usize)>::new();
-    for (tool, metadata) in providers.values() {
-        if let Some(metadata) = metadata {
-            let priority = priority_of(tool, metadata);
-            let best = priorities
-                .entry(tool.console_slot(Some(metadata)))
-                .or_insert((priority, 0));
-            if priority > best.0 {
-                *best = (priority, 1);
-            } else if priority == best.0 {
-                best.1 += 1;
-            }
-        }
-    }
+    let (providers, priorities) = console_providers(context, tools, current, options)?;
     for (&id, (tool, metadata)) in &providers {
         let name = tool.console_slot(metadata.as_ref());
         // Written before the registration and removed after it, so that no
@@ -1430,10 +1468,11 @@ pub(super) fn refresh_console(
             ));
         }
         if let Err(error) = refresh {
-            let pending = error
-                .downcast_ref::<Refusal>()
-                .is_some_and(|refusal| refusal.code == "pending-operation");
-            warnings.push(if pending {
+            let code = error.downcast_ref::<Refusal>().map(|refusal| refusal.code);
+            warnings.push(if code == Some("console-module-unsafe") {
+                // An apply would refuse too.
+                format!("{}: {error}", file.display())
+            } else if code == Some("pending-operation") {
                 // An apply would refuse too; the reason names the recovery,
                 // whose final rerun is an explicit console apply.
                 let explicit = format!("then run asuite sync --hosts console --tools {id} --apply");

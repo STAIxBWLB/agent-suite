@@ -48,6 +48,9 @@ fn next_step(code: &str) -> Option<&'static str> {
         "changed-since-preview" | "file-changed" => {
             "Rerun asuite sync to preview the current state before retrying."
         }
+        "console-module-unsafe" => {
+            "Inspect the named path with ls -ld; Suite does not change the modes of an installed package."
+        }
         "empty-override" | "relative-override" | "invalid-skill-override" => {
             "Set the named override to an absolute path accepted by the host, or unset it and retry."
         }

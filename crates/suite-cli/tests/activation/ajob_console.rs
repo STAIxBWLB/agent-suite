@@ -3,9 +3,13 @@ use super::{
     Fixture, Value,
     achan::ACHAN,
     ajob::{MANIFEST, installed, refused, sync},
-    home_snapshot, json,
+    find, home_snapshot, json,
 };
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 mod recovery;
 
@@ -22,6 +26,11 @@ fn with_plugin() -> Fixture {
 }
 
 fn stage_plugin(f: &Fixture, version: &str) {
+    stage_plugin_with(f, version, 0o755);
+}
+
+/// Returns the warnings of the install about the console.
+fn stage_plugin_with(f: &Fixture, version: &str, console_mode: u32) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     manifest["version"] = json!(version);
     manifest["console_plugin"] = json!({"path": "console/plugin.ts", "api": 1});
@@ -29,8 +38,22 @@ fn stage_plugin(f: &Fixture, version: &str) {
     f.stage_with("ajob", version, &body, Some(manifest), |root| {
         fs::create_dir(root.join("console")).unwrap();
         fs::write(root.join("console/plugin.ts"), "export default {}\n").unwrap();
+        // Whatever the umask of the test run. The modes are in the digest.
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&root.join("console/plugin.ts"), 0o644);
+        mode(&root.join("console"), console_mode);
+        // The staging directory becomes the version directory.
+        for path in [
+            root,
+            root.parent().unwrap(),
+            root.parent().unwrap().parent().unwrap(),
+        ] {
+            mode(path, 0o755);
+        }
     });
-    f.checked(&["install", "ajob", "--version", version, "--json"]);
+    f.checked(&["install", "ajob", "--version", version, "--json"])["console_warnings"].clone()
 }
 
 fn console(f: &Fixture) -> PathBuf {
@@ -295,32 +318,104 @@ fn a_directory_that_the_console_ignores_is_refused() {
 }
 
 /// The console loads no plugin below a directory that others can write to.
+/// The console findings of status and doctor, which must agree, as (code, repair).
+fn console_findings(f: &Fixture) -> Vec<(String, String)> {
+    let found = |command: &[&str]| -> Vec<(String, String)> {
+        let report = f.checked(command);
+        let findings = report["findings"].as_array().unwrap().iter();
+        let text = |finding: &Value, key: &str| finding[key].as_str().unwrap().to_owned();
+        findings
+            .map(|finding| (text(finding, "code"), text(finding, "repair")))
+            .filter(|(code, _)| code.starts_with("console-"))
+            .collect()
+    };
+    let doctor = found(&["doctor", "--read-only", "--json"]);
+    assert_eq!(found(&["status", "--json"]), doctor);
+    doctor
+}
+
+fn unsafe_module(part: &Path) -> Vec<(String, String)> {
+    let part = part.canonicalize().unwrap();
+    let repair = format!("ls -ld -- '{}'", part.display());
+    vec![("console-module-unsafe".into(), repair)]
+}
+
+/// Everything a sync could write: the hosts, the console and the suite home.
+fn everything(f: &Fixture) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    let mut all = home_snapshot(&f._temp.path().canonicalize().unwrap());
+    all.retain(|path, _| path.extension().is_none_or(|extension| extension != "lock"));
+    all
+}
+
 #[test]
 fn a_module_that_others_can_replace_is_not_registered() {
     let f = with_plugin();
     let directory = set(&f, "jobs");
     let package = f.store.package_dir("ajob");
     let mode = |mode| fs::set_permissions(&package, fs::Permissions::from_mode(mode)).unwrap();
-    let found = || -> Vec<Value> {
-        let doctor = f.checked(&["doctor", "--read-only", "--json"]);
-        let findings = doctor["findings"].as_array().unwrap().iter();
-        findings
-            .filter(|finding| finding["code"] == "console-module-unsafe")
-            .map(|finding| finding["repair"].clone())
-            .collect()
-    };
     mode(0o775);
-    let before = home_snapshot(&console(&f));
-    let actions = refused(&f, &APPLY);
-    assert_eq!(changes(&actions), [(registration(&f), "refused".into())]);
-    assert_eq!(home_snapshot(&console(&f)), before);
+    let before = everything(&f);
+    let preview = sync(&f, &NAMED);
+    let mut actions = refused(&f, &APPLY);
+    assert_eq!(everything(&f), before);
+    // The other rows are hosts that are not installed.
+    let rows = actions.as_array_mut().unwrap();
+    rows.retain(|row| row["code"] != "host-not-installed");
+    assert_eq!(actions, preview);
+    for host in ["claude", "codex"] {
+        assert_eq!(find(&actions, host, "ajob")["change"], "skipped");
+        assert_eq!(
+            find(&actions, host, "ajob")["code"],
+            "console-module-unsafe"
+        );
+    }
+    let panel = find(&actions, "console", "ajob");
+    assert_eq!(panel["change"], "refused");
+    assert_eq!(panel["code"], "console-module-unsafe");
+    assert_eq!(panel["file"], json!(package.canonicalize().unwrap()));
+    assert!(!actions.to_string().contains("chmod"), "{actions}");
+    // Before the first registration, too.
+    assert_eq!(console_findings(&f), unsafe_module(&package));
+    // Without the console, the hosts do not depend on its panel.
+    sync(&f, &["--hosts", "claude", "--tools", "ajob", "--apply"]);
     mode(0o755);
     sync(&f, &APPLY);
     assert_workspace(&f, &directory);
-    assert_eq!(found(), Vec::<Value>::new());
+    assert_eq!(console_findings(&f), []);
+    // A repair that is refused is no repair, also for the workspace file.
     mode(0o775);
-    let part = package.canonicalize().unwrap();
-    assert_eq!(found(), [json!(format!("ls -ld -- '{}'", part.display()))]);
+    set(&f, "other");
+    assert_eq!(console_findings(&f), unsafe_module(&package));
+}
+
+#[test]
+fn an_unsafe_module_of_an_update_is_reported_before_an_apply() {
+    let f = with_plugin();
+    set(&f, "jobs");
+    sync(&f, &APPLY);
+    let registered = home_snapshot(&console(&f));
+    let warnings = stage_plugin_with(&f, "0.6.0", 0o775);
+    // The refresh of the install kept the previous registration.
+    assert_eq!(home_snapshot(&console(&f)), registered);
+    let part = f.store.package_dir("ajob").join("0.6.0/console");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains(part.canonicalize().unwrap().to_str().unwrap()));
+    assert!(!warning.contains("asuite sync"), "{warning}");
+    assert_eq!(console_findings(&f), unsafe_module(&part));
+    let before = everything(&f);
+    refused(&f, &APPLY);
+    assert_eq!(everything(&f), before);
+}
+
+#[test]
+fn an_unsafe_module_is_no_finding_without_a_console() {
+    let f = installed();
+    stage_plugin_with(&f, "0.5.0", 0o775);
+    set(&f, "jobs");
+    assert_eq!(console_findings(&f), []);
+    // The hosts do not wait for a console that is not there.
+    let actions = sync(&f, &APPLY);
+    assert_eq!(find(&actions, "claude", "ajob")["change"], "add");
 }
 
 #[test]

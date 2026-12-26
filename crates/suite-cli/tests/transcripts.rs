@@ -2,13 +2,9 @@ use semver::Version;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::mpsc::{self, Receiver},
-    thread,
-    time::{Duration, Instant},
+    process::{Command, ExitStatus, Output},
 };
 use suite_catalog::{
     catalog::Catalog,
@@ -17,13 +13,16 @@ use suite_catalog::{
 };
 use tempfile::TempDir;
 
+#[path = "transcripts/cases.rs"]
+mod cases;
+#[path = "transcripts/process.rs"]
+mod process;
+
+use cases::{expected_stream, messages, rows, transcript_bytes};
+
 const VERSION: &str = "1.0.0";
 const SOCKET_SENTINEL: &[u8] = b"occupied by a non-socket";
 const FALLBACK_MESSAGE: &str = "serving this session with a stdio backend";
-const FIXTURES: &str = "../../tests/transcripts/v1";
-/// No snapshot answers this method, so its reply shows that the backend runs.
-const READY: &[u8] =
-    b"{\"jsonrpc\":\"2.0\",\"id\":\"backend-ready\",\"method\":\"fixture/ready\"}\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
@@ -198,172 +197,9 @@ impl InstalledFixture {
                 .current_dir(case_file.parent().unwrap())
                 .env("ASUITE_TRANSCRIPT_CASE_CONFIG", case_file);
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdout = read_lines(child.stdout.take().unwrap());
-        let stderr = read_lines(child.stderr.take().unwrap());
-        let mut stdin = child.stdin.take().unwrap();
-        let mut received = String::new();
-        let exchanged = exchange(&mut stdin, &stdout, input, expected_count, &mut received);
-        drop(stdin);
-        // A failed exchange still ends the process and collects its output. An
-        // answer that came only after the end of the input does not repair it.
-        let status = wait(&mut child);
-        received.extend(rest(&stdout));
-        let stderr: String = rest(&stderr).collect();
-        let problem = match (exchanged, status) {
-            (Ok(()), Some(status)) => {
-                return Output {
-                    status,
-                    stdout: received.into_bytes(),
-                    stderr: stderr.into_bytes(),
-                };
-            }
-            (Err(problem), Some(_)) => problem,
-            (Ok(()), None) => "it did not end after the end of its input".into(),
-            (Err(problem), None) => format!("{problem}, and it did not end after that"),
-        };
-        panic!(
-            "{args:?} over {:?}: {problem}\nstdout: {received}\nstderr: {stderr}",
-            self.transport
-        );
+        process::run(&mut command, input, expected_count)
+            .unwrap_or_else(|problem| panic!("{args:?} over {:?}: {problem}", self.transport))
     }
-}
-
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-fn read_lines(stream: impl Read + Send + 'static) -> Receiver<String> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stream).split(b'\n') {
-            let Ok(bytes) = line else { break };
-            if bytes.is_empty() {
-                continue;
-            }
-            if sender
-                .send(String::from_utf8_lossy(&bytes).into_owned() + "\n")
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    receiver
-}
-
-/// The lines until the stream closes. A descendant can hold it open.
-fn rest(lines: &Receiver<String>) -> impl Iterator<Item = String> {
-    let deadline = Instant::now() + TIMEOUT;
-    std::iter::from_fn(move || {
-        lines
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()
-    })
-}
-
-/// Sends the input and reads the answers that must come while it is open.
-fn exchange(
-    stdin: &mut impl Write,
-    stdout: &Receiver<String>,
-    input: &[u8],
-    expected_count: usize,
-    received: &mut String,
-) -> Result<(), String> {
-    let mut send = |bytes: &[u8]| {
-        stdin
-            .write_all(bytes)
-            .and_then(|()| stdin.flush())
-            .map_err(|error| format!("it did not take the input: {error}"))
-    };
-    // The end of the input starts the shim's shutdown grace period. Input
-    // that only ends there must not also have to start the backend in it.
-    let terminated = input.ends_with(b"\n");
-    if !terminated {
-        send(READY)?;
-        let line = stdout
-            .recv_timeout(TIMEOUT)
-            .map_err(|error| format!("no answer to the readiness request: {error}"))?;
-        let ready: Value = serde_json::from_str(&line).unwrap_or_default();
-        // The shim answers for a backend that is gone with another code.
-        if ready["id"] != "backend-ready" || ready["error"]["code"] != -32601 {
-            return Err(format!("the backend is not ready: {line}"));
-        }
-    }
-    send(input)?;
-    if terminated {
-        for index in 1..=expected_count {
-            let line = stdout.recv_timeout(TIMEOUT).map_err(|error| {
-                format!(
-                    "no answer {index} of {expected_count} before the end of the input: {error}"
-                )
-            })?;
-            received.push_str(&line);
-        }
-    }
-    Ok(())
-}
-
-/// None when the process had to be killed.
-fn wait(child: &mut Child) -> Option<ExitStatus> {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Some(status);
-        }
-        if Instant::now() > deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn rows(file: &str) -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(FIXTURES)
-        .join(file);
-    fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-fn transcript_bytes(input: &Value) -> Vec<u8> {
-    match input {
-        Value::String(input) => input.as_bytes().to_vec(),
-        Value::Array(bytes) => bytes
-            .iter()
-            .map(|byte| byte.as_u64().expect("fixture input byte") as u8)
-            .collect(),
-        Value::Object(repetition) => {
-            let repeated = repetition["repeat"].as_str().unwrap();
-            let count = repetition["count"].as_u64().unwrap() as usize;
-            let suffix = repetition["suffix"].as_str().unwrap();
-            (repeated.repeat(count) + suffix).into_bytes()
-        }
-        _ => panic!("unsupported transcript input: {input}"),
-    }
-}
-
-fn messages(stream: &str) -> Vec<Value> {
-    stream
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-fn expected_stream(case: &Value) -> &str {
-    case.get("packageOutput")
-        .and_then(Value::as_str)
-        .or_else(|| case.get("output").and_then(Value::as_str))
-        .unwrap()
 }
 
 fn case_config(case: &Value) -> Value {
@@ -683,6 +519,10 @@ fn the_shim_ends_after_eof_when_the_backend_does_not_answer() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{transport:?}: {stderr}");
         assert!(output.stdout.is_empty(), "{transport:?}: {stderr}");
+        assert!(
+            process::appears(&temp.path().join("case.stalled")),
+            "{transport:?}: the backend did not stall: {stderr}"
+        );
         assert!(!stderr.contains(FALLBACK_MESSAGE), "{stderr}");
         assert_eq!(
             temp.path().join("case.shared").exists(),

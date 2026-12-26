@@ -35,6 +35,7 @@ def replay(reader, writer, case_path):
             request = json.loads(raw_line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             if "stall" in fixture:
+                Path(case_path).with_suffix(".stalled").touch()
                 # Ends with the test, which removes this file.
                 deadline = time.monotonic() + fixture["stall"]
                 while Path(__file__).exists() and time.monotonic() < deadline:

@@ -211,6 +211,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     let mut registrations = Vec::new();
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
+    let mut workspaces = BTreeMap::new();
     for &id in &tools {
         let tool = context.catalog.get(id).ok_or_else(|| {
             format!("unknown tool {id}; use an ID from the suite catalog or pass --tools all")
@@ -227,7 +228,9 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         // Check the setting of every named tool, also for a release without a
         // server, before the first host write.
         let workspace = if named_workspace {
-            load_workspace(context.store.home(), id)?
+            let setting = load_workspace(context.store.home(), id)?;
+            workspaces.insert(id, setting.clone());
+            setting
         } else {
             None
         };
@@ -288,6 +291,17 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             ));
         }
     }
+    // Known before the first host write, like an invalid workspace.
+    let visits_console = hosts.contains("console")
+        && (explicit_hosts
+            || hub_home(&home, &variables)
+                .is_ok_and(|hub| matches!(missing(&hub.join("console")), Ok(false))));
+    let refused_panels = if visits_console && !options.undo {
+        workspace::refused_panels(context, &tools, &current, &options)
+    } else {
+        BTreeSet::new()
+    };
+    let skill_tools = &tools - &refused_panels;
     let mut preview = Preview::default();
     let mut owned: Option<OwnedReceipts> = None;
     for host in hosts {
@@ -333,7 +347,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                     }
                 }
             }
-            match console_actions(context, &variables, &tools, &current, &options) {
+            match console_actions(context, &variables, &tools, &current, &workspaces, &options) {
                 Ok(results) => actions.extend(results),
                 Err(error) => actions.push(Action::new("console", "*").refused(error.as_ref())),
             }
@@ -565,6 +579,15 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             }
         }
         for registration in workspace::in_order(&registrations, &paths, host) {
+            if refused_panels.contains(registration.id.as_str()) {
+                let mut action = Action::new(host, &registration.id).skipped(
+                    "console-module-unsafe",
+                    "left alone, because the console panel of the tool is refused".into(),
+                );
+                action.file = first_file.clone();
+                actions.push(action);
+                continue;
+            }
             actions.push(registration.sync(&paths, host, &options, &variables, &mut preview));
         }
         // An undo leaves skill roots under a missing config root alone (the
@@ -607,7 +630,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             &environment,
             host,
             directory,
-            &tools,
+            &skill_tools,
             &current,
             &options,
         ) {
@@ -968,10 +991,13 @@ fn print_actions(
             continue;
         }
         report.section(host, Some(&detail.join(", ")));
+        let mut notes = BTreeSet::new();
         for action in shown {
             let (_, kind) = kind_of(&action.target);
             let mut text = format!("{kind} {} {}", action.tool, tense(mode, &action.change));
-            if kind == "skill"
+            // A console change with a note is one of two files.
+            let note = action.reason.as_deref().filter(|_| kind == "console");
+            if (kind == "skill" || note.is_some())
                 && let Some(file) = &action.file
             {
                 text.push_str(&format!(" {}", tilde(file, home)));
@@ -982,6 +1008,10 @@ fn print_actions(
                 Role::Value
             };
             report.note(&text, Some(role));
+            notes.extend(note);
+        }
+        for note in notes {
+            report.note(note, Some(Role::Hint));
         }
     }
 
@@ -1145,17 +1175,6 @@ fn plugin_metadata<'a>(
     Ok((tool, metadata))
 }
 
-fn slot<'a>(tool: &'a Tool, metadata: Option<&'a ConsolePlugin>) -> &'a str {
-    metadata
-        .and_then(|metadata| metadata.tool.as_deref())
-        .or_else(|| {
-            tool.console_plugin
-                .as_ref()
-                .and_then(|metadata| metadata.tool.as_deref())
-        })
-        .unwrap_or(&tool.id)
-}
-
 fn plugin(
     context: &Context,
     tool: &Tool,
@@ -1167,12 +1186,25 @@ fn plugin(
     if !module.is_file() {
         return Err(format!("{id} console module is not a regular file").into());
     }
+    // ponytail: only for a workspace tool. A default sync would fail for the
+    // others without a repair; extend it with the install modes (#279).
+    if tool.uses_workspace()
+        && let Some(file) = console::refused_module_path(&module)?
+    {
+        return Err(Box::new(Refusal {
+            code: "console-module-unsafe",
+            file,
+            reason: format!(
+                "the console loads no {id} panel while others own or can write to this path, and the modes inside a package are part of its checksum"
+            ),
+        }));
+    }
     let api = metadata.api.ok_or_else(|| {
         format!("{id} has no console plugin API in its manifest or catalog entry")
     })?;
     Ok(console::Plugin {
         api,
-        tool: slot(tool, Some(metadata)).into(),
+        tool: tool.console_slot(Some(metadata)).into(),
         sha256: file_digest(&module).map_err(|error| format!(
             "hash console module {} for {id} {version}: {error}; inspect its permissions or reinstall", module.display()
         ))?,
@@ -1189,31 +1221,48 @@ pub(super) fn package_path(
     context.store.package_asset(tool, version, relative)
 }
 
-fn console_actions(
-    context: &Context,
-    variables: &Environment,
-    tools: &BTreeSet<&str>,
+/// Only Suite registers the plugin of a workspace tool. Other tools' setups
+/// also write their slots, and share a lock file with Suite.
+fn apply_console(tool: &Tool, plan: console::Plan) -> Result<()> {
+    if tool.uses_workspace() {
+        console::apply_unshared(plan)
+    } else {
+        console::apply(plan)
+    }
+}
+
+type Providers<'a> = BTreeMap<&'a str, (&'a Tool, Option<ConsolePlugin>)>;
+type Priorities = BTreeMap<String, (i32, usize)>;
+
+fn priority_of(tool: &Tool, metadata: &ConsolePlugin) -> i32 {
+    tool.console_plugin
+        .as_ref()
+        .map_or(metadata.priority, |catalog| catalog.priority)
+}
+
+/// The packages this sync considers for the console, and for each slot the best
+/// priority with the number of packages that have it.
+fn console_providers<'a>(
+    context: &'a Context,
+    tools: &BTreeSet<&'a str>,
     current: &BTreeMap<String, Version>,
     options: &Options,
-) -> Result<Vec<Action>> {
-    let (root, directory) = console_locations(context, variables)?;
-    let mut actions = Vec::new();
-    let mut providers = BTreeMap::new();
+) -> Result<(Providers<'a>, Priorities)> {
+    let mut providers = Providers::new();
     for &id in tools {
         let (tool, metadata) = plugin_metadata(context, id, &current[id])?;
+        // Default sync leaves the entries of a workspace tool alone.
+        if !options.undo && options.tools == "all" && tool.uses_workspace() {
+            continue;
+        }
         providers.insert(id, (tool, metadata));
     }
-    let priority_of = |tool: &Tool, metadata: &ConsolePlugin| {
-        tool.console_plugin
-            .as_ref()
-            .map_or(metadata.priority, |catalog| catalog.priority)
-    };
-    let mut priorities = BTreeMap::<&str, (i32, usize)>::new();
+    let mut priorities = Priorities::new();
     for (tool, metadata) in providers.values() {
         if let Some(metadata) = metadata {
             let priority = priority_of(tool, metadata);
             let best = priorities
-                .entry(slot(tool, Some(metadata)))
+                .entry(tool.console_slot(Some(metadata)).into())
                 .or_insert((priority, 0));
             if priority > best.0 {
                 *best = (priority, 1);
@@ -1222,15 +1271,58 @@ fn console_actions(
             }
         }
     }
+    Ok((providers, priorities))
+}
+
+fn console_actions(
+    context: &Context,
+    variables: &Environment,
+    tools: &BTreeSet<&str>,
+    current: &BTreeMap<String, Version>,
+    workspaces: &BTreeMap<&str, Option<String>>,
+    options: &Options,
+) -> Result<Vec<Action>> {
+    let (root, directory) = console_locations(context, variables)?;
+    let workspace_file = |id: &str, name: &str| {
+        let setting = workspaces.get(id).and_then(Option::as_deref);
+        workspace::console_file(&root, &directory, id, name, setting, options)
+    };
+    let mut actions = Vec::new();
+    let (providers, priorities) = console_providers(context, tools, current, options)?;
     for (&id, (tool, metadata)) in &providers {
-        let name = slot(tool, metadata.as_ref());
+        let name = tool.console_slot(metadata.as_ref());
+        // Written before the registration and removed after it, so that no
+        // registered plugin gets a workspace that is about to change. Only the
+        // package that gets the slot writes it, once it can be registered.
+        if !options.undo
+            && tool.uses_workspace()
+            && metadata
+                .as_ref()
+                .filter(|metadata| priorities[name] == (priority_of(tool, metadata), 1))
+                .and_then(|metadata| plugin(context, tool, &current[id], metadata).ok())
+                .is_some_and(|plugin| console::plan(&root, &directory, &plugin, true).is_ok())
+            && let Some(action) = workspace_file(id, name)
+        {
+            let refused = action.change == "refused";
+            actions.push(action);
+            if refused {
+                continue;
+            }
+        }
         let mut action = Action::new("console", id);
         action.file = Some(root.join(format!("{name}.json")));
+        let mut removed = None;
         let result = if options.undo {
             console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))
                 .and_then(|owned| Ok(owned || console::pending_undo(&root, &directory, name)?))
                 .and_then(|owned| {
-                    if owned {
+                    if owned && tool.uses_workspace() {
+                        console::undo_unshared(&root, &directory, name, || {
+                            removed = Some(workspace_file(id, name));
+                            !matches!(&removed, Some(Some(file)) if file.change == "refused")
+                        })
+                        .map(Some)
+                    } else if owned {
                         console::undo(&root, &directory, name).map(Some)
                     } else {
                         Ok(None)
@@ -1280,7 +1372,7 @@ fn console_actions(
                     })?;
                     let change = plan.change;
                     if options.apply {
-                        console::apply(plan)?;
+                        apply_console(tool, plan)?;
                     }
                     Ok(Some(change))
                 })
@@ -1288,12 +1380,25 @@ fn console_actions(
         } else {
             Ok(None)
         };
+        let refused = result.is_err();
         match result {
-            Ok(None) => continue,
-            Ok(Some(change)) => action.change = change.into(),
-            Err(error) => action = action.refused(error.as_ref()),
+            Ok(None) => {}
+            Ok(Some(change)) => {
+                action.change = change.into();
+                if tool.uses_workspace() {
+                    action = workspace::restart_note(action);
+                }
+                actions.push(action);
+            }
+            Err(error) => actions.push(action.refused(error.as_ref())),
         }
-        actions.push(action);
+        if let Some(removed) = removed {
+            actions.extend(removed);
+        } else if options.undo && !refused && tool.uses_workspace() && id != "achan" {
+            // Without a registration, the file can still be there on its own.
+            // achan has no console plugin, so no such file is its own.
+            actions.extend(workspace_file(id, name));
+        }
     }
     Ok(actions)
 }
@@ -1318,9 +1423,10 @@ pub(super) fn refresh_console(
         let mut file = root.join(format!("{id}.json"));
         let mut pending = false;
         let mut conflict = None;
+        let mut unprovided = false;
         let refresh = (|| -> Result<()> {
             let (tool, metadata) = plugin_metadata(context, id, version)?;
-            let name = slot(tool, metadata.as_ref());
+            let name = tool.console_slot(metadata.as_ref());
             file = root.join(format!("{name}.json"));
             // A foreign edit during the undo makes --undo refuse: name the
             // receipt and its before image instead.
@@ -1333,11 +1439,12 @@ pub(super) fn refresh_console(
                 return Ok(());
             }
             if console::owned_by_package(&root, &directory, name, &context.store.package_dir(id))? {
-                let metadata = metadata.as_ref().ok_or_else(|| {
-                    format!("{id} {version} has no module for its managed console manifest")
-                })?;
+                let Some(metadata) = metadata.as_ref() else {
+                    unprovided = true;
+                    return Ok(());
+                };
                 let plugin = plugin(context, tool, version, metadata)?;
-                console::apply(console::plan(&root, &directory, &plugin, false)?)?;
+                apply_console(tool, console::plan(&root, &directory, &plugin, false)?)?;
             }
             Ok(())
         })();
@@ -1354,11 +1461,18 @@ pub(super) fn refresh_console(
                 file.display()
             ));
         }
+        if unprovided {
+            warnings.push(format!(
+                "{}: {id} {version} has no console plugin, so the console still loads the one of another version; run asuite sync --hosts console --tools {id} --undo to remove it, then restart the console",
+                file.display()
+            ));
+        }
         if let Err(error) = refresh {
-            let pending = error
-                .downcast_ref::<Refusal>()
-                .is_some_and(|refusal| refusal.code == "pending-operation");
-            warnings.push(if pending {
+            let code = error.downcast_ref::<Refusal>().map(|refusal| refusal.code);
+            warnings.push(if code == Some("console-module-unsafe") {
+                // An apply would refuse too.
+                format!("{}: {error}", file.display())
+            } else if code == Some("pending-operation") {
                 // An apply would refuse too; the reason names the recovery,
                 // whose final rerun is an explicit console apply.
                 let explicit = format!("then run asuite sync --hosts console --tools {id} --apply");

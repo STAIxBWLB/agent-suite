@@ -4,6 +4,8 @@ mod abot;
 mod achan;
 #[path = "activation/ajob.rs"]
 mod ajob;
+#[path = "activation/ajob_console.rs"]
+mod ajob_console;
 #[path = "activation/alean.rs"]
 mod alean;
 #[path = "activation/arev.rs"]
@@ -57,6 +59,9 @@ struct Fixture {
 impl Fixture {
     fn new(catalog: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        // Like a home directory, whatever the umask: the console loads no
+        // module below a directory that others can write to.
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let root = temp.path().canonicalize().unwrap();
         let catalog_path = root.join("suite");
         fs::create_dir(&catalog_path).unwrap();

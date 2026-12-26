@@ -243,25 +243,32 @@ pub fn status(
         }
         let plugin = tool.plugin_for(manifest.as_ref());
         let console = current.as_ref().zip(plugin).and_then(|(version, plugin)| {
-            let slot = plugin
-                .tool
-                .as_deref()
-                .or_else(|| {
-                    tool.console_plugin
-                        .as_ref()
-                        .and_then(|plugin| plugin.tool.as_deref())
-                })
-                .unwrap_or(id);
             console_alignment(
                 store,
                 tool,
                 version,
-                slot,
+                tool.console_slot(Some(plugin)),
                 plugin,
                 &console_root,
                 &mut findings,
             )
         });
+        if let Some(version) = current
+            .as_ref()
+            .filter(|_| plugin.is_none() && manifest_known)
+        {
+            findings.extend(console_unprovided(store, tool, version, &console_root));
+        }
+        if current.is_some() && tool.uses_workspace() && (plugin.is_some() || manifest_known) {
+            // The apply that this advises would refuse the panel, too.
+            let refused = console
+                .as_ref()
+                .is_some_and(|alignment| alignment.state == "console-module-unsafe");
+            findings.extend(
+                console_workspace(store, tool, plugin, &console_root)
+                    .filter(|finding| !(refused && finding.repair.ends_with(" --apply"))),
+            );
+        }
         let skills = current
             .as_ref()
             .zip(
@@ -1007,6 +1014,121 @@ struct InstalledPlugin {
     sha256: String,
 }
 
+/// An interrupted undo, which `conflict` names the receipt of when another
+/// writer changed the manifest since.
+fn console_undo(id: &str, path: &Path, conflict: Option<&Path>) -> Finding {
+    let undo = format!("asuite sync --hosts console --tools {id} --undo");
+    match conflict {
+        Some(receipt) => finding(
+            "console-undo-conflict",
+            format!(
+                "Console manifest {} changed during an interrupted undo. Keep a copy if the edit matters, {}, then run {undo}.",
+                path.display(),
+                console::restore_before_step(receipt)
+            ),
+            format!("ls -ld -- {} {}", shell_quote(path), shell_quote(receipt)),
+        ),
+        None => finding(
+            "console-undo-pending",
+            format!(
+                "An interrupted undo of console manifest {} is pending. Finish it before applying again.",
+                path.display()
+            ),
+            undo,
+        ),
+    }
+}
+
+/// A registration of another version that stays after a rollback to a version
+/// without a plugin.
+fn console_unprovided(
+    store: &Store,
+    tool: &Tool,
+    version: &Version,
+    plugins: &Path,
+) -> Option<Finding> {
+    let id = &tool.id;
+    let slot = tool.console_slot(None);
+    let receipts = store.home().join("receipts");
+    let file = plugins.join(format!("{slot}.json"));
+    if !console::registered_by(plugins, &receipts, slot, &store.package_dir(id)).unwrap_or(false) {
+        return None;
+    }
+    if console::pending_undo(plugins, &receipts, slot).unwrap_or(false) {
+        let conflict = console::pending_undo_conflict(plugins, &receipts, slot).ok()?;
+        return Some(console_undo(id, &file, conflict.as_deref()));
+    }
+    Some(finding(
+        "console-version-skew",
+        format!(
+            "{} is the console plugin of another version, and {id} {version} has none",
+            file.display()
+        ),
+        format!("asuite sync --hosts console --tools {id} --undo"),
+    ))
+}
+
+/// The workspace file that Suite wrote for a console plugin follows the setting.
+/// An invalid setting has its own finding.
+fn console_workspace(
+    store: &Store,
+    tool: &Tool,
+    plugin: Option<&ConsolePlugin>,
+    plugins: &Path,
+) -> Option<Finding> {
+    let id = &tool.id;
+    let slot = tool.console_slot(plugin);
+    let receipts = store.home().join("receipts");
+    let registered =
+        console::registered_by(plugins, &receipts, slot, &store.package_dir(id)).unwrap_or(false);
+    // The undo of the registration removes this file too, and has its finding.
+    if registered
+        && (plugin.is_none() || console::pending_undo(plugins, &receipts, slot).unwrap_or(false))
+    {
+        return None;
+    }
+    let setting = match plugin {
+        Some(_) => crate::service::load_workspace(store.home(), id).ok()?,
+        None => None,
+    };
+    let root = console::workspaces_root(plugins);
+    let file = root.join(format!("{slot}.json"));
+    let undo = format!("asuite sync --hosts console --tools {id} --undo");
+    let (detail, repair) = match console::workspace_skew(&root, &receipts, slot, setting.as_deref())
+    {
+        Ok(None) => return None,
+        Ok(Some(_)) if plugin.is_none() => (
+            format!(
+                "{} is left from a console plugin, and the active {id} has none",
+                file.display()
+            ),
+            undo,
+        ),
+        // The interrupted removal of a file whose plugin stays registered
+        // followed the setting instead.
+        Ok(Some(Operation::Undo)) if !registered => (
+            format!(
+                "an interrupted undo of the {id} console plugin left {}",
+                file.display()
+            ),
+            undo,
+        ),
+        Ok(Some(_)) => (
+            format!(
+                "{} does not match the tools.{id}.workspace setting",
+                file.display()
+            ),
+            format!("asuite sync --hosts console --tools {id} --apply"),
+        ),
+        // Sync refuses the file for the same reason.
+        Err(error) => (
+            error.to_string(),
+            format!("ls -ld -- {}", shell_quote(&file)),
+        ),
+    };
+    Some(finding("console-workspace-skew", detail, repair))
+}
+
 fn console_alignment(
     store: &Store,
     tool: &Tool,
@@ -1019,6 +1141,14 @@ fn console_alignment(
     let path = root.join(format!("{slot}.json"));
     let module_root = store.version_dir(&tool.id, version);
     let mut conflict = None;
+    // Of the active release, whatever is registered: an apply registers that one.
+    let refused = tool
+        .uses_workspace()
+        .then(|| {
+            let module = store.package_asset(tool, version, Path::new(&declared.path));
+            console::refused_module_path(&module.ok()?).ok()?
+        })
+        .flatten();
     let mut inspect = || -> Result<Option<&'static str>> {
         if let Some(receipt) =
             console::pending_undo_conflict(root, &store.home().join("receipts"), slot)?
@@ -1035,7 +1165,9 @@ fn console_alignment(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(owned.then_some("console-manifest-missing"));
+                // Without a console, there is nothing to register the panel in.
+                let expected = refused.is_some() && root.parent().is_some_and(Path::is_dir);
+                return Ok((owned || expected).then_some("console-manifest-missing"));
             }
             Err(error) => return Err(error.into()),
         };
@@ -1063,7 +1195,18 @@ fn console_alignment(
         Ok(Some("aligned"))
     };
     let state = match inspect() {
-        Ok(state) => state?,
+        Ok(state) => match state? {
+            "aligned"
+            | "console-version-skew"
+            | "console-hash-skew"
+            | "console-manifest-missing"
+            | "console-entry-drift"
+                if refused.is_some() =>
+            {
+                "console-module-unsafe"
+            }
+            state => state,
+        },
         Err(error) => {
             findings.push(finding(
                 "console-manifest-unreadable",
@@ -1077,27 +1220,17 @@ fn console_alignment(
             "unreadable"
         }
     };
-    if state == "console-undo-conflict"
-        && let Some(receipt) = &conflict
-    {
+    if matches!(state, "console-undo-conflict" | "console-undo-pending") {
+        findings.push(console_undo(&tool.id, &path, conflict.as_deref()));
+    } else if let Some(part) = refused.filter(|_| state == "console-module-unsafe") {
         findings.push(finding(
             state,
             format!(
-                "Console manifest {} changed during an interrupted undo. Keep a copy if the edit matters, {}, then run asuite sync --hosts console --tools {} --undo.",
-                path.display(),
-                console::restore_before_step(receipt),
-                tool.id
+                "The console does not load the {} panel, because others own or can write to {}; the modes inside a package are part of its checksum",
+                tool.id,
+                part.display()
             ),
-            format!("ls -ld -- {} {}", shell_quote(&path), shell_quote(receipt)),
-        ));
-    } else if state == "console-undo-pending" {
-        findings.push(finding(
-            state,
-            format!(
-                "An interrupted undo of console manifest {} is pending. Finish it before applying again.",
-                path.display()
-            ),
-            format!("asuite sync --hosts console --tools {} --undo", tool.id),
+            format!("ls -ld -- {}", shell_quote(&part)),
         ));
     } else if state == "console-tool-slot-mismatch" {
         findings.push(finding(

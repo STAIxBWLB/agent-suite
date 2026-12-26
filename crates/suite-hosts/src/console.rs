@@ -7,6 +7,9 @@ use crate::{
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+mod access;
+pub use access::{check_console_reads, refused_module_path};
+
 const OWNER: &str = "asuite";
 
 #[derive(Serialize)]
@@ -29,6 +32,12 @@ pub struct Plan {
 
 pub fn root(hub: &Path) -> Result<PathBuf> {
     Ok(canonical(hub)?.join("console/plugins"))
+}
+
+/// Where the console reads the workspace of a plugin, next to the `plugins`
+/// directory that [`root`] names.
+pub fn workspaces_root(plugins: &Path) -> PathBuf {
+    plugins.with_file_name("workspaces")
 }
 
 /// Refuse an explicit arev takeover until the upstream writer releases its slot.
@@ -85,21 +94,20 @@ fn target(root: &Path, tool: &str) -> Result<Target> {
 }
 
 pub fn owned_by_package(root: &Path, directory: &Path, tool: &str, package: &Path) -> Result<bool> {
+    // A slot with an interrupted undo is not refreshed implicitly: only
+    // `asuite sync --undo` finishes it, or an explicit apply plans over it.
+    Ok(!pending_undo(root, directory, tool)? && registered_by(root, directory, tool, package)?)
+}
+
+/// Whether the slot has an asuite receipt for a module of `package`, also while
+/// its undo is interrupted.
+pub fn registered_by(root: &Path, directory: &Path, tool: &str, package: &Path) -> Result<bool> {
     let target = target(root, tool)?;
     let path = receipt::receipt_path(directory, &target)?;
     let (_, stored) = receipt::read_receipt(&path, &target)?;
     let Some(stored) = stored.filter(|receipt| receipt.owner.as_deref() == Some(OWNER)) else {
         return Ok(false);
     };
-    // A slot with an interrupted undo is not refreshed implicitly: only
-    // `asuite sync --undo` finishes it, or an explicit apply plans over it.
-    if stored
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.kind == Operation::Undo)
-    {
-        return Ok(false);
-    }
     let manifest: serde_json::Value = serde_json::from_str(&stored.after.text("{}")?)?;
     Ok(manifest["module"]
         .as_str()
@@ -313,47 +321,177 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
     })
 }
 
-pub fn apply(plan: Plan) -> Result<()> {
-    fs_safe::with_config_lock(&plan.file, || {
-        let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
-        if image != plan.prior_receipt
-            || fs_safe::read_image(&plan.file, CONFIG_LIMIT)? != plan.before
-        {
-            return Err(refuse(
-                "changed-since-preview",
-                &plan.file,
-                "console manifest or receipt changed since preview",
-            ));
-        }
-        if plan.change == "unchanged"
-            && existing
-                .as_ref()
-                .is_some_and(|receipt| receipt.pending.is_none() && receipt == &plan.receipt)
-        {
-            return Ok(());
-        }
-        let mut completed = plan.receipt.clone();
-        completed.pending = None;
-        let mut journal = completed.clone();
-        journal.pending = Some(Pending {
-            kind: Operation::Apply,
-            start: receipt::image_digest(&plan.before)?,
-            result: receipt::image_digest(&plan.after)?,
-        });
-        let pending = receipt::write_receipt(&plan.path, &image, Some(&journal))?;
-        if let Err(error) = fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.before, &plan.after) {
-            fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
-            return Err(error);
-        }
-        match receipt::write_receipt(&plan.path, &pending, Some(&completed)) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
-                fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
-                Err(error)
+/// Plan the workspace file of one plugin, or its removal without a workspace.
+/// `None` means that Suite does not own the slot: there is nothing to remove, or
+/// a file without a receipt, which is never adopted.
+///
+/// The file has no content besides the setting, so an interrupted operation is
+/// planned over and a file that someone deleted is written again.
+pub fn plan_workspace(
+    root: &Path,
+    directory: &Path,
+    tool: &str,
+    workspace: Option<&str>,
+) -> Result<Option<Plan>> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (prior_receipt, previous) = receipt::read_receipt(&path, &target)?;
+    // The presence is enough here: a file of someone else is never read, and
+    // one that appears later does not match the plan.
+    if previous.is_none()
+        && (workspace.is_none() || fs_safe::check_path(&target.file, false)?.is_some())
+    {
+        return Ok(None);
+    }
+    let before = if previous.is_none() {
+        Image::absent()
+    } else {
+        fs_safe::read_image(&target.file, CONFIG_LIMIT)?
+    };
+    match &previous {
+        None => {}
+        Some(previous) => {
+            if previous.owner.as_deref() != Some(OWNER) {
+                return Err(refuse(
+                    "invalid-receipt",
+                    &target.file,
+                    "console workspace receipt belongs to another writer",
+                ));
+            }
+            let live = receipt::image_digest(&before)?;
+            let written = before.bytes.is_none()
+                || previous.pending.as_ref().map_or_else(
+                    || before == previous.after,
+                    |pending| live == pending.start || live == pending.result,
+                );
+            if !written {
+                return Err(refuse(
+                    "managed-entry-changed",
+                    &target.file,
+                    format!(
+                        "{} changed since Suite wrote it; keep a copy if the edit matters, delete the file, then rerun the command",
+                        target.file.display()
+                    ),
+                ));
             }
         }
-    })
+    }
+    let after = match workspace {
+        Some(workspace) => {
+            let content = serde_json::json!({ "api": 1, "workspace": workspace });
+            Image::new(
+                format!("{}\n", serde_json::to_string_pretty(&content)?),
+                0o600,
+            )
+        }
+        None => Image::absent(),
+    };
+    let change = if workspace.is_none() {
+        "remove"
+    } else if before == after {
+        "unchanged"
+    } else if before.bytes.is_none() {
+        "add"
+    } else {
+        "replace"
+    };
+    Ok(Some(Plan {
+        file: target.file.clone(),
+        change,
+        path,
+        prior_receipt,
+        before,
+        receipt: Receipt {
+            version: 1,
+            intent: receipt::digest(&(&target.host, &target.file, &target.name, workspace))?,
+            target,
+            owner: Some(OWNER.into()),
+            before: Image::absent(),
+            after: after.clone(),
+            origin: None,
+            pending: None,
+        },
+        after,
+    }))
+}
+
+/// The operation that settles a workspace file that Suite wrote and that does
+/// not match the setting: the interrupted one, or an apply.
+pub fn workspace_skew(
+    root: &Path,
+    directory: &Path,
+    tool: &str,
+    workspace: Option<&str>,
+) -> Result<Option<Operation>> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let Some(stored) = receipt::read_receipt(&path, &target)?.1 else {
+        return Ok(None);
+    };
+    if let Some(pending) = stored.pending {
+        return Ok(Some(pending.kind));
+    }
+    check_console_reads(root)?;
+    Ok(plan_workspace(root, directory, tool, workspace)?
+        .is_some_and(|plan| plan.change != "unchanged")
+        .then_some(Operation::Apply))
+}
+
+pub fn apply(plan: Plan) -> Result<()> {
+    let file = plan.file.clone();
+    fs_safe::with_config_lock(&file, || write(plan))
+}
+
+/// [`apply`] for a file that only Suite writes. The caller holds the store
+/// lock, so it needs no lock file, which a killed writer would leave in the
+/// way of the retry.
+pub fn apply_unshared(plan: Plan) -> Result<()> {
+    write(plan)
+}
+
+fn write(plan: Plan) -> Result<()> {
+    let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
+    if image != plan.prior_receipt || fs_safe::read_image(&plan.file, CONFIG_LIMIT)? != plan.before
+    {
+        return Err(refuse(
+            "changed-since-preview",
+            &plan.file,
+            "console manifest or receipt changed since preview",
+        ));
+    }
+    if plan.change == "unchanged"
+        && existing
+            .as_ref()
+            .is_some_and(|receipt| receipt.pending.is_none() && receipt == &plan.receipt)
+    {
+        return Ok(());
+    }
+    let mut completed = plan.receipt.clone();
+    completed.pending = None;
+    let mut journal = completed.clone();
+    let remove = plan.change == "remove";
+    journal.pending = Some(Pending {
+        kind: if remove {
+            Operation::Undo
+        } else {
+            Operation::Apply
+        },
+        start: receipt::image_digest(&plan.before)?,
+        result: receipt::image_digest(&plan.after)?,
+    });
+    let pending = receipt::write_receipt(&plan.path, &image, Some(&journal))?;
+    if let Err(error) = fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.before, &plan.after) {
+        fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
+        return Err(error);
+    }
+    match receipt::write_receipt(&plan.path, &pending, (!remove).then_some(&completed)) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;
+            fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
+            Err(error)
+        }
+    }
 }
 
 pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
@@ -363,51 +501,71 @@ pub fn undo(root: &Path, directory: &Path, tool: &str) -> Result<&'static str> {
         return Ok("unchanged");
     }
     fs_safe::with_config_lock(&target.file, || {
-        let (image, Some(mut stored)) = receipt::read_receipt(&path, &target)? else {
-            return Ok("unchanged");
-        };
-        if stored.owner.as_deref() != Some(OWNER) {
-            return Err(refuse(
-                "invalid-receipt",
-                &target.file,
-                "console receipt belongs to another writer",
-            ));
-        }
-        let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
-        let change = if stored.before.bytes.is_none() {
-            "removed"
-        } else {
-            "restored"
-        };
-        let digest = receipt::image_digest(&current)?;
-        let mut interrupted_apply = false;
-        if let Some(pending) = &stored.pending {
-            if pending.kind == Operation::Undo && digest == pending.result {
-                receipt::write_receipt(&path, &image, None)?;
-                return Ok(change);
-            }
-            if digest != pending.start && digest != pending.result {
-                return Err(foreign_edit(&target.file, &path, &pending.kind));
-            }
-            // An interrupted apply left its start or result; an undo that
-            // stopped after its journal left its start. Both are owned.
-            interrupted_apply = pending.kind == Operation::Apply || digest == pending.start;
-        }
-        if !interrupted_apply && current != stored.after {
-            return Err(refuse(
-                "managed-entry-changed",
-                &target.file,
-                "console manifest changed since installation; preview asuite sync --hosts console and apply the intended replacement",
-            ));
-        }
-        stored.pending = Some(Pending {
-            kind: Operation::Undo,
-            start: digest,
-            result: receipt::image_digest(&stored.before)?,
-        });
-        let journal = receipt::write_receipt(&path, &image, Some(&stored))?;
-        fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &stored.before)?;
-        receipt::write_receipt(&path, &journal, None)?;
-        Ok(change)
+        undo_unshared(root, directory, tool, || true)
     })
+}
+
+/// [`undo`] for a file that only Suite writes, see [`apply_unshared`].
+///
+/// `dependents` runs once the file is undone and removes what belongs to the
+/// slot. The journal stays until it returns true, so that an undo that stops
+/// anywhere is still reported as one.
+pub fn undo_unshared(
+    root: &Path,
+    directory: &Path,
+    tool: &str,
+    dependents: impl FnOnce() -> bool,
+) -> Result<&'static str> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (image, Some(mut stored)) = receipt::read_receipt(&path, &target)? else {
+        return Ok("unchanged");
+    };
+    if stored.owner.as_deref() != Some(OWNER) {
+        return Err(refuse(
+            "invalid-receipt",
+            &target.file,
+            "console receipt belongs to another writer",
+        ));
+    }
+    let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+    let change = if stored.before.bytes.is_none() {
+        "removed"
+    } else {
+        "restored"
+    };
+    let digest = receipt::image_digest(&current)?;
+    let mut interrupted_apply = false;
+    if let Some(pending) = &stored.pending {
+        if pending.kind == Operation::Undo && digest == pending.result {
+            if dependents() {
+                receipt::write_receipt(&path, &image, None)?;
+            }
+            return Ok(change);
+        }
+        if digest != pending.start && digest != pending.result {
+            return Err(foreign_edit(&target.file, &path, &pending.kind));
+        }
+        // An interrupted apply left its start or result; an undo that
+        // stopped after its journal left its start. Both are owned.
+        interrupted_apply = pending.kind == Operation::Apply || digest == pending.start;
+    }
+    if !interrupted_apply && current != stored.after {
+        return Err(refuse(
+            "managed-entry-changed",
+            &target.file,
+            "console manifest changed since installation; preview asuite sync --hosts console and apply the intended replacement",
+        ));
+    }
+    stored.pending = Some(Pending {
+        kind: Operation::Undo,
+        start: digest,
+        result: receipt::image_digest(&stored.before)?,
+    });
+    let journal = receipt::write_receipt(&path, &image, Some(&stored))?;
+    fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &stored.before)?;
+    if dependents() {
+        receipt::write_receipt(&path, &journal, None)?;
+    }
+    Ok(change)
 }

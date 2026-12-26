@@ -87,14 +87,28 @@ impl Tool {
             .or_else(|| self.mcp.as_ref().filter(|_| !self.uses_workspace()))
     }
 
+    /// The console slot of `plugin`, which its manifest, the catalog or the
+    /// tool itself names.
+    pub fn console_slot<'a>(&'a self, plugin: Option<&'a ConsolePlugin>) -> &'a str {
+        plugin
+            .and_then(|plugin| plugin.tool.as_deref())
+            .or_else(|| self.console_plugin.as_ref()?.tool.as_deref())
+            .unwrap_or(&self.id)
+    }
+
     pub fn plugin_for<'a>(&'a self, manifest: Option<&'a Manifest>) -> Option<&'a ConsolePlugin> {
-        // The console registration contract cannot pass a workspace.
-        if self.uses_workspace() {
+        // achan reads ACHAN_WORKSPACE, not the workspace that the console passes.
+        if self.uses_workspace() && self.id == "achan" {
             return None;
         }
+        // The releases ajob 0.1.0 to 0.4.0 without a plugin stay selectable.
         manifest
             .and_then(|m| m.console_plugin.as_ref())
-            .or(self.console_plugin.as_ref())
+            .or_else(|| {
+                self.console_plugin
+                    .as_ref()
+                    .filter(|_| !self.uses_workspace())
+            })
     }
 
     pub fn uses_mcp_shim(&self) -> bool {

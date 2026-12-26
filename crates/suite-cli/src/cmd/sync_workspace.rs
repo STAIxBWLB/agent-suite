@@ -1,9 +1,21 @@
 //! Finish interrupted registrations first, across ordinary and workspace tools.
-use super::{Action, Context, OWNER, Options, change_name, suite_path_error};
-use std::path::{Path, PathBuf};
-use suite_catalog::{Result, manifest::Mcp};
+use super::{
+    Action, Context, OWNER, Options, change_name, console_providers, plugin, priority_of,
+    suite_path_error,
+};
+use semver::Version;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use suite_catalog::{
+    Result,
+    catalog::Tool,
+    manifest::{ConsolePlugin, Mcp},
+};
 use suite_hosts::{
-    Refusal,
+    Refusal, console,
     entry::{Change, Preview, apply_entry, inspect_entry, pending_written, read_entry_receipt},
     paths::{Environment, HostPaths},
     receipt::{Receipt, Target},
@@ -18,7 +30,7 @@ enum Previous {
 }
 
 pub(super) struct Registration {
-    id: String,
+    pub(super) id: String,
     launcher: PathBuf,
     mcp: Mcp,
     launch: Launch,
@@ -28,6 +40,106 @@ enum Launch {
     Workspace(Option<String>),
     Direct,
     Shim,
+}
+
+/// The console reads its plugins and their workspaces when it starts.
+pub(super) fn restart_note(mut action: Action) -> Action {
+    if action.change != "unchanged" {
+        action.reason = Some("Restart the agent-hub console to load this change.".into());
+    }
+    action
+}
+
+/// The workspace tools whose panel this sync will refuse because others can
+/// replace it. The sync then writes nothing for them in any host. The console
+/// step reports the refusal, and every other failure, itself.
+pub(super) fn refused_panels<'a>(
+    context: &'a Context,
+    tools: &BTreeSet<&'a str>,
+    current: &BTreeMap<String, Version>,
+    options: &Options,
+) -> BTreeSet<&'a str> {
+    let Ok((providers, priorities)) = console_providers(context, tools, current, options) else {
+        return BTreeSet::new();
+    };
+    let refused = |id: &str, tool: &Tool, metadata: &ConsolePlugin| {
+        let wins = (priority_of(tool, metadata), 1);
+        tool.uses_workspace()
+            && priorities[tool.console_slot(Some(metadata))] == wins
+            && plugin(context, tool, &current[id], metadata).is_err_and(|error| {
+                error
+                    .downcast_ref::<Refusal>()
+                    .is_some_and(|refusal| refusal.code == "console-module-unsafe")
+            })
+    };
+    providers
+        .iter()
+        .filter_map(|(&id, (tool, metadata))| refused(id, tool, metadata.as_ref()?).then_some(id))
+        .collect()
+}
+
+/// The file that gives the console the workspace of a plugin. It follows the
+/// setting, and an undo removes it. `None` means that there is nothing to do.
+pub(super) fn console_file(
+    plugins: &Path,
+    receipts: &Path,
+    id: &str,
+    slot: &str,
+    setting: Option<&str>,
+    options: &Options,
+) -> Option<Action> {
+    let root = console::workspaces_root(plugins);
+    let mut action = Action::new("console", id);
+    action.file = Some(root.join(format!("{slot}.json")));
+    let result = (|| -> Result<_> {
+        // An undo leaves no plugin that needs the directory.
+        if !options.undo {
+            console::check_console_reads(&root)?;
+        }
+        let Some(plan) = console::plan_workspace(&root, receipts, slot, setting)? else {
+            return Ok(None);
+        };
+        let change = plan.change;
+        if options.apply || options.undo {
+            console::apply_unshared(plan)?;
+        }
+        Ok(Some(change))
+    })();
+    Some(match result {
+        Ok(Some("remove")) if options.undo => {
+            action.change = "removed".into();
+            restart_note(action)
+        }
+        Ok(Some(change)) => {
+            action.change = change.into();
+            restart_note(action)
+        }
+        Ok(None) => {
+            // Nothing is planned: either a file without a receipt, or no file.
+            match action.file.as_ref()?.symlink_metadata() {
+                Ok(_) => {}
+                // The console cannot read a file there either.
+                Err(error) if !options.undo && error.kind() != ErrorKind::NotFound => {
+                    return Some(action.refused(&error));
+                }
+                Err(_) => return None,
+            }
+            let advice = if options.undo {
+                String::new()
+            } else {
+                format!(
+                    " Review it; to follow tools.{id}.workspace, delete the file and rerun the named sync."
+                )
+            };
+            action.skipped(
+                "existing-console-workspace",
+                format!(
+                    "Suite preserved the existing {slot} console workspace file because it has no Suite receipt.{advice}"
+                ),
+            )
+        }
+        Err(error) => action.refused(error.as_ref()),
+    })
 }
 
 /// Tools can share a host file, and an interrupted apply resumes only on the

@@ -35,16 +35,20 @@ impl Codec<'_> {
         let text = image.text("")?;
         let path = self.path();
         let value = value.map(Toml::try_from).transpose()?;
-        let mut output = set(&text, &path, value, true)?;
-        if !keep_empty {
-            let table = self.table.iter().map(String::as_str).collect::<Vec<_>>();
-            if lookup(&parse(&output)?, &table)?
+        let table = &path[..path.len() - 1];
+        let goes = !keep_empty
+            && value.is_none()
+            && lookup(&parse(&text)?, table)?
                 .and_then(Toml::as_table)
-                .is_some_and(Table::is_empty)
-            {
-                output = set(&output, &table, None, false)?;
-            }
-        }
+                .is_some_and(|entries| entries.keys().all(|name| name == self.name));
+        let output = if goes {
+            // Remove the table with its last entry. Emptying it first could add
+            // a header, and a line ending before it that would stay.
+            let entry = lookup(&parse(&text)?, &path)?.is_some();
+            set(&text, table, None, if entry { path.len() } else { 0 })?
+        } else {
+            set(&text, &path, value, path.len())?
+        };
         if text == output {
             Ok(image.clone())
         } else {
@@ -157,12 +161,8 @@ fn update(document: &mut Table, path: &[&str], value: Option<Toml>) -> Result<()
     Ok(())
 }
 
-fn set(
-    text: &str,
-    path: &[&str],
-    value: Option<Toml>,
-    refuse_inline_parent: bool,
-) -> Result<String> {
+/// Set or remove `path`. An inline table above depth `leaf` is not rewritten.
+fn set(text: &str, path: &[&str], value: Option<Toml>, leaf: usize) -> Result<String> {
     let mut expected = parse(text)?;
     if lookup(&expected, path)? == value.as_ref() {
         return Ok(text.to_owned());
@@ -175,7 +175,7 @@ fn set(
         .iter()
         .find(|unit| !unit.header && prefix(unit.path.iter().map(String::as_str), path))
     {
-        if refuse_inline_parent && unit.path.len() < path.len() {
+        if unit.path.len() < leaf {
             return Err("cannot edit one entry without rewriting its inline parent; use standard TOML tables".into());
         }
         let parts = unit.path.iter().map(String::as_str).collect::<Vec<_>>();

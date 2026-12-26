@@ -13,7 +13,7 @@ const ORDERS: [&[&str]; 3] = [&["achan,ajob"], &["achan", "ajob"], &["ajob", "ac
 type Start = Option<&'static str>;
 
 /// The two host files before Suite, each with the content it starts from.
-const STARTS: [(Start, Start); 6] = [
+const STARTS: [(Start, Start); 7] = [
     (None, None),
     (Some("{ \"custom\": true }\r\n"), Some("# keep")),
     (Some("{ \"mcpServers\": {} }\n"), Some("[mcp_servers]\n")),
@@ -23,6 +23,10 @@ const STARTS: [(Start, Start); 6] = [
     ),
     (Some("{}"), Some("")),
     (Some("{\n  }\n"), Some("  [features]\n  web = true\n")),
+    (
+        Some("{\n  \"mcpServers\": {\n  }\n}"),
+        Some("[features]\nweb = true"),
+    ),
 ];
 
 struct Hosts {
@@ -102,21 +106,26 @@ impl Hosts {
         assert_eq!(self.contents(), expected, "{case}");
     }
 
+    fn entry_receipts(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.f.store.home().join("receipts"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                name.starts_with("entry-") && name.ends_with(".json")
+            })
+            .collect()
+    }
+
     /// Rewrite the entry receipts as Suite 0.1.46 and older wrote them.
     fn drop_origins(&self) {
-        let mut found = 0;
-        for entry in fs::read_dir(self.f.store.home().join("receipts")).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap();
-            if !name.starts_with("entry-") || !name.ends_with(".json") {
-                continue;
-            }
+        let paths = self.entry_receipts();
+        assert_eq!(paths.len(), 4);
+        for path in paths {
             let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert!(receipt.as_object_mut().unwrap().remove("origin").is_some());
             fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-            found += 1;
         }
-        assert_eq!(found, 4);
     }
 }
 
@@ -181,7 +190,13 @@ fn receipts_of_released_versions_load_and_undo_as_before() {
     hosts.apply(1);
     hosts.drop_origins();
     hosts.undo(&["achan", "ajob"]);
-    assert!(hosts.files().iter().all(|file| file.exists()));
+    let [claude, codex] = hosts.files().map(|file| fs::read_to_string(file).unwrap());
+    assert_eq!(claude, "{\"mcpServers\":{}}");
+    assert_eq!(
+        toml::from_str::<Value>(&codex).unwrap(),
+        json!({"mcp_servers": {}})
+    );
+    assert_eq!(hosts.entry_receipts().len(), 0);
 
     // The receipts of a first apply still tell what Suite made, so a
     // replacement by this version records it.
@@ -301,4 +316,20 @@ fn a_receipt_from_before_a_redirect_tells_the_origin() {
         }
         assert!(!personal.exists(), "{order:?}");
     }
+
+    // The personal file has its own content, and the profile's entry did not
+    // move to it.
+    fs::remove_dir_all(&profile).unwrap();
+    fs::create_dir_all(&profile).unwrap();
+    run("achan", "--apply", &hosts.f.home.join("unmanaged"));
+    let start = "[mcp_servers] # keep\n";
+    fs::write(&personal, start).unwrap();
+    run("ajob", "--apply", &orca);
+    let text = fs::read_to_string(&personal).unwrap();
+    fs::write(&personal, text + "# later\n").unwrap();
+    run("ajob", "--undo", &orca);
+    assert_eq!(
+        fs::read_to_string(&personal).unwrap(),
+        format!("{start}# later\n")
+    );
 }

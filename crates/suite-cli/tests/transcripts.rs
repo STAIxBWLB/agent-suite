@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::mpsc,
+    sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
@@ -204,70 +204,120 @@ impl InstalledFixture {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let stdout = child.stdout.take().unwrap();
-        let reader = thread::spawn(move || {
-            for line in BufReader::new(stdout).split(b'\n') {
-                let Ok(bytes) = line else { break };
-                if bytes.is_empty() {
-                    continue;
-                }
-                let mut line = String::from_utf8_lossy(&bytes).into_owned();
-                line.push('\n');
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let next = || receiver.recv_timeout(Duration::from_secs(10)).ok();
+        let stdout = read_lines(child.stdout.take().unwrap());
+        let stderr = read_lines(child.stderr.take().unwrap());
         let mut stdin = child.stdin.take().unwrap();
-        // The end of the input starts the shim's shutdown grace period. Input
-        // that only ends there must not also have to start the backend in it.
-        let terminated = input.ends_with(b"\n");
-        if !terminated {
-            stdin.write_all(READY).unwrap();
-            let ready: Value = serde_json::from_str(&next().unwrap()).unwrap();
-            // The shim answers for a backend that is gone with another code.
-            assert_eq!(
-                (&ready["id"], &ready["error"]["code"]),
-                (&json!("backend-ready"), &json!(-32601)),
-                "{ready}"
-            );
-        }
-        stdin.write_all(input).unwrap();
-        stdin.flush().unwrap();
-        let mut lines = Vec::new();
-        if terminated {
-            // A missing response ends the input here, so that the caller can
-            // report it with the backend's stderr.
-            lines.extend((0..expected_count).map_while(|_| next()));
-        }
+        let mut received = String::new();
+        let exchanged = exchange(&mut stdin, &stdout, input, expected_count, &mut received);
         drop(stdin);
+        // A failed exchange still ends the process and collects its output. An
+        // answer that came only after the end of the input does not repair it.
         let status = wait(&mut child);
-        reader.join().unwrap();
-        lines.extend(receiver.try_iter());
-        let mut stderr = Vec::new();
-        if let Some(mut stream) = child.stderr.take() {
-            stream.read_to_end(&mut stderr).unwrap();
-        }
-        Output {
-            status,
-            stdout: lines.concat().into_bytes(),
-            stderr,
-        }
+        received.extend(rest(&stdout));
+        let stderr: String = rest(&stderr).collect();
+        let problem = match (exchanged, status) {
+            (Ok(()), Some(status)) => {
+                return Output {
+                    status,
+                    stdout: received.into_bytes(),
+                    stderr: stderr.into_bytes(),
+                };
+            }
+            (Err(problem), Some(_)) => problem,
+            (Ok(()), None) => "it did not end after the end of its input".into(),
+            (Err(problem), None) => format!("{problem}, and it did not end after that"),
+        };
+        panic!(
+            "{args:?} over {:?}: {problem}\nstdout: {received}\nstderr: {stderr}",
+            self.transport
+        );
     }
 }
 
-fn wait(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn read_lines(stream: impl Read + Send + 'static) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stream).split(b'\n') {
+            let Ok(bytes) = line else { break };
+            if bytes.is_empty() {
+                continue;
+            }
+            if sender
+                .send(String::from_utf8_lossy(&bytes).into_owned() + "\n")
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// The lines until the stream closes. A descendant can hold it open.
+fn rest(lines: &Receiver<String>) -> impl Iterator<Item = String> {
+    let deadline = Instant::now() + TIMEOUT;
+    std::iter::from_fn(move || {
+        lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    })
+}
+
+/// Sends the input and reads the answers that must come while it is open.
+fn exchange(
+    stdin: &mut impl Write,
+    stdout: &Receiver<String>,
+    input: &[u8],
+    expected_count: usize,
+    received: &mut String,
+) -> Result<(), String> {
+    let mut send = |bytes: &[u8]| {
+        stdin
+            .write_all(bytes)
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("it did not take the input: {error}"))
+    };
+    // The end of the input starts the shim's shutdown grace period. Input
+    // that only ends there must not also have to start the backend in it.
+    let terminated = input.ends_with(b"\n");
+    if !terminated {
+        send(READY)?;
+        let line = stdout
+            .recv_timeout(TIMEOUT)
+            .map_err(|error| format!("no answer to the readiness request: {error}"))?;
+        let ready: Value = serde_json::from_str(&line).unwrap_or_default();
+        // The shim answers for a backend that is gone with another code.
+        if ready["id"] != "backend-ready" || ready["error"]["code"] != -32601 {
+            return Err(format!("the backend is not ready: {line}"));
+        }
+    }
+    send(input)?;
+    if terminated {
+        for index in 1..=expected_count {
+            let line = stdout.recv_timeout(TIMEOUT).map_err(|error| {
+                format!(
+                    "no answer {index} of {expected_count} before the end of the input: {error}"
+                )
+            })?;
+            received.push_str(&line);
+        }
+    }
+    Ok(())
+}
+
+/// None when the process had to be killed.
+fn wait(child: &mut Child) -> Option<ExitStatus> {
+    let deadline = Instant::now() + TIMEOUT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            return status;
+            return Some(status);
         }
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("the process did not end after the end of its input");
+            return None;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -399,6 +449,39 @@ fn a_mismatch_names_the_transport_and_the_shim_stderr() {
                 "case-1 shim output over Shared differs from the recorded responses: {stdout}\nshim stderr: backend log"
             )
         );
+    }
+}
+
+#[test]
+fn a_failed_exchange_names_the_transport_and_the_stderr() {
+    let fixture = family_fixture("amem", "agent-mem.jsonl", None, Transport::Stdio);
+    for (script, input, problem) in [
+        (
+            // The right answer, but only after the end of the input.
+            "input=$(cat); echo backend log >&2; echo \"$input\"",
+            &b"{\"id\":1}\n"[..],
+            "no answer 1 of 1 before the end of the input",
+        ),
+        (
+            "read line; echo backend log >&2; echo '{\"id\":\"backend-ready\"}'; cat",
+            &b"recorded"[..],
+            "the backend is not ready",
+        ),
+        (
+            "read line; echo backend log >&2",
+            &b"recorded"[..],
+            "no answer to the readiness request",
+        ),
+    ] {
+        let failure = std::panic::catch_unwind(|| {
+            fixture.run_process("sh", &["-c", script], input, 1, None);
+        })
+        .unwrap_err();
+        let failure = failure.downcast_ref::<String>().unwrap();
+        for part in ["over Stdio", problem, "stderr: backend log"] {
+            assert!(failure.contains(part), "{part}: {failure}");
+        }
+        assert!(!failure.contains("recorded"), "{failure}");
     }
 }
 

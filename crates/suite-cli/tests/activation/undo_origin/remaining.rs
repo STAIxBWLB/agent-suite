@@ -1,5 +1,5 @@
 use super::{Hosts, ORDERS, Value, ajob, fs, json, sync};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use suite_hosts::receipt::{self, Image, Receipt, Target, receipt_path};
 
 fn jcode(hosts: &Hosts, tools: &str, action: &str) -> Value {
@@ -72,6 +72,160 @@ fn undo_jcode_without_an_origin_name_preserves_the_legacy_result() {
     check_jcode_compatibility(false, true);
 }
 
+// Adopt the MCP change from the tagged agent-mem receipt under Jcode's alias.
+fn jcode_prior(alias: &str, other: &str) -> (Hosts, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let catalog = format!(
+        "{}mcp = {{ server = \"amem\" }}\n",
+        super::super::tool_catalog("1.0.0").replace("fixture", "amem")
+    );
+    let f = super::Fixture::new(&catalog);
+    f.stage("amem", "1.0.0", "exit 0", None);
+    f.checked(&["install", "amem", "--json"]);
+    let file = f.home.join(".jcode/mcp.json");
+    let receipts = f.store.home().join("receipts");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::create_dir_all(&receipts).unwrap();
+    let mut fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/agent-hosts/fixtures/receipts/agent-mem/v2.json"
+    )))
+    .unwrap();
+    fs::write(&file, fixture["after"].as_str().unwrap()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let legacy = &mut fixture["receipt"];
+    legacy["target"] = json!("jcode");
+    legacy["changes"].as_array_mut().unwrap().truncate(1);
+    legacy["changes"][0]["key"] = json!("jcode:0");
+    legacy["changes"][0]["path"] = json!(file);
+    fs::write(
+        receipts.join("jcode.json"),
+        serde_json::to_vec(legacy).unwrap(),
+    )
+    .unwrap();
+
+    let hosts = Hosts { f };
+    let actions = jcode(&hosts, "amem", "--apply");
+    assert_eq!(actions[0]["change"], "replace", "{actions}");
+    let path = hosts.entry_receipts().pop().unwrap();
+    let receipt: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        receipt.origin.unwrap().container_name.as_deref(),
+        Some("mcpServers")
+    );
+    let live: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let managed = &live["servers"]["amem"];
+    assert!(managed.is_object());
+    fs::write(
+        &file,
+        format!(r#"{{"servers":{{{other}"amem":{managed}}},{alias}}}"#),
+    )
+    .unwrap();
+    (hosts, file, path)
+}
+
+const PRIOR: &str = r#"{"command":"/fixture/prior","args":["mcp"]}"#;
+
+#[test]
+fn undo_jcode_prior_entry_returns_to_the_reintroduced_alias() {
+    for (other, remaining) in [
+        ("", ""),
+        (
+            r#""other": { "command": "keep" },"#,
+            r#""servers":{"other": { "command": "keep" }},"#,
+        ),
+    ] {
+        let (hosts, file, path) = jcode_prior(FOREIGN_ALIAS, other);
+        jcode(&hosts, "amem", "--undo");
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            format!(
+                r#"{{{remaining}"mcpServers": {{ "foreign": {{"command":"keep"}},"amem":{PRIOR} }}}}"#
+            )
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn undo_jcode_prior_entry_survives_another_replacement_and_foreign_edit() {
+    let (hosts, file, path) = jcode_prior(FOREIGN_ALIAS, r#""other":{},"#);
+    let actions = sync(
+        &hosts.f,
+        &["--hosts", "jcode", "--tools", "amem", "--direct", "--apply"],
+    );
+    assert_eq!(actions[0]["change"], "replace", "{actions}");
+    let edited = fs::read_to_string(&file)
+        .unwrap()
+        .replace(r#""keep""#, r#""edited""#);
+    fs::write(&file, edited).unwrap();
+    jcode(&hosts, "amem", "--undo");
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        format!(
+            r#"{{"servers":{{"other":{{}}}},"mcpServers": {{ "foreign": {{"command":"edited"}},"amem":{PRIOR} }}}}"#
+        )
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn undo_jcode_replacement_does_not_claim_a_foreign_alias_entry() {
+    let hosts = Hosts::new();
+    let file = hosts.f.home.join(".jcode/mcp.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+    jcode(&hosts, "achan", "--apply");
+    reintroduce_alias(&file);
+    let same_name = fs::read_to_string(&file)
+        .unwrap()
+        .replace(r#""foreign""#, r#""achan""#);
+    fs::write(&file, same_name).unwrap();
+    hosts.workspace(1);
+    let actions = jcode(&hosts, "achan", "--apply");
+    assert_eq!(actions[0]["change"], "replace", "{actions}");
+    let edited = fs::read_to_string(&file)
+        .unwrap()
+        .replace(r#""keep""#, r#""edited""#);
+    fs::write(&file, edited).unwrap();
+    jcode(&hosts, "achan", "--undo");
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        r#"{"mcpServers": { "achan": {"command":"edited"} }}"#
+    );
+}
+
+#[test]
+fn undo_jcode_prior_entry_refuses_an_occupied_alias_slot() {
+    let (hosts, file, path) = jcode_prior(r#""mcpServers":{"amem":{"command":"foreign"}}"#, "");
+    let config = fs::read(&file).unwrap();
+    let receipt = fs::read(&path).unwrap();
+    let actions = ajob::refused(&hosts.f, &["--hosts", "jcode", "--tools", "amem", "--undo"]);
+    assert!(actions.to_string().contains("mcpServers.amem"), "{actions}");
+    assert_eq!(fs::read(file).unwrap(), config);
+    assert_eq!(fs::read(path).unwrap(), receipt);
+}
+
+#[test]
+fn undo_jcode_prior_entry_honors_the_pending_canonical_result() {
+    let (hosts, file, path) = jcode_prior(FOREIGN_ALIAS, "");
+    let expected = format!(r#"{{"servers":{{"amem":{PRIOR}}},{FOREIGN_ALIAS}}}"#);
+    record_pending_undo(&file, &path, &expected);
+    jcode(&hosts, "amem", "--undo");
+    assert_eq!(fs::read_to_string(file).unwrap(), expected);
+    assert!(!path.exists());
+}
+
+fn record_pending_undo(file: &Path, path: &Path, expected: &str) {
+    let mut stored: Receipt = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    stored.pending = Some(receipt::Pending {
+        kind: receipt::Operation::Undo,
+        start: receipt::image_digest(&Image::new(fs::read(file).unwrap(), 0o600)).unwrap(),
+        result: receipt::image_digest(&Image::new(expected, 0o600)).unwrap(),
+    });
+    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+}
+
 #[test]
 fn undo_jcode_resumes_the_journalled_container_layout() {
     check_jcode_compatibility(true, true);
@@ -91,17 +245,13 @@ fn check_jcode_compatibility(pending: bool, keep_empty: bool) {
     let prefix = if keep_empty { r#""servers":{},"# } else { "" };
     let expected = format!("{{{prefix}{FOREIGN_ALIAS}}}");
     let path = hosts.entry_receipts().pop().unwrap();
-    let mut stored: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     if pending {
-        stored.pending = Some(receipt::Pending {
-            kind: receipt::Operation::Undo,
-            start: receipt::image_digest(&Image::new(fs::read(&file).unwrap(), 0o600)).unwrap(),
-            result: receipt::image_digest(&Image::new(&expected, 0o600)).unwrap(),
-        });
+        record_pending_undo(&file, &path, &expected);
     } else {
+        let mut stored: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         stored.origin.as_mut().unwrap().container_name = None;
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     }
-    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     jcode(&hosts, "achan", "--undo");
     assert_eq!(fs::read_to_string(file).unwrap(), expected);
     assert!(!path.exists());

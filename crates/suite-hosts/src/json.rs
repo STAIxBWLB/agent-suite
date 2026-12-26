@@ -212,13 +212,38 @@ impl Codec<'_> {
         if current == before {
             return Ok(current.clone());
         }
-        let original = self.document(before)?;
+        let mut original = self.document(before)?;
         let installed = self.document(after)?;
         let live = self.document(current)?;
+        let recorded_key = origin.and_then(|origin| origin.container_name.as_deref());
+        let alias = recorded_key
+            .filter(|key| *key != self.key)
+            .map(|key| Codec {
+                key,
+                aliases: &[],
+                name: self.name,
+            });
+        // A replacement after the alias returned can leave both names in
+        // the before image. An alias entry also present after the replacement
+        // belongs to the other writer. Only the missing one needs restoring.
+        if let Some(alias) = &alias
+            && original.has_key(alias.key)
+            && installed.has_key(alias.key)
+            && installed.has_key(self.key)
+        {
+            if alias.read(after)?.is_some() {
+                original = Codec {
+                    aliases: &[],
+                    ..*self
+                }
+                .document(before)?;
+            } else if original.owned.is_none() {
+                original = alias.document(before)?;
+            }
+        }
         let previous = original.entry()?;
         let expected = installed.entry()?;
         let present = live.entry()?;
-        let recorded_key = origin.and_then(|origin| origin.container_name.as_deref());
         let original_key =
             recorded_key.or_else(|| original.container().map(|member| member.name.as_str()));
         let installed_key = installed.container().map(|member| member.name.as_str());
@@ -237,28 +262,38 @@ impl Codec<'_> {
         let alias_returned = live
             .container()
             .is_some_and(|member| member.name == self.key)
-            && original_key.is_some_and(|key| {
-                key != self.key && live.root.members.iter().any(|member| member.name == key)
-            });
-        let mut keep_empty = origin.map_or(original_key.is_some(), |origin| origin.container);
-        if alias_returned && recorded_key.is_some() && previous.is_none() {
+            && original_key.is_some_and(|key| key != self.key && live.has_key(key));
+        if let Some(alias) = alias.filter(|_| alias_returned) {
+            // Reproduce the old canonical edit with the old key selection
+            // only when it matches the interrupted undo's recorded result.
             if let Some(result) = pending_result {
-                let old = self.put_with_empty(current, None, true)?;
+                let prior = self.document(before)?;
+                let old = self.edit(
+                    current,
+                    prior.entry()?.as_ref(),
+                    Put {
+                        keep_empty: true,
+                        raw: prior.raw_entry(),
+                        ..Put::default()
+                    },
+                )?;
                 if receipt::image_digest(&old)? == result {
                     return Ok(old);
                 }
             }
-            keep_empty = false;
+            let without = self.put(current, None)?;
+            return match previous {
+                None => Ok(without),
+                Some(prior) => alias.restore_vacant(&without, &prior, original.raw_entry()),
+            };
         }
         let restored = self.edit(
             current,
             previous.as_ref(),
             Put {
                 key: original_key.filter(|_| !alias_returned),
-                keep_empty,
-                raw: original
-                    .owned()
-                    .map(|member| &original.text[member.value.clone()]),
+                keep_empty: origin.map_or(original_key.is_some(), |origin| origin.container),
+                raw: original.raw_entry(),
                 empty_container: original
                     .container()
                     .filter(|_| {
@@ -278,6 +313,28 @@ impl Codec<'_> {
             });
         }
         Ok(restored)
+    }
+
+    // Only insert the prior entry. Never replace a member of the returned alias.
+    fn restore_vacant(&self, image: &Image, prior: &Value, raw: Option<&str>) -> Result<Image> {
+        if self.read(image)?.is_some() {
+            return Err(crate::refuse(
+                "managed-entry-changed",
+                std::path::Path::new(""),
+                format!(
+                    "cannot restore {}.{} because another entry occupies that name",
+                    self.key, self.name
+                ),
+            ));
+        }
+        self.edit(
+            image,
+            Some(prior),
+            Put {
+                raw,
+                ..Put::default()
+            },
+        )
     }
 }
 
@@ -311,6 +368,10 @@ impl Object {
 }
 
 impl Document {
+    fn has_key(&self, key: &str) -> bool {
+        self.root.members.iter().any(|member| member.name == key)
+    }
+
     fn container(&self) -> Option<&Member> {
         self.container.map(|index| &self.root.members[index])
     }
@@ -320,9 +381,13 @@ impl Document {
             .and_then(|index| self.servers.as_ref().map(|servers| &servers.members[index]))
     }
 
+    fn raw_entry(&self) -> Option<&str> {
+        self.owned().map(|member| &self.text[member.value.clone()])
+    }
+
     fn entry(&self) -> Result<Option<Value>> {
-        self.owned()
-            .map(|member| Ok(serde_json::from_str(&self.text[member.value.clone()])?))
+        self.raw_entry()
+            .map(|raw| Ok(serde_json::from_str(raw)?))
             .transpose()
     }
 }

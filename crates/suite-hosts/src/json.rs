@@ -132,11 +132,15 @@ impl Codec<'_> {
                 .members
                 .iter()
                 .any(|member| self.aliases.contains(&member.name));
+        let requested_key = options.key.unwrap_or(self.key);
         let key = if force_canonical {
             self.key
         } else {
-            options.key.unwrap_or(self.key)
+            requested_key
         };
+        // If the alias has reappeared, it already preserves the original
+        // container. Its existence does not justify keeping an empty sibling.
+        let keep_empty = options.keep_empty && key == requested_key;
         let rendered = |value: &Value| {
             options
                 .raw
@@ -151,9 +155,7 @@ impl Codec<'_> {
                         serde_json::to_string(self.name)?,
                         rendered(value)?
                     ),
-                    None if options.keep_empty => {
-                        options.empty_container.unwrap_or("{}").to_owned()
-                    }
+                    None if keep_empty => options.empty_container.unwrap_or("{}").to_owned(),
                     None => return Ok(image.clone()),
                 };
                 edits.push(
@@ -164,7 +166,7 @@ impl Codec<'_> {
             }
             (Some(_), Some(servers))
                 if value.is_none()
-                    && !options.keep_empty
+                    && !keep_empty
                     && servers
                         .members
                         .iter()

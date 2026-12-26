@@ -18,6 +18,35 @@ fn undo_jcode_container_names() {
 }
 
 #[test]
+fn undo_jcode_keeps_a_reintroduced_alias_without_an_empty_suite_container() {
+    let hosts = Hosts::new();
+    let dir = hosts.f.home.join(".jcode");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    let alias = r#""mcpServers": { "foreign": {"command":"keep"} }"#;
+    for (start, remaining) in [
+        (r#"{"mcpServers":{}}"#, ""),
+        (r#"{"servers":{}}"#, r#""servers":{},"#),
+        (
+            r#"{"mcpServers":{"other":{}}}"#,
+            r#""servers":{"other":{}},"#,
+        ),
+    ] {
+        fs::write(&file, start).unwrap();
+        jcode(&hosts, "achan", "--apply");
+        let installed = fs::read_to_string(&file).unwrap();
+        let prefix = installed.strip_suffix('}').unwrap();
+        fs::write(&file, format!("{prefix},{alias}}}")).unwrap();
+        jcode(&hosts, "achan", "--undo");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("{{{remaining}{alias}}}"),
+            "{start}"
+        );
+    }
+}
+
+#[test]
 fn undo_jcode_canonical_and_both_names() {
     jcode_round_trips("{ \"servers\": {} }\n");
     jcode_round_trips("{\"servers\": {}, \"mcpServers\": {\"foreign\":{\"command\":\"keep\"}}}\n");

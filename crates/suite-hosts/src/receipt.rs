@@ -205,15 +205,6 @@ pub fn read_receipt(path: &Path, target: &Target) -> Result<(Image, Option<Recei
     if let Some(origin) = &receipt.origin
         && !valid_origin(target, origin)?
     {
-        // The receipt is untrusted. Give conditional advice without opening
-        // the host path it names.
-        if target.host == "jcode" {
-            return Err(refuse(
-                "invalid-receipt",
-                path,
-                "invalid Jcode receipt origin. Restore a valid receipt first. If the configuration contains both servers and mcpServers, keep the entries in one object, remove the other and rerun the command",
-            ));
-        }
         return Err(invalid());
     }
     if let Some(pending) = &receipt.pending

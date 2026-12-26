@@ -54,22 +54,18 @@ fn assert_jcode_refuses_both(hosts: &Hosts, tools: &str, actions: &[&str]) {
         let rows = results.as_array().unwrap();
         assert_eq!(rows.len(), tools.split(',').count(), "{results}");
         for row in rows {
-            assert_jcode_advice(row);
+            assert_eq!(row["change"], "refused", "{row}");
+            let reason = row["reason"].as_str().unwrap();
+            for word in [
+                "servers",
+                "mcpServers",
+                "Keep the entries in one object",
+                "remove the other",
+                "rerun the command",
+            ] {
+                assert!(reason.contains(word), "{reason}");
+            }
         }
-    }
-}
-
-fn assert_jcode_advice(row: &Value) {
-    assert_eq!(row["change"], "refused", "{row}");
-    let reason = row["reason"].as_str().unwrap();
-    for phrase in [
-        "servers",
-        "mcpServers",
-        "entries in one object",
-        "remove the other",
-        "rerun the command",
-    ] {
-        assert!(reason.contains(phrase), "{reason}");
     }
 }
 
@@ -315,30 +311,6 @@ fn undo_after_upgrade(replace: bool, expected: &str) {
     jcode(&hosts, "achan", "--undo");
     jcode(&hosts, "ajob", "--undo");
     assert_eq!(fs::read_to_string(file).unwrap(), expected);
-}
-
-#[test]
-fn undo_jcode_invalid_origin_still_explains_how_to_consolidate_both_names() {
-    let hosts = Hosts::new();
-    let file = hosts.f.home.join(".jcode/mcp.json");
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
-    jcode(&hosts, "achan", "--apply");
-    reintroduce_alias(&file);
-    let path = hosts.entry_receipts().pop().unwrap();
-    let mut stored: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    stored.origin.as_mut().unwrap().file = false;
-    let bytes = serde_json::to_vec(&stored).unwrap();
-    fs::write(&path, &bytes).unwrap();
-    let before = fs::read(&file).unwrap();
-    let actions = ajob::refused(
-        &hosts.f,
-        &["--hosts", "jcode", "--tools", "achan", "--undo"],
-    );
-    assert_eq!(actions[0]["code"], "invalid-receipt", "{actions}");
-    assert_jcode_advice(&actions[0]);
-    assert_eq!(fs::read(file).unwrap(), before);
-    assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
 #[test]

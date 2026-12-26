@@ -1,10 +1,10 @@
 //! Named sync of a tool with one workspace, which is the configured one or the
 //! host's launch directory.
 use super::{Action, Context, OWNER, Options, change_name, host_entry, suite_path_error};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
-    Refusal,
+    Refusal, console,
     entry::{
         Change, Plan, apply_entry, inspect_entry, pending_written, plan_entry, preview_owned,
         read_entry_receipt,
@@ -26,6 +26,60 @@ pub(super) struct Registration {
     launcher: PathBuf,
     mcp: Mcp,
     workspace: Option<String>,
+}
+
+/// The console reads its plugins and their workspaces when it starts.
+pub(super) fn restart_note(mut action: Action) -> Action {
+    if action.change != "unchanged" {
+        action.reason = Some("Restart the agent-hub console to load this change.".into());
+    }
+    action
+}
+
+/// The file that gives the console the workspace of a plugin. It follows the
+/// setting, and an undo removes it. `None` means that there is nothing to do.
+pub(super) fn console_file(
+    plugins: &Path,
+    receipts: &Path,
+    id: &str,
+    slot: &str,
+    setting: Option<&str>,
+    options: &Options,
+) -> Option<Action> {
+    let root = console::workspaces_root(plugins);
+    let mut action = Action::new("console", id);
+    action.file = Some(root.join(format!("{slot}.json")));
+    let result = console::plan_workspace(&root, receipts, slot, setting).and_then(|plan| {
+        let Some(plan) = plan else { return Ok(None) };
+        let change = plan.change;
+        if options.apply || options.undo {
+            console::apply(plan)?;
+        }
+        Ok(Some(change))
+    });
+    Some(match result {
+        Ok(Some("remove")) if options.undo => {
+            action.change = "removed".into();
+            restart_note(action)
+        }
+        Ok(Some(change)) => {
+            action.change = change.into();
+            restart_note(action)
+        }
+        Ok(None) => {
+            // Nothing is planned: either a file without a receipt, or no file.
+            if options.undo || action.file.as_ref()?.symlink_metadata().is_err() {
+                return None;
+            }
+            action.skipped(
+                "existing-console-workspace",
+                format!(
+                    "Suite preserved the existing {slot} console workspace file because it has no Suite receipt. Review it; to follow tools.{id}.workspace, delete the file and rerun the named sync."
+                ),
+            )
+        }
+        Err(error) => action.refused(error.as_ref()),
+    })
 }
 
 /// Tools can share a host file, and an interrupted apply resumes only on the

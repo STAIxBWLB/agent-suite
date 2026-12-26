@@ -31,6 +31,12 @@ pub fn root(hub: &Path) -> Result<PathBuf> {
     Ok(canonical(hub)?.join("console/plugins"))
 }
 
+/// Where the console reads the workspace of a plugin, next to the `plugins`
+/// directory that [`root`] names.
+pub fn workspaces_root(plugins: &Path) -> PathBuf {
+    plugins.with_file_name("workspaces")
+}
+
 /// Refuse an explicit arev takeover until the upstream writer releases its slot.
 pub fn check_arev_takeover(hub: &Path) -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -313,6 +319,108 @@ pub fn plan(root: &Path, directory: &Path, plugin: &Plugin, repair_drift: bool) 
     })
 }
 
+/// Plan the workspace file of one plugin, or its removal without a workspace.
+/// `None` means that Suite does not own the slot: there is nothing to remove, or
+/// a file without a receipt, which is never adopted.
+///
+/// The file has no content besides the setting, so an interrupted operation is
+/// planned over and a file that someone deleted is written again.
+pub fn plan_workspace(
+    root: &Path,
+    directory: &Path,
+    tool: &str,
+    workspace: Option<&str>,
+) -> Result<Option<Plan>> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let (prior_receipt, previous) = receipt::read_receipt(&path, &target)?;
+    let before = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
+    match &previous {
+        None if workspace.is_none() || before.bytes.is_some() => return Ok(None),
+        None => {}
+        Some(previous) => {
+            if previous.owner.as_deref() != Some(OWNER) {
+                return Err(refuse(
+                    "invalid-receipt",
+                    &target.file,
+                    "console workspace receipt belongs to another writer",
+                ));
+            }
+            let live = receipt::image_digest(&before)?;
+            let written = before.bytes.is_none()
+                || previous.pending.as_ref().map_or_else(
+                    || before == previous.after,
+                    |pending| live == pending.start || live == pending.result,
+                );
+            if !written {
+                return Err(refuse(
+                    "managed-entry-changed",
+                    &target.file,
+                    format!(
+                        "{} changed since Suite wrote it; keep a copy if the edit matters, delete the file, then rerun the command",
+                        target.file.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let after = match workspace {
+        Some(workspace) => {
+            let content = serde_json::json!({ "api": 1, "workspace": workspace });
+            Image::new(
+                format!("{}\n", serde_json::to_string_pretty(&content)?),
+                0o600,
+            )
+        }
+        None => Image::absent(),
+    };
+    let change = if workspace.is_none() {
+        "remove"
+    } else if before == after {
+        "unchanged"
+    } else if before.bytes.is_none() {
+        "add"
+    } else {
+        "replace"
+    };
+    Ok(Some(Plan {
+        file: target.file.clone(),
+        change,
+        path,
+        prior_receipt,
+        before,
+        receipt: Receipt {
+            version: 1,
+            intent: receipt::digest(&(&target.host, &target.file, &target.name, workspace))?,
+            target,
+            owner: Some(OWNER.into()),
+            before: Image::absent(),
+            after: after.clone(),
+            origin: None,
+            pending: None,
+        },
+        after,
+    }))
+}
+
+/// Whether Suite wrote the workspace file of a plugin and it no longer matches
+/// the setting.
+pub fn workspace_skew(
+    root: &Path,
+    directory: &Path,
+    tool: &str,
+    workspace: Option<&str>,
+) -> Result<bool> {
+    let target = target(root, tool)?;
+    let path = receipt::receipt_path(directory, &target)?;
+    let Some(stored) = receipt::read_receipt(&path, &target)?.1 else {
+        return Ok(false);
+    };
+    Ok(stored.pending.is_some()
+        || plan_workspace(root, directory, tool, workspace)?
+            .is_some_and(|plan| plan.change != "unchanged"))
+}
+
 pub fn apply(plan: Plan) -> Result<()> {
     fs_safe::with_config_lock(&plan.file, || {
         let (image, existing) = receipt::read_receipt(&plan.path, &plan.receipt.target)?;
@@ -335,8 +443,13 @@ pub fn apply(plan: Plan) -> Result<()> {
         let mut completed = plan.receipt.clone();
         completed.pending = None;
         let mut journal = completed.clone();
+        let remove = plan.change == "remove";
         journal.pending = Some(Pending {
-            kind: Operation::Apply,
+            kind: if remove {
+                Operation::Undo
+            } else {
+                Operation::Apply
+            },
             start: receipt::image_digest(&plan.before)?,
             result: receipt::image_digest(&plan.after)?,
         });
@@ -345,7 +458,7 @@ pub fn apply(plan: Plan) -> Result<()> {
             fs_safe::publish(&plan.path, receipt::RECEIPT_LIMIT, &pending, &image)?;
             return Err(error);
         }
-        match receipt::write_receipt(&plan.path, &pending, Some(&completed)) {
+        match receipt::write_receipt(&plan.path, &pending, (!remove).then_some(&completed)) {
             Ok(_) => Ok(()),
             Err(error) => {
                 fs_safe::publish(&plan.file, CONFIG_LIMIT, &plan.after, &plan.before)?;

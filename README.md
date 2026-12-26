@@ -170,6 +170,12 @@ The server reads one job workspace. Choose how it finds it:
 
 After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools ajob --undo`. `asuite doctor` prints what to add when the setting is missing.
 
+A later ajob release can include a panel for the agent-hub console; 0.4.0 has none. When the active release declares one and the console is installed, the same named sync also registers the panel and writes the workspace setting to `console/workspaces/ajob.json` in the agent-hub home (`~/.agenthub` or `$AGENTHUB_HOME`), where the console reads it. Restart the console after a change.
+
+- The file follows the setting. If you remove the setting, the next named apply removes the file and keeps the panel registered. `asuite status` and `asuite doctor` report a file that no longer matches.
+- Suite skips a workspace file that it did not write, and refuses to replace one that was edited since. To let Suite write it again, delete the file and repeat the named apply.
+- `asuite sync --tools ajob --undo` removes the registration and the file. `asuite update` and `asuite rollback` do not change the file.
+
 ### Install abot on request
 
 Run `asuite install abot` to install the agent-bots CLI. The bundled catalog skips `abot` in `asuite install --all`. The [0.2.0 release](https://github.com/STAIxBWLB/agent-bots/releases/tag/v0.2.0) supports arm64 and x86_64 on macOS and Linux (GNU). Both macOS binaries are Developer ID signed and notarized.

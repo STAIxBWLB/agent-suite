@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- `asuite sync --tools ajob` registers the console panel of an ajob release that declares one, and writes the `[tools.ajob]` workspace to `console/workspaces/ajob.json` in the agent-hub home for it. The panel needs an agent-hub console that reads this file; restart the console after a change. Default sync leaves both alone, `--undo` removes both, and `asuite doctor` reports a file that no longer matches the setting. ajob 0.4.0 has no panel, so nothing changes for it.
+
 ## 0.1.47
 
 - `asuite doctor` asks only for the `workspace` key when the `[tools.ajob]` or `[tools.achan]` table is already there, and reports an invalid setting also when the active release has no MCP server. With a `catalog.toml` kept from Suite 0.1.45, doctor now reports the old ajob shim entry and the named sync that replaces it.

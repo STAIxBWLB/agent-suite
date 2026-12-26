@@ -4,6 +4,8 @@ mod abot;
 mod achan;
 #[path = "activation/ajob.rs"]
 mod ajob;
+#[path = "activation/ajob_console.rs"]
+mod ajob_console;
 #[path = "activation/alean.rs"]
 mod alean;
 #[path = "activation/arev.rs"]

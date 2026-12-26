@@ -1,0 +1,332 @@
+//! Spec #273: the console plugin of ajob and the file with its workspace.
+use super::{
+    Fixture, Value,
+    ajob::{MANIFEST, installed, refused, sync},
+    home_snapshot, json,
+};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
+
+const NAMED: [&str; 2] = ["--tools", "ajob"];
+const APPLY: [&str; 3] = ["--tools", "ajob", "--apply"];
+const UNDO: [&str; 3] = ["--tools", "ajob", "--undo"];
+
+/// The console home exists and ajob is at a release that declares a plugin.
+fn with_plugin() -> Fixture {
+    let f = installed();
+    fs::create_dir_all(console(&f)).unwrap();
+    stage_plugin(&f, "0.5.0");
+    f
+}
+
+fn stage_plugin(f: &Fixture, version: &str) {
+    let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest["version"] = json!(version);
+    manifest["console_plugin"] = json!({"path": "console/plugin.ts", "api": 1});
+    let body = format!("echo 'ajob {version}'");
+    f.stage_with("ajob", version, &body, Some(manifest), |root| {
+        fs::create_dir(root.join("console")).unwrap();
+        fs::write(root.join("console/plugin.ts"), "export default {}\n").unwrap();
+    });
+    f.checked(&["install", "ajob", "--version", version, "--json"]);
+}
+
+fn console(f: &Fixture) -> PathBuf {
+    f._temp.path().canonicalize().unwrap().join("hub/console")
+}
+
+fn registration(f: &Fixture) -> PathBuf {
+    console(f).join("plugins/ajob.json")
+}
+
+fn workspace(f: &Fixture) -> PathBuf {
+    console(f).join("workspaces/ajob.json")
+}
+
+fn set(f: &Fixture, name: &str) -> PathBuf {
+    let directory = f._temp.path().canonicalize().unwrap().join(name);
+    fs::create_dir_all(&directory).unwrap();
+    let config = format!("[tools.ajob]\nworkspace = {}\n", json!(directory));
+    fs::write(f.store.home().join("config.toml"), config).unwrap();
+    directory
+}
+
+fn unset(f: &Fixture) {
+    fs::write(f.store.home().join("config.toml"), "version = 1\n").unwrap();
+}
+
+/// The console actions as (file, change), in order.
+fn changes(actions: &Value) -> Vec<(PathBuf, String)> {
+    actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["target"] == "console")
+        .map(|action| {
+            assert_eq!(action["tool"], "ajob");
+            let change = action["change"].as_str().unwrap();
+            if matches!(change, "add" | "replace" | "remove" | "removed") {
+                let reason = action["reason"].as_str().unwrap();
+                assert!(reason.contains("Restart the agent-hub console"), "{reason}");
+            }
+            (action["file"].as_str().unwrap().into(), change.to_owned())
+        })
+        .collect()
+}
+
+fn expect(
+    f: &Fixture,
+    workspace_change: &str,
+    registration_change: &str,
+) -> Vec<(PathBuf, String)> {
+    vec![
+        (workspace(f), workspace_change.into()),
+        (registration(f), registration_change.into()),
+    ]
+}
+
+fn assert_workspace(f: &Fixture, directory: &PathBuf) {
+    let file = workspace(f);
+    let content: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // Exactly the two keys that the console accepts, in a private file.
+    assert_eq!(content, json!({"api": 1, "workspace": directory}));
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(mode(file.parent().unwrap()), 0o700);
+}
+
+fn skew(f: &Fixture) -> Option<Value> {
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    doctor["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["code"] == "console-workspace-skew")
+        .cloned()
+}
+
+#[test]
+fn a_named_sync_writes_the_plugin_and_its_workspace() {
+    let f = with_plugin();
+    let directory = set(&f, "jobs");
+    let before = home_snapshot(&console(&f));
+    let preview = sync(&f, &NAMED);
+    assert_eq!(changes(&preview), expect(&f, "add", "add"));
+    assert_eq!(home_snapshot(&console(&f)), before);
+    // Neither the default sync nor the sync of another tool writes them.
+    sync(&f, &["--apply"]);
+    f.run(&["sync", "--tools", "achan", "--apply"]);
+    assert_eq!(home_snapshot(&console(&f)), before);
+
+    assert_eq!(sync(&f, &APPLY), preview);
+    assert_workspace(&f, &directory);
+    assert!(registration(&f).is_file());
+    assert_eq!(skew(&f), None);
+    let applied = home_snapshot(&console(&f));
+    assert_eq!(
+        changes(&sync(&f, &APPLY)),
+        expect(&f, "unchanged", "unchanged")
+    );
+    sync(&f, &["--apply"]);
+    assert_eq!(home_snapshot(&console(&f)), applied);
+
+    // An update refreshes the registration only.
+    let file = fs::read(workspace(&f)).unwrap();
+    stage_plugin(&f, "0.5.1");
+    assert!(
+        fs::read_to_string(registration(&f))
+            .unwrap()
+            .contains("0.5.1")
+    );
+    assert_eq!(fs::read(workspace(&f)).unwrap(), file);
+
+    assert_eq!(
+        changes(&sync(&f, &UNDO)),
+        [
+            (registration(&f), "removed".into()),
+            (workspace(&f), "removed".into())
+        ]
+    );
+    assert!(!workspace(&f).exists() && !registration(&f).exists());
+    assert_eq!(changes(&sync(&f, &UNDO)), []);
+}
+
+#[test]
+fn the_workspace_file_follows_the_setting() {
+    let f = with_plugin();
+    set(&f, "first");
+    sync(&f, &APPLY);
+    let second = set(&f, "second");
+    let finding = skew(&f).unwrap();
+    assert_eq!(
+        finding["repair"],
+        "asuite sync --hosts console --tools ajob --apply"
+    );
+    let status = f.checked(&["status", "--json"]);
+    assert!(status.to_string().contains("console-workspace-skew"));
+    // The repair settles the finding.
+    let actions = sync(&f, &["--hosts", "console", "--tools", "ajob", "--apply"]);
+    assert_eq!(changes(&actions), expect(&f, "replace", "unchanged"));
+    assert_workspace(&f, &second);
+    assert_eq!(skew(&f), None);
+
+    unset(&f);
+    assert!(skew(&f).is_some());
+    let preview = sync(&f, &NAMED);
+    assert_eq!(changes(&preview), expect(&f, "remove", "unchanged"));
+    assert!(workspace(&f).is_file());
+    assert_eq!(sync(&f, &APPLY), preview);
+    assert!(!workspace(&f).exists() && registration(&f).is_file());
+    assert_eq!(skew(&f), None);
+    assert_eq!(
+        changes(&sync(&f, &APPLY)),
+        [(registration(&f), "unchanged".into())]
+    );
+
+    // An invalid setting stops the sync before the first write.
+    let before = home_snapshot(&console(&f));
+    fs::write(
+        f.store.home().join("config.toml"),
+        "[tools.ajob]\nworkspace = \"relative\"\n",
+    )
+    .unwrap();
+    assert!(
+        !f.run(&["sync", "--tools", "ajob", "--apply"])
+            .status
+            .success()
+    );
+    assert_eq!(home_snapshot(&console(&f)), before);
+}
+
+#[test]
+fn a_workspace_file_without_a_receipt_is_kept() {
+    let f = with_plugin();
+    let directory = set(&f, "jobs");
+    fs::create_dir(console(&f).join("workspaces")).unwrap();
+    // Even the content that Suite would write is not adopted.
+    let content = format!("{}\n", json!({"api": 1, "workspace": directory}));
+    fs::write(workspace(&f), &content).unwrap();
+    let preview = sync(&f, &NAMED);
+    assert_eq!(changes(&preview), expect(&f, "skipped", "add"));
+    assert_eq!(sync(&f, &APPLY), preview);
+    let skipped = &preview
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["change"] == "skipped")
+        .unwrap();
+    assert_eq!(skipped["code"], "existing-console-workspace");
+    assert_eq!(skew(&f), None);
+    unset(&f);
+    assert_eq!(
+        changes(&sync(&f, &APPLY)),
+        expect(&f, "skipped", "unchanged")
+    );
+    assert_eq!(
+        changes(&sync(&f, &UNDO)),
+        [(registration(&f), "removed".into())]
+    );
+    assert_eq!(fs::read_to_string(workspace(&f)).unwrap(), content);
+}
+
+#[test]
+fn an_edited_workspace_file_is_refused() {
+    let f = with_plugin();
+    let directory = set(&f, "jobs");
+    sync(&f, &APPLY);
+    fs::write(workspace(&f), "{}\n").unwrap();
+    let before = home_snapshot(&console(&f));
+    let preview = sync(&f, &NAMED);
+    assert_eq!(changes(&preview), [(workspace(&f), "refused".into())]);
+    assert_eq!(changes(&refused(&f, &APPLY)), changes(&preview));
+    assert_eq!(home_snapshot(&console(&f)), before);
+    let repair = skew(&f).unwrap()["repair"].as_str().unwrap().to_owned();
+    assert!(repair.starts_with("ls -ld -- "), "{repair}");
+    // The advice in the refusal: delete the file, then rerun.
+    fs::remove_file(workspace(&f)).unwrap();
+    assert_eq!(changes(&sync(&f, &APPLY)), expect(&f, "add", "unchanged"));
+    assert_workspace(&f, &directory);
+}
+
+/// Rewrites the receipt as an operation leaves it that stopped before or after
+/// it published `result`.
+fn interrupt(f: &Fixture, kind: Operation, published: bool) {
+    let target = Target {
+        host: "console".into(),
+        file: workspace(f),
+        name: "ajob".into(),
+    };
+    let path = receipt::receipt_path(&f.store.home().join("receipts"), &target).unwrap();
+    let (image, stored) = receipt::read_receipt(&path, &target).unwrap();
+    let mut stored = stored.unwrap();
+    let written = stored.after.clone();
+    let apply = kind == Operation::Apply;
+    let (start, result) = match kind {
+        Operation::Apply => (Image::absent(), written),
+        Operation::Undo => (written, Image::absent()),
+    };
+    stored.pending = Some(Pending {
+        kind,
+        start: receipt::image_digest(&start).unwrap(),
+        result: receipt::image_digest(&result).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, Some(&stored)).unwrap();
+    if apply != published {
+        fs::remove_file(&target.file).unwrap();
+    }
+}
+
+#[test]
+fn an_interrupted_workspace_write_is_finished_or_undone() {
+    for apply in [true, false] {
+        for published in [true, false] {
+            for undo in [true, false] {
+                let f = with_plugin();
+                set(&f, "first");
+                sync(&f, &APPLY);
+                let kind = if apply {
+                    Operation::Apply
+                } else {
+                    Operation::Undo
+                };
+                interrupt(&f, kind, published);
+                assert!(skew(&f).is_some());
+                if undo {
+                    sync(&f, &UNDO);
+                    assert!(!workspace(&f).exists() && !registration(&f).exists());
+                    assert_eq!(changes(&sync(&f, &UNDO)), []);
+                } else {
+                    // The setting may change before the retry.
+                    let second = set(&f, "second");
+                    sync(&f, &APPLY);
+                    assert_workspace(&f, &second);
+                    assert_eq!(
+                        changes(&sync(&f, &APPLY)),
+                        expect(&f, "unchanged", "unchanged")
+                    );
+                }
+                assert_eq!(skew(&f), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_release_without_a_plugin_gets_no_files() {
+    let f = installed();
+    fs::create_dir_all(console(&f)).unwrap();
+    set(&f, "jobs");
+    let before = home_snapshot(&console(&f));
+    assert_eq!(changes(&sync(&f, &APPLY)), []);
+    assert_eq!(home_snapshot(&console(&f)), before);
+}
+
+#[test]
+fn undo_removes_the_workspace_file_after_a_rollback() {
+    let f = with_plugin();
+    set(&f, "jobs");
+    sync(&f, &APPLY);
+    f.checked(&["rollback", "ajob", "--json"]);
+    sync(&f, &UNDO);
+    assert!(!workspace(&f).exists() && !registration(&f).exists());
+}

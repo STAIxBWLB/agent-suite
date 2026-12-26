@@ -55,12 +55,10 @@ fn sync(f: &Fixture, args: &[&str]) -> Value {
         .as_array_mut()
         .unwrap()
         .retain(|a| a["code"] != "host-not-installed");
-    assert!(
-        !f._temp
-            .path()
-            .join("hub/console/plugins/achan.json")
-            .exists()
-    );
+    for name in ["plugins", "workspaces"] {
+        let file = format!("hub/console/{name}/achan.json");
+        assert!(!f._temp.path().join(file).exists());
+    }
     actions
 }
 

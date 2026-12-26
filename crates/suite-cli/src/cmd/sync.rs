@@ -215,6 +215,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
     let mut registrations = Vec::new();
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
+    let mut workspaces = BTreeMap::new();
     for &id in &tools {
         let tool = context.catalog.get(id).ok_or_else(|| {
             format!("unknown tool {id}; use an ID from the suite catalog or pass --tools all")
@@ -231,7 +232,9 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         // Check the setting of every named tool, also for a release without a
         // server, before the first host write.
         let workspace = if named_workspace {
-            load_workspace(context.store.home(), id)?
+            let setting = load_workspace(context.store.home(), id)?;
+            workspaces.insert(id, setting.clone());
+            setting
         } else {
             None
         };
@@ -330,7 +333,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                     }
                 }
             }
-            match console_actions(context, &variables, &tools, &current, &options) {
+            match console_actions(context, &variables, &tools, &current, &workspaces, &options) {
                 Ok(results) => actions.extend(results),
                 Err(error) => actions.push(Action::new("console", "*").refused(error.as_ref())),
             }
@@ -1230,13 +1233,22 @@ fn console_actions(
     variables: &Environment,
     tools: &BTreeSet<&str>,
     current: &BTreeMap<String, Version>,
+    workspaces: &BTreeMap<&str, Option<String>>,
     options: &Options,
 ) -> Result<Vec<Action>> {
     let (root, directory) = console_locations(context, variables)?;
+    let workspace_file = |id: &str, name: &str| {
+        let setting = workspaces.get(id).and_then(Option::as_deref);
+        workspace::console_file(&root, &directory, id, name, setting, options)
+    };
     let mut actions = Vec::new();
     let mut providers = BTreeMap::new();
     for &id in tools {
         let (tool, metadata) = plugin_metadata(context, id, &current[id])?;
+        // Default sync leaves the entries of a workspace tool alone.
+        if !options.undo && options.tools == "all" && tool.uses_workspace() {
+            continue;
+        }
         providers.insert(id, (tool, metadata));
     }
     let priority_of = |tool: &Tool, metadata: &ConsolePlugin| {
@@ -1260,6 +1272,19 @@ fn console_actions(
     }
     for (&id, (tool, metadata)) in &providers {
         let name = slot(tool, metadata.as_ref());
+        // Written before the registration and removed after it, so that no
+        // registered plugin gets a workspace that is about to change.
+        if !options.undo
+            && metadata.is_some()
+            && tool.uses_workspace()
+            && let Some(action) = workspace_file(id, name)
+        {
+            let refused = action.change == "refused";
+            actions.push(action);
+            if refused {
+                continue;
+            }
+        }
         let mut action = Action::new("console", id);
         action.file = Some(root.join(format!("{name}.json")));
         let result = if options.undo {
@@ -1324,12 +1349,21 @@ fn console_actions(
         } else {
             Ok(None)
         };
+        let refused = result.is_err();
         match result {
-            Ok(None) => continue,
-            Ok(Some(change)) => action.change = change.into(),
-            Err(error) => action = action.refused(error.as_ref()),
+            Ok(None) => {}
+            Ok(Some(change)) => {
+                action.change = change.into();
+                if tool.uses_workspace() {
+                    action = workspace::restart_note(action);
+                }
+                actions.push(action);
+            }
+            Err(error) => actions.push(action.refused(error.as_ref())),
         }
-        actions.push(action);
+        if options.undo && !refused && tool.uses_workspace() {
+            actions.extend(workspace_file(id, name));
+        }
     }
     Ok(actions)
 }

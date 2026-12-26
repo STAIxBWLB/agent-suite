@@ -262,6 +262,9 @@ pub fn status(
                 &mut findings,
             )
         });
+        if let Some(plugin) = plugin.filter(|_| current.is_some() && tool.uses_workspace()) {
+            findings.extend(console_workspace(store, id, plugin, &console_root));
+        }
         let skills = current
             .as_ref()
             .zip(
@@ -1005,6 +1008,38 @@ struct InstalledPlugin {
     tool: String,
     module: PathBuf,
     sha256: String,
+}
+
+/// The workspace file that Suite wrote for a console plugin follows the setting.
+/// An invalid setting has its own finding.
+fn console_workspace(
+    store: &Store,
+    id: &str,
+    plugin: &ConsolePlugin,
+    plugins: &Path,
+) -> Option<Finding> {
+    let setting = crate::service::load_workspace(store.home(), id).ok()?;
+    let slot = plugin.tool.as_deref().unwrap_or(id);
+    let root = console::workspaces_root(plugins);
+    let file = root.join(format!("{slot}.json"));
+    let receipts = store.home().join("receipts");
+    let (detail, repair) = match console::workspace_skew(&root, &receipts, slot, setting.as_deref())
+    {
+        Ok(false) => return None,
+        Ok(true) => (
+            format!(
+                "{} does not match the tools.{id}.workspace setting",
+                file.display()
+            ),
+            format!("asuite sync --hosts console --tools {id} --apply"),
+        ),
+        // Sync refuses the file for the same reason.
+        Err(error) => (
+            error.to_string(),
+            format!("ls -ld -- {}", shell_quote(&file)),
+        ),
+    };
+    Some(finding("console-workspace-skew", detail, repair))
 }
 
 fn console_alignment(

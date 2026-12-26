@@ -219,18 +219,14 @@ impl InstalledFixture {
                 }
             }
         });
-        let next = || {
-            receiver
-                .recv_timeout(Duration::from_secs(10))
-                .expect("timed out waiting for MCP transcript response")
-        };
+        let next = || receiver.recv_timeout(Duration::from_secs(10)).ok();
         let mut stdin = child.stdin.take().unwrap();
         // The end of the input starts the shim's shutdown grace period. Input
         // that only ends there must not also have to start the backend in it.
         let terminated = input.ends_with(b"\n");
         if !terminated {
             stdin.write_all(READY).unwrap();
-            let ready: Value = serde_json::from_str(&next()).unwrap();
+            let ready: Value = serde_json::from_str(&next().unwrap()).unwrap();
             // The shim answers for a backend that is gone with another code.
             assert_eq!(
                 (&ready["id"], &ready["error"]["code"]),
@@ -242,7 +238,9 @@ impl InstalledFixture {
         stdin.flush().unwrap();
         let mut lines = Vec::new();
         if terminated {
-            lines.extend((0..expected_count).map(|_| next()));
+            // A missing response ends the input here, so that the caller can
+            // report it with the backend's stderr.
+            lines.extend((0..expected_count).map_while(|_| next()));
         }
         drop(stdin);
         let status = wait(&mut child);
@@ -373,9 +371,10 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
 }
 
 fn assert_recorded(case: &Value, transport: Transport, output: &Output) {
-    let actual = std::str::from_utf8(&output.stdout).unwrap();
+    let actual = String::from_utf8_lossy(&output.stdout);
+    let parsed: Result<Vec<Value>, _> = actual.lines().map(serde_json::from_str).collect();
     assert!(
-        messages(actual) == messages(expected_stream(case)),
+        parsed.is_ok_and(|parsed| parsed == messages(expected_stream(case))),
         "{} shim output over {transport:?} differs from the recorded responses: {actual}\nshim stderr: {}",
         case["id"].as_str().unwrap(),
         String::from_utf8_lossy(&output.stderr)
@@ -383,17 +382,24 @@ fn assert_recorded(case: &Value, transport: Transport, output: &Output) {
 }
 
 #[test]
-#[should_panic(
-    expected = "case-1 shim output over Shared differs from the recorded responses: {\"id\":2}\n\nshim stderr: backend log"
-)]
 fn a_mismatch_names_the_transport_and_the_shim_stderr() {
-    let output = Output {
-        status: ExitStatus::default(),
-        stdout: b"{\"id\":2}\n".to_vec(),
-        stderr: b"backend log".to_vec(),
-    };
     let case = json!({"id": "case-1", "output": "{\"id\":1}\n"});
-    assert_recorded(&case, Transport::Shared, &output);
+    for stdout in ["{\"id\":2}\n", "{\"id\":", ""] {
+        let output = Output {
+            status: ExitStatus::default(),
+            stdout: stdout.into(),
+            stderr: b"backend log".to_vec(),
+        };
+        let failure =
+            std::panic::catch_unwind(|| assert_recorded(&case, Transport::Shared, &output))
+                .unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<String>().unwrap(),
+            &format!(
+                "case-1 shim output over Shared differs from the recorded responses: {stdout}\nshim stderr: backend log"
+            )
+        );
+    }
 }
 
 fn family_release_manifest(tool: &str) -> &'static str {

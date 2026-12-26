@@ -34,7 +34,12 @@ def replay(reader, writer, case_path):
         try:
             request = json.loads(raw_line)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            time.sleep(fixture.get("stall", 0))
+            if "stall" in fixture:
+                # Ends with the test, which removes this file.
+                deadline = time.monotonic() + fixture["stall"]
+                while Path(__file__).exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                os._exit(0)
             response = pop_expected(None)
             if response is not None:
                 write(response)

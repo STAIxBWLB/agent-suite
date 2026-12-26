@@ -10,7 +10,7 @@ use std::{
 use suite_catalog::{Result, activate, catalog::Tool, manifest::ConsolePlugin, store::file_digest};
 use suite_hosts::{
     Refusal, console,
-    entry::{Preview, undo_entry},
+    entry::{Preview, shell_quote, undo_entry},
     hosts::{Scope, TABLE},
     paths::{
         Environment, HostEnvironment, ResolveOptions, resolve_host_paths, resolve_skill_roots,
@@ -551,6 +551,10 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                     .and_then(|dir| undo_entry(&paths, host, &server, dir, Some(OWNER)))
                     .and_then(|result| {
                         action.code = result.code;
+                        if let Some(reason) = result.reason {
+                            action.reason = Some(reason);
+                            return Ok("skipped".into());
+                        }
                         change_name(result.change)
                     });
                 match result {
@@ -1375,19 +1379,6 @@ pub(super) fn refresh_console(
         }
     }
     warnings
-}
-
-/// Quotes a value for a POSIX shell when it holds anything outside
-/// `[A-Za-z0-9_./-]`, so a printed step can be pasted as is.
-fn shell_quote(value: &str) -> std::borrow::Cow<'_, str> {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
-    {
-        return value.into();
-    }
-    format!("'{}'", value.replace('\'', "'\\''")).into()
 }
 
 fn skill_actions(

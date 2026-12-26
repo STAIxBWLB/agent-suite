@@ -17,7 +17,7 @@ mod pending;
 mod scan;
 pub use owned::preview_owned;
 use owned::{nothing_to_apply, restore_owned, resume};
-pub use pending::{Launcher, Preview, recorded_launcher};
+pub use pending::{Launcher, Preview, recorded_launcher, shell_quote};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -48,6 +48,8 @@ pub struct Outcome {
     pub receipt: PathBuf,
     pub change: Change,
     pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 enum Codec<'a> {
@@ -391,6 +393,7 @@ fn outcome(target: &Target, path: PathBuf, change: Change, code: Option<&'static
         receipt: path,
         change,
         code,
+        reason: None,
     }
 }
 
@@ -638,7 +641,7 @@ pub fn undo_entry(
         {
             edit_config(&target, || inspect_entry(&target, Some(&current)))?;
         }
-        if pending::prepare_undo(
+        if let Some((code, reason)) = pending::prepare_undo(
             &target,
             known,
             directory,
@@ -647,12 +650,9 @@ pub fn undo_entry(
             &mut image,
             &mut existing,
         )? {
-            return Ok(outcome(
-                &target,
-                path,
-                Change::Unchanged,
-                Some("apply-cancelled"),
-            ));
+            let mut skipped = outcome(&target, path, Change::Unchanged, Some(code));
+            skipped.reason = Some(reason);
+            return Ok(skipped);
         }
         let Some(stored) = existing else {
             return if owner.is_none() {

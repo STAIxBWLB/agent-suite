@@ -2,7 +2,7 @@
 //! its start or result until the journal is settled.
 use super::{Change, Plan, at_result, inspect_entry, recovery, remove_recovery, scan};
 use crate::{
-    Refusal, Result,
+    Result,
     receipt::{self, Image, Operation, Pending, Receipt, Target},
     refuse,
 };
@@ -48,6 +48,19 @@ fn tool(receipt: &Receipt) -> String {
     }
 }
 
+/// Quotes a value for a POSIX shell when it holds anything outside
+/// `[A-Za-z0-9_./-]`, so a printed step can be pasted as is.
+pub fn shell_quote(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
+    {
+        return value.into();
+    }
+    format!("'{}'", value.replace('\'', "'\\''")).into()
+}
+
 pub(super) fn undo_command(stored: &Receipt) -> String {
     let host = &stored.target.host;
     let id = tool(stored);
@@ -57,7 +70,21 @@ pub(super) fn undo_command(stored: &Receipt) -> String {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     {
-        format!("asuite sync --hosts {host} --tools {id} --undo")
+        let mut command = format!("asuite sync --hosts {host} --tools {id} --undo");
+        if host == "agy" {
+            // The project root is the prefix before the host's configured suffix.
+            let file = &stored.target.file;
+            let suffix = Path::new(&super::TABLE.hosts[host].files[0].path);
+            if file.ends_with(suffix)
+                && let Some(workspace) = file.ancestors().nth(suffix.components().count())
+                && let Some(root) = workspace.to_str()
+            {
+                command.push_str(&format!(" --workspace {}", shell_quote(root)));
+            } else {
+                return "the original agy sync command with --undo and --workspace".into();
+            }
+        }
+        command
     } else {
         "the original tool's sync command with --undo".into()
     }
@@ -95,31 +122,40 @@ pub(super) fn check_apply(
     } else if change == Change::Unchanged {
         return Ok(());
     }
-    check(
+    if let Some(hold) = blocker(
         &plan.target,
         &plan.legacy_paths,
         directory,
         current,
         own,
         settled,
-    )
+    )? {
+        return Err(refuse("pending-operation", &plan.target.file, hold.reason));
+    }
+    Ok(())
 }
 
-fn check(
+struct Hold {
+    reason: String,
+    cancel_here: bool,
+    other: String,
+}
+
+fn blocker(
     target: &Target,
     legacy: &[PathBuf],
     directory: &Path,
     current: &Image,
     own: Option<&Receipt>,
     settled: &[Target],
-) -> Result<()> {
+) -> Result<Option<Hold>> {
     let candidates = scan::others(target, legacy, directory)?;
     let mut pending = candidates
         .iter()
         .filter(|c| c.pending && !settled.contains(&c.target))
         .peekable();
     if pending.peek().is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let actual = receipt::image_digest(current)?;
     for candidate in pending {
@@ -137,35 +173,39 @@ fn check(
         let host = &other.target.host;
         let id = tool(&other);
         let mut reason = format!("an interrupted sync of {id} on {host} needs this file unchanged");
+        let mut cancel_here = false;
         if !done
-            && pending.kind == Operation::Apply
             && let Some(own) = own
-            && own
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.kind == Operation::Apply && p.start == actual)
+            && let Some(started) = &own.pending
+            && started.start == actual
         {
-            // Both sides must name the same cancellation, independently
-            // of selection and iteration order.
-            let cancel = if target.name < other.target.name {
-                own
-            } else {
-                &other
-            };
+            // Cancel an apply before an undo. With equal operations both
+            // sides pick the same journal, regardless of selection order.
+            cancel_here = (started.kind == Operation::Undo, &target.name)
+                < (pending.kind == Operation::Undo, &other.target.name);
+            let cancel = if cancel_here { own } else { &other };
             reason.push_str(&format!(
-                ". Two applies compete. Run {} first, then rerun the interrupted applies",
+                ". Two operations compete. Run {} to cancel its unwritten operation first, then finish the other operation and retry",
                 undo_command(cancel)
             ));
         } else {
             reason.push_str(". Finish that operation first, then rerun this command");
         }
-        return Err(refuse("pending-operation", &target.file, reason));
+        let next = match pending.kind {
+            Operation::Undo => format!("Run {}", undo_command(&other)),
+            Operation::Apply => format!("Finish the interrupted apply of {id} on {host}"),
+        };
+        return Ok(Some(Hold {
+            reason,
+            cancel_here,
+            other: next,
+        }));
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Settle an earlier apply before undo. With a competing journal we can
-/// cancel an unwritten apply, but must stop before undoing a restored entry.
+/// Only the selected journal can change while another entry holds the file.
+/// Return a code and next step when the requested removal must wait.
 pub(super) fn prepare_undo(
     target: &Target,
     legacy: &[PathBuf],
@@ -174,44 +214,76 @@ pub(super) fn prepare_undo(
     path: &Path,
     image: &mut Image,
     existing: &mut Option<Receipt>,
-) -> Result<bool> {
-    let hold = || check(target, legacy, directory, current, None, &[]);
+) -> Result<Option<(&'static str, String)>> {
+    let hold = blocker(target, legacy, directory, current, existing.as_ref(), &[])?;
+    let allow_write = || match &hold {
+        Some(hold) => Err(refuse("pending-operation", &target.file, &hold.reason)),
+        None => Ok(()),
+    };
     let Some(stored) = existing.as_mut() else {
-        hold()?;
-        return Ok(false);
+        allow_write()?;
+        return Ok(None);
     };
     let Some(pending) = &stored.pending else {
-        hold()?;
-        return Ok(false);
+        allow_write()?;
+        return Ok(None);
     };
     let done = at_result(&target.file, path, pending, &stored.after, current)?;
     if pending.kind == Operation::Undo {
         if !done {
-            hold()?;
+            if let Some(hold) = &hold
+                && hold.cancel_here
+            {
+                // Both undos still have their original entries. Withdraw only
+                // this marker so the other undo can publish its recorded bytes.
+                stored.pending = None;
+                receipt::write_receipt(path, image, Some(stored))?;
+                return Ok(Some((
+                    "undo-cancelled",
+                    format!(
+                        "Cancelled only the interrupted undo. The entry is still registered. {}, then rerun this undo.",
+                        hold.other
+                    ),
+                )));
+            }
+            allow_write()?;
         }
-        return Ok(false);
+        return Ok(None);
     }
     let backup = recovery(path, &stored.target, pending)?;
-    let mut cancelled = false;
+    let mut skipped = None;
     if done {
         // Today's launcher may no longer produce the old intent. The whole
         // file matches the validated result, so finish it before undoing.
-        hold()?;
         stored.pending = None;
         *image = receipt::write_receipt(path, image, Some(stored))?;
+        if let Some(hold) = &hold {
+            skipped = Some((
+                "apply-completed",
+                format!(
+                    "Finished the interrupted apply. The entry is still registered. {}, then rerun this undo.",
+                    hold.other
+                ),
+            ));
+        }
     } else {
-        if let Err(error) = hold() {
-            if error
-                .downcast_ref::<Refusal>()
-                .is_none_or(|r| r.code != "pending-operation")
-            {
-                return Err(error);
-            }
-            cancelled = true;
+        if let Some(hold) = &hold {
+            let step = if backup.2.is_some() {
+                format!(
+                    "The previous entry is still registered. {}, then rerun this undo to remove it.",
+                    hold.other
+                )
+            } else {
+                format!("{} before retrying the apply.", hold.other)
+            };
+            skipped = Some((
+                "apply-cancelled",
+                format!("Cancelled the interrupted apply. {step}"),
+            ));
         }
         *image = receipt::write_receipt(path, image, backup.2.as_ref())?;
         *existing = backup.2.clone();
     }
     remove_recovery(backup)?;
-    Ok(cancelled)
+    Ok(skipped)
 }

@@ -13,6 +13,9 @@ use suite_hosts::{
     receipt::{self, Image, Operation, Pending, Receipt, Target},
 };
 
+#[path = "pending_hold/competition.rs"]
+mod competition;
+
 fn pair() -> Fixture {
     let f = installed();
     ACHAN.install_into(&f);

@@ -12,7 +12,7 @@ use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
 
 /// Leave the entries and receipts that Suite 0.1.45 wrote: its own shim with
 /// the tool name.
-fn register_shim(f: &Fixture) {
+pub(super) fn register_shim(f: &Fixture) {
     sync(f, &["--tools", "ajob", "--apply"]);
     let shim = json!(f.store.home().join("bin/asuite"));
     for (host, file) in [

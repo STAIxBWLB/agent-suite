@@ -69,7 +69,9 @@ pub(super) fn refresh_owned(
         // file so that it includes edits to everything except our entry.
         let origin = stored.origin.as_ref();
         let before = match codec {
-            Codec::Json(json) => json.restore(&stored.before, current, current, true, origin)?,
+            Codec::Json(json) => {
+                json.restore(&stored.before, current, current, true, origin, None)?
+            }
             // The recorded after differs from current, so TOML restores only
             // this entry and can still recognize the newline it originally added.
             Codec::Toml(toml) => {

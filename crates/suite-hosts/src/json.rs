@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    receipt::{CONFIG_LIMIT, Image, Origin},
+    receipt::{CONFIG_LIMIT, Image, Origin, image_digest},
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, ops::Range};
@@ -236,6 +236,7 @@ impl Codec<'_> {
         current: &Image,
         owned_only: bool,
         origin: Option<&Origin>,
+        pending_result: Option<&str>,
     ) -> Result<Image> {
         if !owned_only && current == after {
             return Ok(before.clone());
@@ -253,10 +254,11 @@ impl Codec<'_> {
             .and_then(|origin| origin.container_name.as_deref())
             .or_else(|| original.container().map(|member| member.name.as_str()));
         let installed_key = installed.container().map(|member| member.name.as_str());
+        let live_key = live.container().map(|member| member.name.as_str());
         let pending_layout = original_key.is_some()
             && installed_key.is_some()
             && original_key != installed_key
-            && live.container().map(|member| member.name.as_str()) == installed_key;
+            && live_key == installed_key;
         if present == previous && !pending_layout {
             return Ok(current.clone());
         }
@@ -266,31 +268,44 @@ impl Codec<'_> {
         // The before image can contain a container created by another Suite
         // entry. Only the origin tells us whether it predates the first one.
         let had_container = origin.map_or(original_key.is_some(), |origin| origin.container);
-        let key = if owned_only && !self.prefer_canonical && !had_container {
-            installed_key
+        let key = if !self.prefer_canonical && !had_container && (origin.is_some() || owned_only) {
+            live_key
         } else {
             original_key
         };
-        let restored = self.edit(
-            current,
-            previous.as_ref(),
-            Put {
-                key,
-                keep_empty: had_container,
-                raw: original
-                    .owned()
-                    .map(|member| &original.text[member.value.clone()]),
-                empty_container: original
-                    .container()
-                    .filter(|_| {
-                        original
-                            .servers
-                            .as_ref()
-                            .is_some_and(|servers| servers.members.is_empty())
-                    })
-                    .map(|member| &original.text[member.value.clone()]),
-            },
-        )?;
+        let edit = |key| {
+            self.edit(
+                current,
+                previous.as_ref(),
+                Put {
+                    key,
+                    keep_empty: had_container,
+                    raw: original
+                        .owned()
+                        .map(|member| &original.text[member.value.clone()]),
+                    empty_container: original
+                        .container()
+                        .filter(|_| {
+                            original
+                                .servers
+                                .as_ref()
+                                .is_some_and(|servers| servers.members.is_empty())
+                        })
+                        .map(|member| &original.text[member.value.clone()]),
+                },
+            )
+        };
+        // An older undo may have journalled a rename. Resume it only when
+        // the entire result matches, including the other entries and mode.
+        let mut restored = edit(key)?;
+        if let Some(result) = pending_result
+            && key != original_key
+        {
+            let old = edit(original_key)?;
+            if image_digest(&old)? == result {
+                restored = old;
+            }
+        }
         let file = origin.map_or(before.bytes.is_some(), |origin| origin.file);
         if !file && self.document(&restored)?.root.members.is_empty() {
             return Ok(Image {

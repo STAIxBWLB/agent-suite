@@ -134,6 +134,8 @@ pub fn status(
         if let Some(version) = &current {
             let marker = snapshot::stale_path(store, id, version);
             match marker.try_exists() {
+                // Nothing reads or recaptures a snapshot without the shim.
+                Ok(true) if !tool.uses_mcp_shim() => {}
                 Ok(true) => findings.push(finding(
                     "stale-snapshot",
                     format!("{id} {version} has a stale MCP snapshot"),

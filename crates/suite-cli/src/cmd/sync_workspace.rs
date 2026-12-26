@@ -7,7 +7,7 @@ use suite_hosts::{
     Refusal,
     entry::{Change, apply_entry, inspect_entry, plan_entry, preview_owned, read_entry_receipt},
     paths::{Environment, HostPaths},
-    receipt::{Receipt, Target},
+    receipt::{Image, Receipt, Target},
 };
 use suite_supervisor::status::foreign_workspace_entry;
 
@@ -23,6 +23,32 @@ pub(super) struct Registration {
     launcher: PathBuf,
     mcp: Mcp,
     workspace: Option<String>,
+}
+
+/// Tools can share a host file, and an interrupted apply resumes only on the
+/// file that it left. Finish those before another tool writes to the file: first
+/// one that had already written, then one that had not.
+pub(super) fn in_order<'a>(
+    registrations: &'a [Registration],
+    paths: &HostPaths,
+    host: &str,
+) -> Vec<&'a Registration> {
+    let rank = |registration: &&Registration| {
+        let receipt = paths.suite_receipts.as_deref().and_then(|directory| {
+            read_entry_receipt(paths, host, &registration.mcp.server, directory).ok()?
+        });
+        match receipt {
+            Some(r) if r.pending.is_some() => {
+                let written = std::fs::read(&r.target.file)
+                    .is_ok_and(|bytes| Image::new(bytes, r.after.mode) == r.after);
+                if written { 0 } else { 1 }
+            }
+            _ => 2,
+        }
+    };
+    let mut ordered: Vec<_> = registrations.iter().collect();
+    ordered.sort_by_key(rank);
+    ordered
 }
 
 impl Registration {

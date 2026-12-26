@@ -556,7 +556,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 actions.push(action);
             }
         }
-        for registration in &registrations {
+        for registration in workspace::in_order(&registrations, &paths, host) {
             actions.push(registration.sync(&paths, host, &options, &variables));
         }
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {

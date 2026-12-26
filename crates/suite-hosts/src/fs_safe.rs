@@ -164,17 +164,47 @@ pub(crate) fn publish(path: &Path, limit: usize, expected: &Image, next: &Image)
     Ok(())
 }
 
+fn lock_name(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".agent-hosts.lock");
+    name.into()
+}
+
+fn lock_held(name: &Path) -> Box<dyn std::error::Error + Send + Sync> {
+    refuse(
+        "lock-held",
+        name,
+        "wait for the writer; remove a stale lock only after confirming the writer stopped",
+    )
+}
+
+/// Refuse in a preview the lock that would stop the write, without taking it.
+pub(crate) fn check_config_lock(path: &Path) -> Result<()> {
+    let name = lock_name(path);
+    match fs::symlink_metadata(&name) {
+        Ok(_) => Err(lock_held(&name)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn with_config_lock<T>(path: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
     check_path(path, false)?;
     ensure_directory(path.parent().ok_or("configuration path has no parent")?)?;
-    let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".agent-hosts.lock");
-    let lock_name = PathBuf::from(lock_name);
-    let file = OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW).open(&lock_name)
-        .map_err(|error| if error.kind() == io::ErrorKind::AlreadyExists {
-            refuse("lock-held", &lock_name, "wait for the writer; remove a stale lock only after confirming the writer stopped")
-        } else { error.into() })?;
+    let lock_name = lock_name(path);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_name)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                lock_held(&lock_name)
+            } else {
+                error.into()
+            }
+        })?;
     let lock = ConfigLock {
         path: lock_name,
         file,

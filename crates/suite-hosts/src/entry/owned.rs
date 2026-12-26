@@ -2,7 +2,7 @@
 
 use super::{Change, Codec, Plan, Recovery, at_result, edit_config, find_receipt, recovery};
 use crate::{
-    Result,
+    Result, fs_safe,
     receipt::{Image, Operation, Pending, Receipt, Target},
     refuse,
 };
@@ -55,15 +55,11 @@ pub(super) fn resume(
 ) -> Result<(Recovery, bool)> {
     if pending.kind != Operation::Apply || receipt.intent != plan.intent {
         let cause = if pending.kind == Operation::Apply {
-            "an interrupted apply with different options (tool version, launcher or --direct) is pending"
+            "an interrupted apply with a different tool version, launcher, --direct option or workspace setting is pending; restore those first, without a workspace setting if there was none, then rerun that command and this one"
         } else {
-            "an interrupted undo is pending"
+            "an interrupted undo is pending; rerun that command with its original options first, then this one"
         };
-        return Err(refuse(
-            "pending-operation",
-            path,
-            format!("{cause}; rerun that command with its original options first, then this one"),
-        ));
+        return Err(refuse("pending-operation", path, cause));
     }
     let backup = recovery(path, &receipt.target, pending)?;
     let done = at_result(&plan.target.file, path, pending, &receipt.after, current)?;
@@ -77,8 +73,10 @@ pub(super) fn resume(
     Ok((backup, done))
 }
 
-/// Refuse in a preview what `apply_entry` refuses because of the receipt.
+/// Refuse in a preview what `apply_entry` refuses because of a leftover lock or
+/// the receipt.
 pub fn preview_owned(plan: &Plan, directory: &Path) -> Result<()> {
+    fs_safe::check_config_lock(&plan.target.file)?;
     let (path, _, receipt) = find_receipt(directory, &plan.target, &plan.legacy_paths)?;
     let Some(receipt) = receipt else {
         return Ok(());

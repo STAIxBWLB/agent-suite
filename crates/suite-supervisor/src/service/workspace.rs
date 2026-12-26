@@ -59,16 +59,16 @@ pub(crate) enum Place {
     Entry,
 }
 
-pub(crate) fn workspace_place(suite_home: &Path, id: &str) -> Place {
-    let text = read_config(&suite_home.join("config.toml")).unwrap_or_default();
+pub(crate) fn workspace_place(suite_home: &Path, id: &str) -> Result<Place> {
+    let text = read_config(&suite_home.join("config.toml"))?;
     if DeTable::parse(&format!("{text}\n[tools.{id}]\n")).is_ok() {
-        return Place::Table;
+        return Ok(Place::Table);
     }
     let exists = DeTable::parse(&text).is_ok_and(|root| {
         let tools = root.get_ref().get("tools").map(|tools| tools.get_ref());
         matches!(tools, Some(DeValue::Table(tables)) if tables.contains_key(id))
     });
-    if exists { Place::Key } else { Place::Entry }
+    Ok(if exists { Place::Key } else { Place::Entry })
 }
 
 /// Read the setting of one tool. Only the table of that tool must be valid. The

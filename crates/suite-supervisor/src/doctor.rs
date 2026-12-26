@@ -34,8 +34,12 @@ pub(crate) fn tool_workspace(
     } else {
         "ajob-workspace-unset"
     };
-    match crate::service::load_workspace(home, id) {
-        Ok(Some(dir)) => {
+    let setting = crate::service::load_workspace(home, id).and_then(|dir| match dir {
+        Some(dir) => Ok(Ok(dir)),
+        None => workspace_place(home, id).map(Err),
+    });
+    match setting {
+        Ok(Ok(dir)) => {
             if console {
                 findings.push(finding(
                     "achan-console-unavailable",
@@ -45,7 +49,7 @@ pub(crate) fn tool_workspace(
             }
             Ok(Some(dir))
         }
-        Ok(None) => {
+        Ok(Err(place)) => {
             let plugin = if console {
                 " and the console plugin is unregistered"
             } else {
@@ -54,7 +58,7 @@ pub(crate) fn tool_workspace(
             let file = home.join("config.toml");
             let file = file.display();
             let key = "workspace = \"/absolute/path/to/workspace\"";
-            let (place, lines) = match workspace_place(home, id) {
+            let (place, lines) = match place {
                 Place::Table => (format!("this to {file}"), format!("[tools.{id}]\n{key}")),
                 Place::Key => (
                     format!("this key to the tools.{id} table in {file}"),

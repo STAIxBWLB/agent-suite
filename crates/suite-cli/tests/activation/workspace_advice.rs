@@ -2,6 +2,7 @@
 //! needs a setting, or whose entry is not what Suite would write.
 use super::{
     Fixture, Value,
+    achan::ACHAN,
     ajob::{ajob_findings, assert_changes, assert_entries, installed, refused, sync},
     find, home_snapshot, json,
 };
@@ -45,6 +46,27 @@ fn register_shim(f: &Fixture) {
     }
 }
 
+/// Make the Claude receipt of ajob one of an apply that stopped after its
+/// journal. `original` is the file that the apply found.
+fn interrupt_apply(f: &Fixture, original: &[u8]) {
+    use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
+
+    let target = Target {
+        host: "claude".into(),
+        file: f.home.join(".claude.json"),
+        name: "ajob".into(),
+    };
+    let path = receipt::receipt_path(&f.store.home().join("receipts"), &target).unwrap();
+    let (image, mut stored) = receipt::read_receipt(&path, &target).unwrap();
+    let interrupted = stored.as_mut().unwrap();
+    interrupted.pending = Some(Pending {
+        kind: Operation::Apply,
+        start: receipt::image_digest(&Image::new(original, interrupted.after.mode)).unwrap(),
+        result: receipt::image_digest(&interrupted.after).unwrap(),
+    });
+    receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
+}
+
 const CLAUDE: [&str; 4] = ["--hosts", "claude", "--tools", "ajob"];
 
 fn snapshot(f: &Fixture) -> [std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>; 2] {
@@ -69,8 +91,6 @@ fn assert_refused(f: &Fixture, code: &str) {
 
 #[test]
 fn ajob_preview_agrees_with_apply_on_an_edited_entry() {
-    use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
-
     let f = installed();
     let config = f.store.home().join("config.toml");
     let file = f.home.join(".claude.json");
@@ -102,28 +122,25 @@ fn ajob_preview_agrees_with_apply_on_an_edited_entry() {
 
     // An apply that stopped between the journal and the host file.
     setting("first");
-    let target = Target {
-        host: "claude".into(),
-        file: file.clone(),
-        name: "ajob".into(),
-    };
-    let path = receipt::receipt_path(&f.store.home().join("receipts"), &target).unwrap();
-    let (image, mut stored) = receipt::read_receipt(&path, &target).unwrap();
-    let interrupted = stored.as_mut().unwrap();
-    interrupted.pending = Some(Pending {
-        kind: Operation::Apply,
-        start: receipt::image_digest(&Image::new(&original, interrupted.after.mode)).unwrap(),
-        result: receipt::image_digest(&interrupted.after).unwrap(),
-    });
-    receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
+    interrupt_apply(&f, &original);
     // The file is neither the start nor the result.
     assert_refused(&f, "pending-operation");
     // Another setting is not the interrupted command.
     fs::write(&file, &original).unwrap();
     setting("second");
     assert_refused(&f, "pending-operation");
-    // The interrupted command itself can be completed.
+    // Nor is a missing one, and the refusal says what to restore.
+    fs::write(&config, "").unwrap();
+    assert_refused(&f, "pending-operation");
+    let preview = sync(&f, &CLAUDE);
+    let detail = find(&preview, "claude", "ajob").to_string();
+    assert!(detail.contains("workspace setting"), "{detail}");
+    // The interrupted command itself can be completed, once nobody writes.
     setting("first");
+    let lock = f.home.join(".claude.json.agent-hosts.lock");
+    fs::write(&lock, "").unwrap();
+    assert_refused(&f, "lock-held");
+    fs::remove_file(lock).unwrap();
     let before = snapshot(&f);
     let preview = sync(&f, &CLAUDE);
     assert_eq!(snapshot(&f), before);
@@ -285,4 +302,67 @@ fn ajob_doctor_separates_an_invalid_setting_from_skew() {
         let detail = finding["detail"].as_str().unwrap();
         assert!(detail.contains("correct tools.ajob.workspace"), "{detail}");
     }
+}
+
+/// Both tools write to one file, and only the interrupted apply depends on what
+/// it holds.
+#[test]
+fn ajob_interrupted_apply_finishes_before_another_tool_writes() {
+    let both = ["--hosts", "claude", "--tools", "achan,ajob"];
+    for written in [false, true] {
+        let f = installed();
+        ACHAN.install_into(&f);
+        let file = f.home.join(".claude.json");
+        let original = fs::read(&file).unwrap();
+        sync(&f, &[&CLAUDE[..], &["--apply"]].concat());
+        interrupt_apply(&f, &original);
+        if !written {
+            fs::write(&file, &original).unwrap();
+        }
+        let before = snapshot(&f);
+        let preview = sync(&f, &both);
+        assert_eq!(snapshot(&f), before);
+        assert_eq!(find(&preview, "claude", "achan")["change"], "add");
+        assert_eq!(sync(&f, &[&both[..], &["--apply"]].concat()), preview);
+        let config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for id in ["achan", "ajob", "foreign"] {
+            assert!(config["mcpServers"][id].is_object(), "{written}: {config}");
+        }
+        let repeated = sync(&f, &both);
+        for id in ["achan", "ajob"] {
+            assert_eq!(find(&repeated, "claude", id)["change"], "unchanged");
+        }
+    }
+}
+
+/// The table can be copied from a narrow terminal, and a tool outside the shim
+/// has no snapshot to refresh.
+#[test]
+fn ajob_doctor_prints_what_can_be_followed() {
+    let f = installed();
+    let out = f
+        .command(env!("CARGO_BIN_EXE_asuite"))
+        .env("COLUMNS", "40")
+        .args(["doctor", "--read-only"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let start = text.find("[tools.ajob]").unwrap();
+    let table: String = text[start..]
+        .lines()
+        .take(2)
+        .fold(String::new(), |t, l| t + l + "\n");
+    let table: toml::Value = toml::from_str(&table).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(
+        table["tools"]["ajob"]["workspace"].as_str(),
+        Some("/absolute/path/to/workspace")
+    );
+    let version = "0.4.0".parse().unwrap();
+    suite_catalog::snapshot::mark_stale(&f.store, "ajob", &version, "fixture drift").unwrap();
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    let findings = doctor["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().all(|x| x["code"] != "stale-snapshot"),
+        "{doctor}"
+    );
 }

@@ -1,11 +1,11 @@
 //! What a host file was before Suite's first registration in it.
 
-use super::{Codec, Format, Plan, TABLE, edit_config};
+use super::{Codec, Format, Plan, TABLE, edit_config, scan};
 use crate::{
-    Result, fs_safe,
-    receipt::{self, Image, Origin, RECEIPT_LIMIT, Receipt, Target},
+    Result,
+    receipt::{self, Image, Origin, Receipt, Target},
 };
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 /// The origin to record for a Suite entry whose before image is `baseline`.
 /// The previous receipt and those of other Suite entries in the same file may
@@ -92,13 +92,6 @@ fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Or
     })
 }
 
-fn unreadable(directory: &Path, error: &std::io::Error) -> String {
-    format!(
-        "cannot list the receipts in {}: {error}; check its permissions",
-        directory.display()
-    )
-}
-
 fn same_container(left: &Target, right: &Target) -> bool {
     left.host == right.host
         || matches!(
@@ -112,52 +105,13 @@ fn same_container(left: &Target, right: &Target) -> bool {
 /// One whose entry is not in this file as Suite left it tells nothing about it:
 /// the file was replaced, or the entry of a legacy path did not move here.
 fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec<Receipt>> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(unreadable(directory, &error).into()),
-    };
-    let mut targets = BTreeMap::new();
-    for entry in entries {
-        let path = entry.map_err(|error| unreadable(directory, &error))?.path();
-        if !path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("entry-") && name.ends_with(".json"))
-        {
-            continue;
-        }
-        let Some(found) = fs_safe::read_image(&path, RECEIPT_LIMIT)
-            .and_then(|image| image.decode())
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<Target>(&bytes).ok())
-        else {
-            continue;
-        };
-        if found.name == plan.target.name
-            || !receipt::valid_name(&found.name)
-            || !same_container(&plan.target, &found)
-            || path != receipt::receipt_path(directory, &found)?
-        {
-            continue;
-        }
-        // Match find_receipt's current-before-legacy order. The path encodes
-        // file and name only, so validate against the actual writer's host.
-        let rank = std::iter::once(&plan.target.file)
-            .chain(&plan.legacy_paths)
-            .position(|file| file == &found.file);
-        if let Some(rank) = rank
-            && targets
-                .get(&found.name)
-                .is_none_or(|(old, _, _)| rank < *old)
-        {
-            targets.insert(found.name.clone(), (rank, path, found));
-        }
-    }
-    Ok(targets
-        .into_values()
-        .filter_map(|(_, path, target)| {
+    Ok(scan::others(&plan.target, &plan.legacy_paths, directory)?
+        .into_iter()
+        .filter_map(|candidate| {
+            let scan::Candidate { path, target, .. } = candidate;
+            if !same_container(&plan.target, &target) || !receipt::valid_name(&target.name) {
+                return None;
+            }
             let receipt = receipt::read_receipt(&path, &target).ok()?.1?;
             let codec = Codec::new(&target, false);
             let live = codec.read(baseline).ok()??;

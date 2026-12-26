@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 
 mod origin;
 mod owned;
+mod pending;
+mod scan;
 pub use owned::preview_owned;
 use owned::{nothing_to_apply, restore_owned, resume};
+pub use pending::{Launcher, Preview, recorded_launcher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -330,11 +333,7 @@ pub fn pending_resumable(target: &Target, pending: &Pending) -> Result<bool> {
 /// means that the file changed since, so that nothing can complete it.
 pub fn pending_written(file: &Path, pending: &Pending) -> Result<Option<bool>> {
     let actual = receipt::image_digest(&fs_safe::read_image(file, CONFIG_LIMIT)?)?;
-    Ok(if actual == pending.result {
-        Some(true)
-    } else {
-        (actual == pending.start).then_some(false)
-    })
+    Ok(pending::written(&actual, pending))
 }
 
 /// Inspect the MCP value with the same codec used by sync. An image selects a receipt
@@ -420,12 +419,13 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
         let (after, change) = plan_images(target, &current, plan.entry.as_ref())?;
         let (path, image, previous) = find_receipt(directory, target, &plan.legacy_paths)?;
+        pending::check_apply(plan, directory, &current, change, previous.as_ref(), &[])?;
         if let Some(previous) = &previous
             && let Some(pending) = &previous.pending
         {
             let (backup, done) = resume(plan, &path, previous, pending, &current, &after)?;
             if !done {
-                fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &after)?;
+                fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &previous.after)?;
             }
             let mut completed = previous.clone();
             completed.pending = None;
@@ -621,37 +621,38 @@ pub fn undo_entry(
         assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
         let (path, mut image, mut existing) = find_receipt(directory, &target, known)?;
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
-        if let Some(stored) = &existing {
-            if owner.is_some() && stored.owner.as_deref() != owner {
-                return Err(refuse(
-                    "invalid-receipt",
-                    &target.file,
-                    "receipt belongs to another writer",
-                ));
-            }
-            // A journal can be cancelled or completed before the ordinary
-            // undo reads the live entry. Reject both Jcode names first.
-            if host == "jcode" && stored.pending.is_some() {
-                edit_config(&target, || inspect_entry(&target, Some(&current)))?;
-            }
-            if let Some(pending) = &stored.pending
-                && pending.kind == Operation::Apply
-            {
-                if receipt::image_digest(&current)? != pending.start {
-                    // At the apply's result the apply can be retried; any
-                    // other image is a foreign edit, refused with its recovery.
-                    at_result(&target.file, &path, pending, &stored.after, &current)?;
-                    return Err(refuse(
-                        "pending-operation",
-                        &path,
-                        "rerun the interrupted apply with its original options (asuite sync --apply for this host and tool, with the same --direct and --workspace), then the undo",
-                    ));
-                }
-                let backup = recovery(&path, &stored.target, pending)?;
-                image = receipt::write_receipt(&path, &image, backup.2.as_ref())?;
-                existing = backup.2.clone();
-                remove_recovery(backup)?;
-            }
+        if let Some(stored) = &existing
+            && owner.is_some()
+            && stored.owner.as_deref() != owner
+        {
+            return Err(refuse(
+                "invalid-receipt",
+                &target.file,
+                "receipt belongs to another writer",
+            ));
+        }
+        // Refuse ambiguous names before even cancelling a journal.
+        if let Some(stored) = &existing
+            && stored.pending.is_some()
+            && host == "jcode"
+        {
+            edit_config(&target, || inspect_entry(&target, Some(&current)))?;
+        }
+        if pending::prepare_undo(
+            &target,
+            known,
+            directory,
+            &current,
+            &path,
+            &mut image,
+            &mut existing,
+        )? {
+            return Ok(outcome(
+                &target,
+                path,
+                Change::Unchanged,
+                Some("apply-cancelled"),
+            ));
         }
         let Some(stored) = existing else {
             return if owner.is_none() {

@@ -18,6 +18,8 @@ mod claude_amem;
 mod doctor_update;
 #[path = "activation/offline_release.rs"]
 mod offline_release;
+#[path = "activation/pending_hold.rs"]
+mod pending_hold;
 #[path = "activation/undo_origin.rs"]
 mod undo_origin;
 #[path = "activation/workspace_advice.rs"]

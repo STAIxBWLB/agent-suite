@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 def replay(reader, writer, case_path):
@@ -17,6 +18,7 @@ def replay(reader, writer, case_path):
     fixture = json.loads(default_path.read_text())
     if case_path:
         fixture.update(json.loads(Path(case_path).read_text()))
+    time.sleep(fixture.get("startDelay", 0))
     expected = list(fixture.get("expected", []))
     tools = fixture.get("tools", [])
     server_info = fixture["serverInfo"]
@@ -32,6 +34,13 @@ def replay(reader, writer, case_path):
         try:
             request = json.loads(raw_line)
         except (json.JSONDecodeError, UnicodeDecodeError):
+            if "stall" in fixture:
+                Path(case_path).with_suffix(".stalled").touch()
+                # Ends with the test, which removes this file.
+                deadline = time.monotonic() + fixture["stall"]
+                while Path(__file__).exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                os._exit(0)
             response = pop_expected(None)
             if response is not None:
                 write(response)

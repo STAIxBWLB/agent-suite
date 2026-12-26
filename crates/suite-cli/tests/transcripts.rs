@@ -2,13 +2,9 @@ use semver::Version;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    sync::mpsc,
-    thread,
-    time::Duration,
+    process::{Command, ExitStatus, Output},
 };
 use suite_catalog::{
     catalog::Catalog,
@@ -17,12 +13,18 @@ use suite_catalog::{
 };
 use tempfile::TempDir;
 
+#[path = "transcripts/cases.rs"]
+mod cases;
+#[path = "transcripts/process.rs"]
+mod process;
+
+use cases::{expected_stream, messages, rows, transcript_bytes};
+
 const VERSION: &str = "1.0.0";
 const SOCKET_SENTINEL: &[u8] = b"occupied by a non-socket";
 const FALLBACK_MESSAGE: &str = "serving this session with a stdio backend";
-const FIXTURES: &str = "../../tests/transcripts/v1";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
     Stdio,
     BlockedSocket,
@@ -195,126 +197,14 @@ impl InstalledFixture {
                 .current_dir(case_file.parent().unwrap())
                 .env("ASUITE_TRANSCRIPT_CASE_CONFIG", case_file);
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let stdout = child.stdout.take().unwrap();
-        let reader = thread::spawn(move || {
-            for line in BufReader::new(stdout).split(b'\n') {
-                let Ok(bytes) = line else { break };
-                if bytes.is_empty() {
-                    continue;
-                }
-                let mut line = String::from_utf8_lossy(&bytes).into_owned();
-                line.push('\n');
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input).unwrap();
-        stdin.flush().unwrap();
-        let mut lines = Vec::new();
-        if !input.ends_with(b"\n") {
-            drop(stdin);
-            return collect_after_eof(child, reader, receiver, lines);
-        }
-        for _ in 0..expected_count {
-            lines.push(
-                receiver
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("timed out waiting for MCP transcript response"),
-            );
-        }
-        drop(stdin);
-        let status = child.wait().unwrap();
-        reader.join().unwrap();
-        lines.extend(receiver.try_iter());
-        let stdout_text = lines.concat();
-        let mut stderr = String::new();
-        if let Some(mut stream) = child.stderr.take() {
-            stream.read_to_string(&mut stderr).unwrap();
-        }
-        Output {
-            status,
-            stdout: stdout_text.into_bytes(),
-            stderr: stderr.into_bytes(),
-        }
+        process::run(&mut command, input, expected_count)
+            .unwrap_or_else(|problem| panic!("{args:?} over {:?}: {problem}", self.transport))
     }
-}
-
-fn collect_after_eof(
-    mut child: std::process::Child,
-    reader: thread::JoinHandle<()>,
-    receiver: mpsc::Receiver<String>,
-    mut lines: Vec<String>,
-) -> Output {
-    let status = child.wait().unwrap();
-    reader.join().unwrap();
-    lines.extend(receiver.try_iter());
-    let stdout = lines.concat();
-    let mut stderr = String::new();
-    if let Some(mut stream) = child.stderr.take() {
-        stream.read_to_string(&mut stderr).unwrap();
-    }
-    Output {
-        status,
-        stdout: stdout.into_bytes(),
-        stderr: stderr.into_bytes(),
-    }
-}
-
-fn rows(file: &str) -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(FIXTURES)
-        .join(file);
-    fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-fn transcript_bytes(input: &Value) -> Vec<u8> {
-    match input {
-        Value::String(input) => input.as_bytes().to_vec(),
-        Value::Array(bytes) => bytes
-            .iter()
-            .map(|byte| byte.as_u64().expect("fixture input byte") as u8)
-            .collect(),
-        Value::Object(repetition) => {
-            let repeated = repetition["repeat"].as_str().unwrap();
-            let count = repetition["count"].as_u64().unwrap() as usize;
-            let suffix = repetition["suffix"].as_str().unwrap();
-            (repeated.repeat(count) + suffix).into_bytes()
-        }
-        _ => panic!("unsupported transcript input: {input}"),
-    }
-}
-
-fn messages(stream: &str) -> Vec<Value> {
-    stream
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-fn expected_stream(case: &Value) -> &str {
-    case.get("packageOutput")
-        .and_then(Value::as_str)
-        .or_else(|| case.get("output").and_then(Value::as_str))
-        .unwrap()
 }
 
 fn case_config(case: &Value) -> Value {
     let expected = messages(expected_stream(case));
-    json!({ "expected": expected })
+    json!({ "expected": expected, "startDelay": case["startDelay"].as_f64().unwrap_or(0.0) })
 }
 
 fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Value) -> bool {
@@ -348,12 +238,7 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
         case["id"].as_str().unwrap(),
         String::from_utf8_lossy(&output.stderr)
     );
-    let actual = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        messages(&actual) == messages(expected_stream(case)),
-        "{} shim output differs from the recorded responses",
-        case["id"].as_str().unwrap()
-    );
+    assert_recorded(case, fixture.transport, &output);
     let fell_back = String::from_utf8_lossy(&output.stderr).contains(FALLBACK_MESSAGE);
     if let Some(path) = &fixture.blocked_socket {
         assert_eq!(fs::read(path).unwrap(), SOCKET_SENTINEL);
@@ -369,6 +254,71 @@ fn run_case(fixture: &InstalledFixture, temp: &TempDir, index: usize, case: &Val
         }
     }
     fell_back
+}
+
+fn assert_recorded(case: &Value, transport: Transport, output: &Output) {
+    let actual = String::from_utf8_lossy(&output.stdout);
+    let parsed: Result<Vec<Value>, _> = actual.lines().map(serde_json::from_str).collect();
+    assert!(
+        parsed.is_ok_and(|parsed| parsed == messages(expected_stream(case))),
+        "{} shim output over {transport:?} differs from the recorded responses: {actual}\nshim stderr: {}",
+        case["id"].as_str().unwrap(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_mismatch_names_the_transport_and_the_shim_stderr() {
+    let case = json!({"id": "case-1", "output": "{\"id\":1}\n"});
+    for stdout in ["{\"id\":2}\n", "{\"id\":", ""] {
+        let output = Output {
+            status: ExitStatus::default(),
+            stdout: stdout.into(),
+            stderr: b"backend log".to_vec(),
+        };
+        let failure =
+            std::panic::catch_unwind(|| assert_recorded(&case, Transport::Shared, &output))
+                .unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<String>().unwrap(),
+            &format!(
+                "case-1 shim output over Shared differs from the recorded responses: {stdout}\nshim stderr: backend log"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_failed_exchange_names_the_transport_and_the_stderr() {
+    let fixture = family_fixture("amem", "agent-mem.jsonl", None, Transport::Stdio);
+    for (script, input, problem) in [
+        (
+            // The right answer, but only after the end of the input.
+            "input=$(cat); echo backend log >&2; echo \"$input\"",
+            &b"{\"id\":1}\n"[..],
+            "no answer 1 of 1 before the end of the input",
+        ),
+        (
+            "read line; echo backend log >&2; echo '{\"id\":\"backend-ready\"}'; cat",
+            &b"recorded"[..],
+            "the backend is not ready",
+        ),
+        (
+            "read line; echo backend log >&2",
+            &b"recorded"[..],
+            "no answer to the readiness request",
+        ),
+    ] {
+        let failure = std::panic::catch_unwind(|| {
+            fixture.run_process("sh", &["-c", script], input, 1, None);
+        })
+        .unwrap_err();
+        let failure = failure.downcast_ref::<String>().unwrap();
+        for part in ["over Stdio", problem, "stderr: backend log"] {
+            assert!(failure.contains(part), "{part}: {failure}");
+        }
+        assert!(!failure.contains("recorded"), "{failure}");
+    }
 }
 
 fn family_release_manifest(tool: &str) -> &'static str {
@@ -534,6 +484,51 @@ fn exercise_family_transcripts(transport: Transport) {
         }
     }
     assert!(transport != Transport::Shared || verified_shared);
+}
+
+#[test]
+fn a_slow_backend_answers_input_without_a_final_newline() {
+    for transport in [
+        Transport::Stdio,
+        Transport::BlockedSocket,
+        Transport::Shared,
+    ] {
+        let fixture = family_fixture("amem", "agent-mem.jsonl", None, transport);
+        let temp = tempfile::tempdir().unwrap();
+        let mut cases = rows("agent-mem-protocol.jsonl");
+        cases.retain(|case| !transcript_bytes(&case["input"]).ends_with(b"\n"));
+        assert!(!cases.is_empty());
+        for (index, case) in cases.iter_mut().enumerate() {
+            // Longer than the grace period of the shim.
+            case["startDelay"] = json!(0.6);
+            run_case(&fixture, &temp, index, case);
+        }
+    }
+}
+
+#[test]
+fn the_shim_ends_after_eof_when_the_backend_does_not_answer() {
+    for transport in [Transport::Stdio, Transport::Shared] {
+        let fixture = family_fixture("amem", "agent-mem.jsonl", None, transport);
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("case.json");
+        // The backend is ready, then stops reading at the input below. The
+        // harness fails if the shim waits for it.
+        fs::write(&config, br#"{"expected": [], "stall": 60}"#).unwrap();
+        let output = fixture.run_shim(b"\xff", 0, &config);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{transport:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{transport:?}: {stderr}");
+        assert!(
+            process::appears(&temp.path().join("case.stalled")),
+            "{transport:?}: the backend did not stall: {stderr}"
+        );
+        assert!(!stderr.contains(FALLBACK_MESSAGE), "{stderr}");
+        assert_eq!(
+            temp.path().join("case.shared").exists(),
+            transport == Transport::Shared
+        );
+    }
 }
 
 #[test]

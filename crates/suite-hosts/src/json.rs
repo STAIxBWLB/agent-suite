@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    receipt::{self, CONFIG_LIMIT, Image, Origin},
+    receipt::{CONFIG_LIMIT, Image, Origin},
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, ops::Range};
@@ -13,6 +13,7 @@ pub(crate) struct Codec<'a> {
     pub key: &'a str,
     pub aliases: &'a [String],
     pub name: &'a str,
+    pub prefer_canonical: bool,
 }
 
 struct Member {
@@ -55,23 +56,43 @@ impl Codec<'_> {
         }
         let _: Value = serde_json::from_str(&text)?;
         let root = object(&text, whitespace(text.as_bytes(), 0))?;
-        let mut canonical = None;
-        let mut alias = None;
-        for (index, member) in root.members.iter().enumerate() {
-            let slot = if member.name == self.key {
-                &mut canonical
-            } else if self.aliases.contains(&member.name) {
-                &mut alias
-            } else {
-                continue;
-            };
-            if slot.replace(index).is_some() {
-                return Err("ambiguous MCP container".into());
+        let canonical: Vec<_> = root
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.name == self.key)
+            .map(|(index, _)| index)
+            .collect();
+        let containers = if self.prefer_canonical && !canonical.is_empty() {
+            canonical
+        } else {
+            root.members
+                .iter()
+                .enumerate()
+                .filter(|(_, member)| {
+                    member.name == self.key || self.aliases.contains(&member.name)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        if containers.len() > 1 {
+            let first = &root.members[containers[0]].name;
+            if let Some(other) = containers
+                .iter()
+                .map(|&i| &root.members[i].name)
+                .find(|name| *name != first)
+            {
+                return Err(crate::refuse(
+                    "invalid-configuration",
+                    std::path::Path::new(""),
+                    format!(
+                        "found both {first} and {other}. Keep the entries in one object, remove the other and rerun the command"
+                    ),
+                ));
             }
+            return Err("ambiguous MCP container".into());
         }
-        // The canonical object wins when both spellings exist. Never merge
-        // their entries or rename one object over the other.
-        let container = canonical.or(alias);
+        let container = containers.first().copied();
         let servers = container
             .map(|index| object(&text, root.members[index].value.start))
             .transpose()?;
@@ -126,7 +147,18 @@ impl Codec<'_> {
         let document = self.document(image)?;
         let mut edits = Vec::new();
         let container = document.container();
-        let key = options.key.unwrap_or(self.key);
+        let force_canonical = self.prefer_canonical
+            && container.is_some_and(|member| member.name == self.key)
+            && document
+                .root
+                .members
+                .iter()
+                .any(|member| self.aliases.contains(&member.name));
+        let key = if force_canonical {
+            self.key
+        } else {
+            options.key.unwrap_or(self.key)
+        };
         let rendered = |value: &Value| {
             options
                 .raw
@@ -204,7 +236,6 @@ impl Codec<'_> {
         current: &Image,
         owned_only: bool,
         origin: Option<&Origin>,
-        pending_result: Option<&str>,
     ) -> Result<Image> {
         if !owned_only && current == after {
             return Ok(before.clone());
@@ -212,40 +243,15 @@ impl Codec<'_> {
         if current == before {
             return Ok(current.clone());
         }
-        let mut original = self.document(before)?;
+        let original = self.document(before)?;
         let installed = self.document(after)?;
         let live = self.document(current)?;
-        let recorded_key = origin.and_then(|origin| origin.container_name.as_deref());
-        let alias = recorded_key
-            .filter(|key| *key != self.key)
-            .map(|key| Codec {
-                key,
-                aliases: &[],
-                name: self.name,
-            });
-        // A replacement after the alias returned can leave both names in
-        // the before image. An alias entry also present after the replacement
-        // belongs to the other writer. Only the missing one needs restoring.
-        if let Some(alias) = &alias
-            && original.has_key(alias.key)
-            && installed.has_key(alias.key)
-            && installed.has_key(self.key)
-        {
-            if alias.read(after)?.is_some() {
-                original = Codec {
-                    aliases: &[],
-                    ..*self
-                }
-                .document(before)?;
-            } else if original.owned.is_none() {
-                original = alias.document(before)?;
-            }
-        }
         let previous = original.entry()?;
         let expected = installed.entry()?;
         let present = live.entry()?;
-        let original_key =
-            recorded_key.or_else(|| original.container().map(|member| member.name.as_str()));
+        let original_key = origin
+            .and_then(|origin| origin.container_name.as_deref())
+            .or_else(|| original.container().map(|member| member.name.as_str()));
         let installed_key = installed.container().map(|member| member.name.as_str());
         let pending_layout = original_key.is_some()
             && installed_key.is_some()
@@ -257,43 +263,15 @@ impl Codec<'_> {
         if present != previous && present != expected {
             return Err("managed entry changed".into());
         }
-        // Another writer may have put the alias back. Never rename over it.
-        // Only a named origin proves the empty canonical sibling is Suite's.
-        let alias_returned = live
-            .container()
-            .is_some_and(|member| member.name == self.key)
-            && original_key.is_some_and(|key| key != self.key && live.has_key(key));
-        if let Some(alias) = alias.filter(|_| alias_returned) {
-            // Reproduce the old canonical edit with the old key selection
-            // only when it matches the interrupted undo's recorded result.
-            if let Some(result) = pending_result {
-                let prior = self.document(before)?;
-                let old = self.edit(
-                    current,
-                    prior.entry()?.as_ref(),
-                    Put {
-                        keep_empty: true,
-                        raw: prior.raw_entry(),
-                        ..Put::default()
-                    },
-                )?;
-                if receipt::image_digest(&old)? == result {
-                    return Ok(old);
-                }
-            }
-            let without = self.put(current, None)?;
-            return match previous {
-                None => Ok(without),
-                Some(prior) => alias.restore_vacant(&without, &prior, original.raw_entry()),
-            };
-        }
         let restored = self.edit(
             current,
             previous.as_ref(),
             Put {
-                key: original_key.filter(|_| !alias_returned),
+                key: original_key,
                 keep_empty: origin.map_or(original_key.is_some(), |origin| origin.container),
-                raw: original.raw_entry(),
+                raw: original
+                    .owned()
+                    .map(|member| &original.text[member.value.clone()]),
                 empty_container: original
                     .container()
                     .filter(|_| {
@@ -313,28 +291,6 @@ impl Codec<'_> {
             });
         }
         Ok(restored)
-    }
-
-    // Only insert the prior entry. Never replace a member of the returned alias.
-    fn restore_vacant(&self, image: &Image, prior: &Value, raw: Option<&str>) -> Result<Image> {
-        if self.read(image)?.is_some() {
-            return Err(crate::refuse(
-                "managed-entry-changed",
-                std::path::Path::new(""),
-                format!(
-                    "cannot restore {}.{} because another entry occupies that name",
-                    self.key, self.name
-                ),
-            ));
-        }
-        self.edit(
-            image,
-            Some(prior),
-            Put {
-                raw,
-                ..Put::default()
-            },
-        )
     }
 }
 
@@ -368,10 +324,6 @@ impl Object {
 }
 
 impl Document {
-    fn has_key(&self, key: &str) -> bool {
-        self.root.members.iter().any(|member| member.name == key)
-    }
-
     fn container(&self) -> Option<&Member> {
         self.container.map(|index| &self.root.members[index])
     }
@@ -381,13 +333,9 @@ impl Document {
             .and_then(|index| self.servers.as_ref().map(|servers| &servers.members[index]))
     }
 
-    fn raw_entry(&self) -> Option<&str> {
-        self.owned().map(|member| &self.text[member.value.clone()])
-    }
-
     fn entry(&self) -> Result<Option<Value>> {
-        self.raw_entry()
-            .map(|raw| Ok(serde_json::from_str(raw)?))
+        self.owned()
+            .map(|member| Ok(serde_json::from_str(&self.text[member.value.clone()])?))
             .transpose()
     }
 }

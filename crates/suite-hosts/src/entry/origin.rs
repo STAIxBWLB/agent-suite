@@ -44,7 +44,7 @@ pub(super) fn first(
     if let Some(origin) = &mut first
         && origin.container
         && origin.container_name.is_none()
-        && let Codec::Json(codec) = Codec::new(&plan.target)
+        && let Codec::Json(codec) = Codec::new(&plan.target, false)
         && !codec.aliases.is_empty()
     {
         for prior in previous.into_iter().chain(&others) {
@@ -73,9 +73,9 @@ fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Or
                 name: (*name).to_owned(),
                 ..target.clone()
             };
-            entries += usize::from(Codec::new(&target).read(image)?.is_some());
+            entries += usize::from(Codec::new(&target, false).read(image)?.is_some());
         }
-        let (container, container_name) = match Codec::new(target) {
+        let (container, container_name) = match Codec::new(target, false) {
             Codec::Json(codec) => {
                 let name = codec.container_name(image)?;
                 (name.is_some(), name.filter(|_| !codec.aliases.is_empty()))
@@ -159,7 +159,7 @@ fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec
         .into_values()
         .filter_map(|(_, path, target)| {
             let receipt = receipt::read_receipt(&path, &target).ok()?.1?;
-            let codec = Codec::new(&target);
+            let codec = Codec::new(&target, false);
             let live = codec.read(baseline).ok()??;
             let here = Some(live) == codec.read(&receipt.after).ok()?;
             (here && receipt.owner.as_deref() == Some("asuite")).then_some(receipt)

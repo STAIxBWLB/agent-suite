@@ -53,12 +53,13 @@ enum Codec<'a> {
 }
 
 impl<'a> Codec<'a> {
-    fn new(target: &'a Target) -> Self {
+    fn new(target: &'a Target, legacy: bool) -> Self {
         match &TABLE.hosts[&target.host].format {
             Format::Json { key, aliases } => Self::Json(json::Codec {
                 key,
                 aliases,
                 name: &target.name,
+                prefer_canonical: legacy && target.host == "jcode",
             }),
             Format::Toml { table } => Self::Toml(toml::Codec {
                 table,
@@ -98,9 +99,7 @@ impl<'a> Codec<'a> {
         pending_result: Option<&str>,
     ) -> Result<Image> {
         match self {
-            Self::Json(codec) => {
-                codec.restore(before, after, current, owned_only, origin, pending_result)
-            }
+            Self::Json(codec) => codec.restore(before, after, current, owned_only, origin),
             Self::Toml(codec) => codec.restore(before, after, current, origin, pending_result),
         }
     }
@@ -245,7 +244,7 @@ fn edit_config<T>(target: &Target, operation: impl FnOnce() -> Result<T>) -> Res
 
 fn plan_images(target: &Target, before: &Image, entry: Option<&Value>) -> Result<(Image, Change)> {
     edit_config(target, || {
-        let codec = Codec::new(target);
+        let codec = Codec::new(target, false);
         let current = codec.read(before)?;
         let after = if entry.is_none() && current.is_none() {
             before.clone()
@@ -344,7 +343,7 @@ pub fn inspect_entry(target: &Target, image: Option<&Image>) -> Result<Option<Va
     if !TABLE.hosts.contains_key(&target.host) {
         return Err(format!("unknown MCP host {}", target.host).into());
     }
-    let codec = Codec::new(target);
+    let codec = Codec::new(target, false);
     match image {
         Some(image) => codec.read(image),
         None => codec.read(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?),
@@ -604,15 +603,21 @@ pub fn undo_entry(
     }
     let known = paths.legacy_paths.get(host).map_or(&[][..], Vec::as_slice);
     let (path, _, existing) = find_receipt(directory, &target, known)?;
-    if existing.is_none()
-        && (owner.is_some() || receipt_legacy::find(directory, &target, known)?.is_none())
-    {
-        return Ok(outcome(
-            &target,
-            path,
-            Change::Unchanged,
-            Some("no-receipt"),
-        ));
+    if existing.is_none() {
+        let legacy = (owner.is_none() || host == "jcode")
+            && receipt_legacy::find(directory, &target, known)?.is_some();
+        if !legacy && host == "jcode" {
+            // Report ambiguous containers even if the first registration failed.
+            edit_config(&target, || inspect_entry(&target, None))?;
+        }
+        if owner.is_some() || !legacy {
+            return Ok(outcome(
+                &target,
+                path,
+                Change::Unchanged,
+                Some("no-receipt"),
+            ));
+        }
     }
     if let Some(refusal) = &paths.suite_receipt_refusal {
         return Err(refuse(refusal.code, &target.file, &refusal.reason));
@@ -629,6 +634,11 @@ pub fn undo_entry(
                     &target.file,
                     "receipt belongs to another writer",
                 ));
+            }
+            // A journal can be cancelled or completed before the ordinary
+            // undo reads the live entry. Reject both Jcode names first.
+            if host == "jcode" && stored.pending.is_some() {
+                edit_config(&target, || inspect_entry(&target, Some(&current)))?;
             }
             if let Some(pending) = &stored.pending
                 && pending.kind == Operation::Apply
@@ -661,7 +671,7 @@ pub fn undo_entry(
                 ))
             };
         };
-        let codec = Codec::new(&target);
+        let codec = Codec::new(&target, false);
         let read = |image| edit_config(&target, || codec.read(image));
         let change = if read(&stored.before)?.is_some() {
             Change::Restored
@@ -743,7 +753,7 @@ fn legacy_prior(codec: &Codec<'_>, legacy: &Legacy, mode: u32) -> Result<Option<
 
 fn legacy_baseline(target: &Target, legacy: &Legacy, current: &Image) -> Result<Image> {
     edit_config(target, || {
-        let codec = Codec::new(target);
+        let codec = Codec::new(target, true);
         let live = codec.read(current)?;
         let prior = legacy_prior(&codec, legacy, current.mode)?;
         if live.is_none() || live == prior {
@@ -812,7 +822,7 @@ fn undo_legacy(
             Some("no-receipt"),
         ));
     };
-    let codec = Codec::new(target);
+    let codec = Codec::new(target, true);
     let prior = edit_config(target, || legacy_prior(&codec, &legacy, current.mode))?;
     let live = edit_config(target, || codec.read(current))?;
     let path = legacy.path().to_owned();

@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.45
+
 - Raise the opt-in abot minimum to 0.2.0. Run `asuite sync --tools abot` to preview its read-only MCP server. Default sync skips abot.
 
 ## 0.1.44

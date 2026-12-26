@@ -258,8 +258,18 @@ fn ajob_invalid_setting_stops_only_named_sync() {
         ("workspace = 1", "tools.ajob.workspace"),
         ("workdir = \"private-input\"", "unknown field `workdir`"),
         ("workspace = \"private-input", "TOML parse error"),
+        // Not a table, although its first element could be the workspace.
+        (
+            &*format!("[{}, {}]", json!(f.home), json!(f.home)),
+            "invalid type",
+        ),
     ] {
-        fs::write(&file, format!("[tools.ajob]\n{setting}\n")).unwrap();
+        let table = if setting.starts_with('[') {
+            format!("[tools]\najob = {setting}\n")
+        } else {
+            format!("[tools.ajob]\n{setting}\n")
+        };
+        fs::write(&file, table).unwrap();
         assert_eq!(sync(&f, &["--apply"]), json!([]), "{setting}");
         for args in [
             &["sync", "--tools", "ajob"][..],
@@ -303,6 +313,19 @@ fn ajob_sync_skips_foreign_entries() {
         let reason = skipped["reason"].as_str().unwrap();
         assert!(reason.contains("existing ajob MCP entry"), "{reason}");
         assert_eq!(fs::read_to_string(&file).unwrap(), entry);
+        // doctor must not advise the sync that skips this entry.
+        let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+        let skewed: Vec<_> = doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["code"] == "host-entry-skew")
+            .collect();
+        assert_eq!(skewed.len(), 1, "{doctor}");
+        let repair = skewed[0]["repair"].as_str().unwrap();
+        assert!(repair.starts_with("ls -ld -- "), "{repair}");
+        let detail = skewed[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("no valid Suite receipt"), "{detail}");
     }
     sync(&f, &["--tools", "ajob", "--undo"]);
     assert_eq!(fs::read_to_string(&file).unwrap(), entry);
@@ -377,6 +400,32 @@ fn ajob_and_achan_sync_together() {
     let actions = sync(&f, &["--tools", "achan"]);
     for host in ["claude", "codex"] {
         assert_eq!(find(&actions, host, "achan")["change"], "replace");
+    }
+    // An unknown key in one table stops only the tool of that table.
+    let second = f.home.join("second");
+    fs::create_dir(&second).unwrap();
+    for (valid, invalid) in [("achan", "ajob"), ("ajob", "achan")] {
+        let table = format!("[tools.{valid}]\nworkspace = {}\n", json!(second));
+        fs::write(&file, format!("{table}[tools.{invalid}]\nworkdir = 1\n")).unwrap();
+        let actions = sync(&f, &["--tools", valid, "--apply"]);
+        for host in ["claude", "codex"] {
+            assert_eq!(find(&actions, host, valid)["change"], "replace");
+        }
+        let before = snapshot();
+        for tools in [invalid, "achan,ajob"] {
+            let out = f.run(&["sync", "--tools", tools, "--apply"]);
+            assert!(!out.status.success(), "{tools}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("unknown field `workdir`"));
+        }
+        assert_eq!(snapshot(), before);
+        let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+        let findings = doctor["findings"].as_array().unwrap();
+        let codes: Vec<_> = findings
+            .iter()
+            .filter_map(|x| x["code"].as_str())
+            .filter(|code| code.contains("-workspace-"))
+            .collect();
+        assert_eq!(codes, [format!("{invalid}-workspace-invalid")], "{doctor}");
     }
 }
 

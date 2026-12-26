@@ -503,6 +503,8 @@ fn host_alignment(
     // A direct entry for a shim-enabled tool was synced with --direct.
     let mut direct = false;
     let mut stale = None;
+    // Why a named sync leaves the entry of a workspace tool alone.
+    let mut skipped = None;
     let mut inspect = || -> Result<Option<&'static str>> {
         // The journal compares raw file images, so check it before parsing.
         if let Some((_, receipt)) = receipt
@@ -566,6 +568,12 @@ fn host_alignment(
                         })
             });
         let Some((executable, args)) = executable.zip(arguments).filter(|_| stable) else {
+            if tool.uses_workspace() {
+                skipped = match receipt {
+                    Some(_) => foreign_workspace_entry(&bin.join(&tool.id), &tool.id, &actual),
+                    None => Some("it has no valid Suite receipt"),
+                };
+            }
             return Ok(Some("host-entry-skew"));
         };
         // Same launch mode, but the launcher or settings derived from the
@@ -700,10 +708,13 @@ fn host_alignment(
             &tool.id,
             target,
             context.paths,
-            context.receipts_unreadable,
+            context.receipts_unreadable || skipped.is_some(),
             false,
         );
-        let (refusal, repair) = launcher_repair(store, tool, false, String::new(), repair);
+        let refusal = skipped.map_or_else(String::new, |reason| {
+            format!("; sync leaves it alone because {reason}. Review the entry by hand")
+        });
+        let (refusal, repair) = launcher_repair(store, tool, false, refusal, repair);
         findings.push(finding(
             state,
             format!(
@@ -852,6 +863,33 @@ fn skew_repair(
             )
         },
     )
+}
+
+/// Why `entry` is not one that Suite registers for a workspace tool with this
+/// `launcher`. `None` means that a named sync may replace it.
+pub fn foreign_workspace_entry(launcher: &Path, id: &str, entry: &Value) -> Option<&'static str> {
+    let (program, args) = match entry["command"].as_array().and_then(|a| a.split_first()) {
+        Some((program, args)) => (program, args),
+        None => (
+            &entry["command"],
+            entry["args"].as_array().map_or(&[][..], Vec::as_slice),
+        ),
+    };
+    let program = program.as_str().map(Path::new);
+    // Suite 0.1.45 registered ajob through its shim, which cannot start it now.
+    if program == Some(&*launcher.with_file_name("asuite"))
+        && matches!(args, [shim, tool] if shim == "mcp-shim" && tool == id)
+    {
+        return None;
+    }
+    if program != Some(launcher) {
+        return Some("the recorded launcher differs");
+    }
+    match args {
+        [mcp] if mcp == "mcp" => None,
+        [mcp, flag, _] if mcp == "mcp" && flag == "--workspace" => None,
+        _ => Some("the recorded launcher arguments differ"),
+    }
 }
 
 /// The launcher binary `asuite sync --direct` names for a tool's MCP server.

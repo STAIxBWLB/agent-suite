@@ -1,6 +1,9 @@
 //! Read-only Suite settings and declared services in `<suite home>/config.toml`.
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -12,29 +15,30 @@ use suite_catalog::{Result, catalog::Catalog};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawConfig {
+struct RawConfig<T> {
     version: Option<u32>,
     #[serde(default)]
     services: Vec<RawService>,
-    #[serde(default)]
-    tools: Tools,
+    tools: Option<T>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tools {
-    achan: Option<Tool>,
-    ajob: Option<Tool>,
-}
-
+/// The type of each tool table is a parameter, so that reading one tool's
+/// setting can ignore what the other table contains.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Tool {
-    workspace: Option<toml::Value>,
+struct Tools<A, J> {
+    achan: Option<A>,
+    ajob: Option<J>,
 }
 
-/// Workspace settings by tool ID, not checked yet.
-type Workspaces = BTreeMap<&'static str, toml::Value>;
+/// A map, because a derived struct also accepts an array and drops its rest.
+type Tool = BTreeMap<Setting, toml::Value>;
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum Setting {
+    Workspace,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,11 +106,19 @@ pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>>
 /// Read `tools.<id>.workspace`.
 pub fn load_workspace(suite_home: &Path, id: &str) -> Result<Option<String>> {
     let file = suite_home.join("config.toml");
-    let (_, mut workspaces) = settings(&file, &read_config(&file)?)?;
-    let Some(value) = workspaces.remove(id) else {
+    let text = read_config(&file)?;
+    let tool = match id {
+        "achan" => settings::<Tools<Tool, IgnoredAny>>(&file, &text)?
+            .1
+            .and_then(|tools| tools.achan),
+        "ajob" => settings::<Tools<IgnoredAny, Tool>>(&file, &text)?
+            .1
+            .and_then(|tools| tools.ajob),
+        _ => None,
+    };
+    let Some(workspace) = workspace_text(&file, id, tool)? else {
         return Ok(None);
     };
-    let workspace = workspace_text(&file, id, value)?;
     // A moved or unmounted workspace must not disable unrelated services or
     // the other tool.
     let dir = Path::new(&workspace);
@@ -127,10 +139,11 @@ pub fn load_workspace(suite_home: &Path, id: &str) -> Result<Option<String>> {
     Ok(Some(workspace))
 }
 
-fn workspace_text(file: &Path, id: &str, value: toml::Value) -> Result<String> {
-    match value {
-        toml::Value::String(dir) => Ok(dir),
-        _ => Err(config_error(
+fn workspace_text(file: &Path, id: &str, tool: Option<Tool>) -> Result<Option<String>> {
+    match tool.and_then(|mut tool| tool.remove(&Setting::Workspace)) {
+        None => Ok(None),
+        Some(toml::Value::String(dir)) => Ok(Some(dir)),
+        Some(_) => Err(config_error(
             file,
             format!("tools.{id}.workspace must be a string"),
         )),
@@ -160,8 +173,8 @@ fn read_config(file: &Path) -> Result<String> {
     .map_err(|error| config_error(file, error))
 }
 
-fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Workspaces)> {
-    let raw: RawConfig =
+fn settings<T: DeserializeOwned>(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<T>)> {
+    let raw: RawConfig<T> =
         toml::from_str(text).map_err(|error| config_error(file, toml_error(text, &error)))?;
     match raw.version {
         Some(1) => {}
@@ -174,13 +187,7 @@ fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Workspaces)> {
             ));
         }
     }
-    let mut workspaces = Workspaces::new();
-    for (id, tool) in [("achan", raw.tools.achan), ("ajob", raw.tools.ajob)] {
-        if let Some(value) = tool.and_then(|tool| tool.workspace) {
-            workspaces.insert(id, value);
-        }
-    }
-    Ok((raw.services, workspaces))
+    Ok((raw.services, raw.tools))
 }
 
 pub(super) fn parse_config(
@@ -189,9 +196,10 @@ pub(super) fn parse_config(
     suite_home: &Path,
     catalog: &Catalog,
 ) -> Result<Vec<Service>> {
-    let (declared, workspaces) = settings(file, text)?;
-    for (id, value) in workspaces {
-        workspace_text(file, id, value)?;
+    let (declared, tools) = settings::<Tools<Tool, Tool>>(file, text)?;
+    if let Some(tools) = tools {
+        workspace_text(file, "achan", tools.achan)?;
+        workspace_text(file, "ajob", tools.ajob)?;
     }
     let mut names = BTreeSet::new();
     let mut addresses = BTreeSet::new();
@@ -384,16 +392,34 @@ binaries = ["asuite"]
         assert!(load_workspace(home.path(), "achan").unwrap().is_some());
         let error = load_workspace(home.path(), "ajob").unwrap_err().to_string();
         assert!(error.contains("tools.ajob.workspace must be"), "{error}");
-        // So is a value of the wrong type, in either direction.
+        // So is anything else that is wrong in its table, in either direction.
         for (valid, invalid) in [("achan", "ajob"), ("ajob", "achan")] {
-            let text = format!("{}[tools.{invalid}]\nworkspace = 1\n", table(valid));
-            fs::write(&file, text).unwrap();
-            let loaded = load_workspace(home.path(), valid).unwrap();
-            assert_eq!(loaded.as_deref(), Some(workspace));
-            let error = load_workspace(home.path(), invalid).unwrap_err();
-            let key = format!("tools.{invalid}.workspace must be a string");
-            assert!(error.to_string().contains(&key), "{error}");
-            assert!(load_config(home.path(), &catalog()).is_err());
+            for (value, cause) in [
+                (
+                    "{ workspace = 1 }".into(),
+                    format!("tools.{invalid}.workspace must be a string"),
+                ),
+                (
+                    "{ workdir = 1 }".into(),
+                    "unknown field `workdir`, expected `workspace`".into(),
+                ),
+                // An array must not pass as a table with its first element.
+                (
+                    format!("[{workspace:?}, {workspace:?}]"),
+                    "invalid type, expected a map".into(),
+                ),
+            ] {
+                let text = format!("[tools]\n{invalid} = {value}\n{}", table(valid));
+                fs::write(&file, &text).unwrap();
+                let loaded = load_workspace(home.path(), valid).unwrap();
+                assert_eq!(loaded.as_deref(), Some(workspace), "{text}");
+                for error in [
+                    load_workspace(home.path(), invalid).unwrap_err(),
+                    load_config(home.path(), &catalog()).unwrap_err(),
+                ] {
+                    assert!(error.to_string().contains(&cause), "{text}: {error}");
+                }
+            }
         }
         for invalid in [
             "[tools.achan]\nworkspace = 1",

@@ -1,7 +1,7 @@
 //! Named sync of a tool with one workspace, which is the configured one or the
 //! host's launch directory.
 use super::{Action, Context, OWNER, Options, change_name, host_entry, suite_path_error};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
     Refusal,
@@ -9,7 +9,7 @@ use suite_hosts::{
     paths::{Environment, HostPaths},
     receipt::{Receipt, Target},
 };
-use suite_supervisor::service::load_workspace;
+use suite_supervisor::{service::load_workspace, status::foreign_workspace_entry};
 
 #[derive(PartialEq)]
 enum Previous {
@@ -70,28 +70,8 @@ impl Registration {
         let Some(entry) = inspect_entry(&r.target, Some(&r.after))? else {
             return Ok(Previous::Foreign("the receipt lacks an installed entry"));
         };
-        let (program, args) = match entry["command"].as_array().and_then(|a| a.split_first()) {
-            Some((program, args)) => (program, args),
-            None => (
-                &entry["command"],
-                entry["args"].as_array().map_or(&[][..], Vec::as_slice),
-            ),
-        };
-        let program = program.as_str().map(Path::new);
-        // Suite 0.1.45 registered ajob through its shim, which cannot start it now.
-        if program == Some(&*self.launcher.with_file_name("asuite"))
-            && matches!(args, [shim, id] if shim == "mcp-shim" && id == self.id.as_str())
-        {
-            return Ok(Previous::Owned);
-        }
-        if program != Some(&*self.launcher) {
-            return Ok(Previous::Foreign("the recorded launcher differs"));
-        }
-        Ok(match args {
-            [mcp] if mcp == "mcp" => Previous::Owned,
-            [mcp, flag, _] if mcp == "mcp" && flag == "--workspace" => Previous::Owned,
-            _ => Previous::Foreign("the recorded launcher arguments differ"),
-        })
+        Ok(foreign_workspace_entry(&self.launcher, &self.id, &entry)
+            .map_or(Previous::Owned, Previous::Foreign))
     }
 
     fn reconcile(

@@ -142,9 +142,7 @@ impl Registration {
         action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change
         } else {
-            if let Some(receipt) = &receipt {
-                preview_owned(&plan, receipt)?;
-            }
+            preview_owned(&plan, directory)?;
             plan.change
         })?;
         Ok(action)

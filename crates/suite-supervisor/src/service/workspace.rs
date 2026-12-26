@@ -48,11 +48,27 @@ pub fn load_workspace(suite_home: &Path, id: &str) -> Result<Option<String>> {
     Ok(Some(workspace))
 }
 
-/// Whether a `[tools.<id>]` table can be added at the end of the file. TOML
-/// refuses a second table of one name and additions to an inline table.
-pub(crate) fn accepts_table(suite_home: &Path, id: &str) -> bool {
-    read_config(&suite_home.join("config.toml"))
-        .is_ok_and(|text| DeTable::parse(&format!("{text}\n[tools.{id}]\n")).is_ok())
+/// Where `tools.<id>.workspace` can be added to a valid file without it.
+pub(crate) enum Place {
+    /// A `[tools.<id>]` table at the end of the file.
+    Table,
+    /// The table of the tool, which exists. TOML refuses a second one.
+    Key,
+    /// The inline `tools` table, which has no entry of the tool and cannot be
+    /// extended from outside.
+    Entry,
+}
+
+pub(crate) fn workspace_place(suite_home: &Path, id: &str) -> Place {
+    let text = read_config(&suite_home.join("config.toml")).unwrap_or_default();
+    if DeTable::parse(&format!("{text}\n[tools.{id}]\n")).is_ok() {
+        return Place::Table;
+    }
+    let exists = DeTable::parse(&text).is_ok_and(|root| {
+        let tools = root.get_ref().get("tools").map(|tools| tools.get_ref());
+        matches!(tools, Some(DeValue::Table(tables)) if tables.contains_key(id))
+    });
+    if exists { Place::Key } else { Place::Entry }
 }
 
 /// Read the setting of one tool. Only the table of that tool must be valid. The

@@ -24,8 +24,8 @@ pub use config::{Service, load_config};
 pub use runner::run;
 use unit::*;
 pub use unit::{Manager, Plan, Probe};
-pub(crate) use workspace::accepts_table;
 pub use workspace::load_workspace;
+pub(crate) use workspace::{Place, workspace_place};
 
 pub struct Paths<'a> {
     pub user_home: &'a Path,

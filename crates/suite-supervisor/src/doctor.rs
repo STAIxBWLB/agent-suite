@@ -1,4 +1,7 @@
-use crate::{Finding, Result, finding};
+use crate::{
+    Finding, Result, finding,
+    service::{Place, workspace_place},
+};
 use semver::Version;
 use serde::Serialize;
 use std::{
@@ -50,16 +53,22 @@ pub(crate) fn tool_workspace(
             };
             let file = home.join("config.toml");
             let file = file.display();
-            let (place, header) = if crate::service::accepts_table(home, id) {
-                (format!("this to {file}"), format!("[tools.{id}]\n"))
-            } else {
-                let place = format!("this key to the tools.{id} table in {file}");
-                (place, String::new())
+            let key = "workspace = \"/absolute/path/to/workspace\"";
+            let (place, lines) = match workspace_place(home, id) {
+                Place::Table => (format!("this to {file}"), format!("[tools.{id}]\n{key}")),
+                Place::Key => (
+                    format!("this key to the tools.{id} table in {file}"),
+                    key.into(),
+                ),
+                Place::Entry => (
+                    format!("this entry to the inline tools table in {file}"),
+                    format!("{id} = {{ {key} }}"),
+                ),
             };
             findings.push(finding(
                 unset,
                 format!("Default sync skips {id} MCP{plugin}. Named sync uses the host launch directory."),
-                format!("For a fixed MCP workspace, add {place} and preview with asuite sync --tools {id}:\n{header}workspace = \"/absolute/path/to/workspace\""),
+                format!("For a fixed MCP workspace, add {place} and preview with asuite sync --tools {id}:\n{lines}"),
             ));
             Ok(None)
         }

@@ -18,7 +18,12 @@ use suite_hosts::paths::HostEnvironment;
 const AHUB_RELEASES_PRUNE_MIN_VERSION: Version = Version::new(0, 51, 0);
 
 /// Use the same setting for host alignment and the diagnostic shown by doctor.
-pub(crate) fn tool_workspace(home: &Path, id: &str, findings: &mut Vec<Finding>) -> Option<String> {
+/// `Err` means that the setting is invalid, so no entry can be compared with it.
+pub(crate) fn tool_workspace(
+    home: &Path,
+    id: &str,
+    findings: &mut Vec<Finding>,
+) -> std::result::Result<Option<String>, ()> {
     // Only achan has a console plugin that Suite leaves out.
     let console = id == "achan";
     let (unset, invalid) = if console {
@@ -35,7 +40,7 @@ pub(crate) fn tool_workspace(home: &Path, id: &str, findings: &mut Vec<Finding>)
                     "Use the read-only achan MCP tools or run achan status in the configured workspace.",
                 ));
             }
-            Some(dir)
+            Ok(Some(dir))
         }
         Ok(None) => {
             let plugin = if console {
@@ -48,7 +53,7 @@ pub(crate) fn tool_workspace(home: &Path, id: &str, findings: &mut Vec<Finding>)
                 format!("Default sync skips {id} MCP{plugin}. Named sync uses the host launch directory."),
                 format!("For a fixed MCP workspace, add this to {} and preview with asuite sync --tools {id}:\n[tools.{id}]\nworkspace = \"/absolute/path/to/workspace\"", home.join("config.toml").display()),
             ));
-            None
+            Ok(None)
         }
         Err(error) => {
             findings.push(finding(
@@ -56,7 +61,8 @@ pub(crate) fn tool_workspace(home: &Path, id: &str, findings: &mut Vec<Finding>)
                 error.to_string(),
                 format!("Correct tools.{id}.workspace and rerun asuite doctor."),
             ));
-            None
+            // achan keeps its report: an invalid setting counts as unset.
+            if console { Ok(None) } else { Err(()) }
         }
     }
 }

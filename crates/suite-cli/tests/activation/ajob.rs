@@ -261,7 +261,7 @@ fn ajob_invalid_setting_stops_only_named_sync() {
         // Not a table, although its first element could be the workspace.
         (
             &*format!("[{}, {}]", json!(f.home), json!(f.home)),
-            "invalid type",
+            "line 2, column 8: tools.ajob must be a table",
         ),
     ] {
         let table = if setting.starts_with('[') {
@@ -426,6 +426,84 @@ fn ajob_and_achan_sync_together() {
             .filter(|code| code.contains("-workspace-"))
             .collect();
         assert_eq!(codes, [format!("{invalid}-workspace-invalid")], "{doctor}");
+    }
+}
+
+/// A setting that became invalid says nothing about the registered entry.
+#[test]
+fn ajob_doctor_separates_an_invalid_setting_from_skew() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let jobs = f.home.join("jobs");
+    fs::create_dir(&jobs).unwrap();
+    let config = format!("[tools.ajob]\nworkspace = {}\n", json!(jobs));
+    fs::write(&file, &config).unwrap();
+    sync(&f, &["--tools", "ajob", "--apply"]);
+    assert_entries(&f, json!(["mcp", "--workspace", jobs]));
+    assert!(ajob_findings(&f).is_empty());
+    fs::remove_dir(&jobs).unwrap();
+    let findings = ajob_findings(&f);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["code"], "ajob-workspace-invalid");
+    // An entry that does need a sync gets no command that the setting stops.
+    fs::create_dir(&jobs).unwrap();
+    register_shim(&f);
+    let skewed = || {
+        let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+        let findings = doctor["findings"].as_array().unwrap();
+        let skewed: Vec<_> = findings
+            .iter()
+            .filter(|x| x["code"] == "host-entry-skew")
+            .cloned()
+            .collect();
+        assert_eq!(skewed.len(), 2, "{doctor}");
+        skewed
+    };
+    for finding in skewed() {
+        let repair = finding["repair"].as_str().unwrap();
+        assert!(repair.contains("--tools ajob --apply"), "{repair}");
+    }
+    fs::remove_dir(&jobs).unwrap();
+    for finding in skewed() {
+        let repair = finding["repair"].as_str().unwrap();
+        assert!(repair.starts_with("ls -ld -- "), "{repair}");
+        let detail = finding["detail"].as_str().unwrap();
+        assert!(detail.contains("correct tools.ajob.workspace"), "{detail}");
+    }
+}
+
+/// ajob 0.1.0 has no server to register, but it is still a named tool.
+#[test]
+fn ajob_setting_is_checked_without_a_server() {
+    let f = installed();
+    f.stage(
+        "achan",
+        "0.1.1",
+        "exit 0",
+        Some(serde_json::from_str(super::achan::MANIFEST).unwrap()),
+    );
+    f.stage("ajob", "0.1.0", "exit 0", None);
+    f.checked(&["install", "achan", "--version", "0.1.1", "--json"]);
+    f.checked(&["install", "ajob", "--version", "0.1.0", "--json"]);
+    let file = f.store.home().join("config.toml");
+    let receipts = f.store.home().join("receipts");
+    let before = home_snapshot(&f.home);
+    fs::write(&file, "[tools.ajob]\nworkspace = \"relative\"\n").unwrap();
+    for tools in ["ajob", "achan,ajob"] {
+        let out = f.run(&["sync", "--tools", tools, "--apply"]);
+        assert!(!out.status.success(), "{tools}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("tools.ajob.workspace"), "{message}");
+        assert_eq!(home_snapshot(&f.home), before);
+        assert!(!receipts.exists());
+    }
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    // A valid setting changes nothing for the release without a server.
+    fs::write(&file, "version = 1\n").unwrap();
+    let actions = sync(&f, &["--tools", "achan,ajob", "--apply"]);
+    assert_eq!(actions.as_array().unwrap().len(), 2, "{actions}");
+    for host in ["claude", "codex"] {
+        assert_eq!(find(&actions, host, "achan")["change"], "add");
     }
 }
 

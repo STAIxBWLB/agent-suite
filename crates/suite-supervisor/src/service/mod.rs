@@ -17,12 +17,14 @@ mod applied;
 mod config;
 mod runner;
 mod unit;
+mod workspace;
 use applied::{read_applied, remove_applied, write_applied};
 
-pub use config::{Service, load_config, load_workspace};
+pub use config::{Service, load_config};
 pub use runner::run;
 use unit::*;
 pub use unit::{Manager, Plan, Probe};
+pub use workspace::load_workspace;
 
 pub struct Paths<'a> {
     pub user_home: &'a Path,

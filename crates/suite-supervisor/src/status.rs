@@ -178,7 +178,7 @@ pub fn status(
             let tool_workspace = if tool.uses_workspace() {
                 crate::doctor::tool_workspace(store.home(), id, &mut findings)
             } else {
-                None
+                Ok(None)
             };
             if current.is_some() {
                 active_servers.insert(mcp.server.clone());
@@ -223,7 +223,10 @@ pub fn status(
                         pending_files: &pending_files,
                         store_refusal: store_refusal.as_deref(),
                         mcp,
-                        tool_workspace: tool_workspace.as_deref(),
+                        tool_workspace: tool_workspace
+                            .as_ref()
+                            .map(Option::as_deref)
+                            .map_err(|_| ()),
                         manifest_known,
                         receipt_invalid,
                     },
@@ -485,7 +488,8 @@ struct HostContext<'a> {
     pending_files: &'a BTreeSet<PathBuf>,
     store_refusal: Option<&'a str>,
     mcp: &'a Mcp,
-    tool_workspace: Option<&'a str>,
+    /// `Err` is an invalid setting, which also stops a named sync.
+    tool_workspace: std::result::Result<Option<&'a str>, ()>,
     manifest_known: bool,
     receipt_invalid: bool,
 }
@@ -503,6 +507,12 @@ fn host_alignment(
     // A direct entry for a shim-enabled tool was synced with --direct.
     let mut direct = false;
     let mut stale = None;
+    let invalid_setting = context.tool_workspace.is_err().then(|| {
+        format!(
+            "repair withheld: sync stops on an invalid setting; correct tools.{}.workspace first",
+            tool.id
+        )
+    });
     // Why a named sync leaves the entry of a workspace tool alone.
     let mut skipped = None;
     let mut inspect = || -> Result<Option<&'static str>> {
@@ -563,8 +573,9 @@ fn host_alignment(
                         .iter()
                         .any(|binary| executable == bin.join(binary))
                         && match context.tool_workspace {
-                            Some(dir) => *args == ["mcp", "--workspace", dir],
-                            None => *args == ["mcp"],
+                            Ok(Some(dir)) => *args == ["mcp", "--workspace", dir],
+                            Ok(None) => *args == ["mcp"],
+                            Err(()) => matches!(args[..], ["mcp"] | ["mcp", "--workspace", _]),
                         })
             });
         let Some((executable, args)) = executable.zip(arguments).filter(|_| stable) else {
@@ -663,6 +674,8 @@ fn host_alignment(
             Err(format!(
                 "repair withheld: sync stops on the store: {reason}"
             ))
+        } else if let Some(reason) = &invalid_setting {
+            Err(reason.clone())
         } else if context.pending_files.contains(file) {
             Err("repair withheld: another interrupted sync is pending for this file and a write would break its resume; settle it first".to_owned())
         } else {
@@ -708,12 +721,16 @@ fn host_alignment(
             &tool.id,
             target,
             context.paths,
-            context.receipts_unreadable || skipped.is_some(),
+            context.receipts_unreadable || skipped.is_some() || invalid_setting.is_some(),
             false,
         );
-        let refusal = skipped.map_or_else(String::new, |reason| {
-            format!("; sync leaves it alone because {reason}. Review the entry by hand")
-        });
+        let refusal = match (skipped, invalid_setting) {
+            (Some(reason), _) => {
+                format!("; sync leaves it alone because {reason}. Review the entry by hand")
+            }
+            (None, Some(reason)) => format!("; {reason}"),
+            (None, None) => String::new(),
+        };
         let (refusal, repair) = launcher_repair(store, tool, false, refusal, repair);
         findings.push(finding(
             state,
@@ -877,8 +894,9 @@ pub fn foreign_workspace_entry(launcher: &Path, id: &str, entry: &Value) -> Opti
     };
     let program = program.as_str().map(Path::new);
     // Suite 0.1.45 registered ajob through its shim, which cannot start it now.
-    if program == Some(&*launcher.with_file_name("asuite"))
-        && matches!(args, [shim, tool] if shim == "mcp-shim" && tool == id)
+    if id == "ajob"
+        && program == Some(&*launcher.with_file_name("asuite"))
+        && matches!(args, [shim, tool] if shim == "mcp-shim" && tool == "ajob")
     {
         return None;
     }
@@ -1121,6 +1139,18 @@ mod tests {
     }
 
     #[test]
+    fn only_ajob_has_a_replaceable_shim_entry() {
+        for (id, replaceable) in [("ajob", true), ("achan", false)] {
+            let launcher = Path::new("/s/bin").join(id);
+            let shim = json!({ "command": "/s/bin/asuite", "args": ["mcp-shim", id] });
+            let reason = foreign_workspace_entry(&launcher, id, &shim);
+            assert_eq!(reason.is_none(), replaceable, "{id}");
+            let own = json!({ "command": launcher, "args": ["mcp"] });
+            assert_eq!(foreign_workspace_entry(&launcher, id, &own), None);
+        }
+    }
+
+    #[test]
     fn agy_alignment_leaves_a_foreign_receipt_cwd_to_its_owner() {
         use suite_hosts::entry::apply_entry;
 
@@ -1170,7 +1200,7 @@ mod tests {
                 pending_files: &BTreeSet::new(),
                 store_refusal: None,
                 mcp: tool.mcp.as_ref().unwrap(),
-                tool_workspace: None,
+                tool_workspace: Ok(None),
                 manifest_known: true,
                 receipt_invalid: false,
             },

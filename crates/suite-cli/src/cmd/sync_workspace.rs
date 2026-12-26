@@ -9,7 +9,7 @@ use suite_hosts::{
     paths::{Environment, HostPaths},
     receipt::{Receipt, Target},
 };
-use suite_supervisor::{service::load_workspace, status::foreign_workspace_entry};
+use suite_supervisor::status::foreign_workspace_entry;
 
 #[derive(PartialEq)]
 enum Previous {
@@ -26,15 +26,13 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    pub(super) fn load(context: &Context, id: &str, mcp: &Mcp) -> Result<Self> {
-        let home = context.store.home();
-        let workspace = load_workspace(home, id)?;
-        Ok(Self {
+    pub(super) fn new(context: &Context, id: &str, mcp: &Mcp, workspace: Option<String>) -> Self {
+        Self {
             id: id.into(),
-            launcher: home.join("bin").join(id),
+            launcher: context.store.home().join("bin").join(id),
             mcp: mcp.clone(),
             workspace,
-        })
+        }
     }
 
     pub(super) fn sync(

@@ -164,7 +164,7 @@ The server reads one job workspace. Choose how it finds it:
   workspace = "/absolute/path/to/workspace"
   ```
 
-  Hosts run the stable `<suite home>/bin/ajob mcp --workspace <path>` launcher. ajob refuses a workspace that is itself a symbolic link, so name the directory the link leads to. A parent directory can be a link.
+  Hosts run the stable `<suite home>/bin/ajob mcp --workspace <path>` launcher. You need read and search permission on the directory. ajob refuses a workspace that is itself a symbolic link, so name the directory the link leads to. A parent directory can be a link.
 
 - **Use the host's launch directory.** Leave the setting out. Hosts run `<suite home>/bin/ajob mcp`.
 

@@ -18,7 +18,10 @@ use suite_hosts::{
     },
     skills,
 };
-use suite_supervisor::status::{host_entry, mcp_binary};
+use suite_supervisor::{
+    service::load_workspace,
+    status::{host_entry, mcp_binary},
+};
 
 #[path = "sync_hooks.rs"]
 mod hooks;
@@ -224,6 +227,14 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         {
             undo_servers.insert(id, server);
         }
+        let named_workspace = !options.undo && options.tools != "all" && tool.uses_workspace();
+        // Check the setting of every named tool, also for a release without a
+        // server, before the first host write.
+        let workspace = if named_workspace {
+            load_workspace(context.store.home(), id)?
+        } else {
+            None
+        };
         let manifest = context.store.read_receipt(id, version)?.manifest;
         if id == "alean" {
             alean_block = manifest
@@ -232,8 +243,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         }
         if let Some(mcp) = tool.mcp_for(manifest.as_ref()) {
             if !options.undo && tool.uses_workspace() {
-                if options.tools != "all" {
-                    registrations.push(workspace::Registration::load(context, id, mcp)?);
+                if named_workspace {
+                    registrations.push(workspace::Registration::new(context, id, mcp, workspace));
                 }
                 continue;
             }

@@ -2,17 +2,17 @@
 //! needs a setting, or whose entry is not what Suite would write.
 use super::{
     Fixture, Value,
+    abot::ABOT,
     achan::ACHAN,
     ajob::{ajob_findings, assert_changes, assert_entries, installed, refused, sync},
     find, home_snapshot, json,
 };
 use std::{fs, path::PathBuf};
+use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
 
 /// Leave the entries and receipts that Suite 0.1.45 wrote: its own shim with
 /// the tool name.
 fn register_shim(f: &Fixture) {
-    use suite_hosts::receipt::{self, Image, Target};
-
     sync(f, &["--tools", "ajob", "--apply"]);
     let shim = json!(f.store.home().join("bin/asuite"));
     for (host, file) in [
@@ -46,23 +46,31 @@ fn register_shim(f: &Fixture) {
     }
 }
 
-/// Make the Claude receipt of ajob one of an apply that stopped after its
-/// journal. `original` is the file that the apply found.
+/// Make the Claude receipt one of an operation that stopped after its journal.
+/// `original` is the file that the apply found.
 fn interrupt_apply(f: &Fixture, original: &[u8]) {
-    use suite_hosts::receipt::{self, Image, Operation, Pending, Target};
+    interrupt(f, "ajob", original, Operation::Apply);
+}
 
+fn interrupt(f: &Fixture, id: &str, original: &[u8], kind: Operation) {
     let target = Target {
         host: "claude".into(),
         file: f.home.join(".claude.json"),
-        name: "ajob".into(),
+        name: id.into(),
     };
     let path = receipt::receipt_path(&f.store.home().join("receipts"), &target).unwrap();
     let (image, mut stored) = receipt::read_receipt(&path, &target).unwrap();
     let interrupted = stored.as_mut().unwrap();
+    let original = receipt::image_digest(&Image::new(original, interrupted.after.mode)).unwrap();
+    let installed = receipt::image_digest(&interrupted.after).unwrap();
+    let (start, result) = match kind {
+        Operation::Apply => (original, installed),
+        Operation::Undo => (installed, original),
+    };
     interrupted.pending = Some(Pending {
-        kind: Operation::Apply,
-        start: receipt::image_digest(&Image::new(original, interrupted.after.mode)).unwrap(),
-        result: receipt::image_digest(&interrupted.after).unwrap(),
+        kind,
+        start,
+        result,
     });
     receipt::write_receipt(&path, &image, stored.as_ref()).unwrap();
 }
@@ -256,6 +264,25 @@ fn ajob_shim_entry_is_skewed_with_an_older_catalog() {
         x["code"] == "host-entry-skew" && x["repair"].as_str().unwrap().contains("--tools ajob")
     });
     assert_eq!(skewed.count(), 2, "{doctor}");
+    // The repair would break the resume of another tool's interrupted sync.
+    ACHAN.install_into(&f);
+    let achan = ["--hosts", "claude", "--tools", "achan"];
+    let original = fs::read(f.home.join(".claude.json")).unwrap();
+    sync(&f, &[&achan[..], &["--apply"]].concat());
+    interrupt(&f, "achan", &original, Operation::Apply);
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    let skewed = doctor["findings"].as_array().unwrap().iter().filter(|x| {
+        x["code"] == "host-entry-skew" && x["detail"].as_str().unwrap().starts_with("ajob")
+    });
+    let mut repairs: Vec<_> = skewed.map(|x| x["repair"].as_str().unwrap()).collect();
+    repairs.sort_unstable();
+    assert_eq!(repairs.len(), 2, "{doctor}");
+    assert!(
+        repairs[0].contains("--hosts codex --tools ajob"),
+        "{doctor}"
+    );
+    assert!(repairs[1].starts_with("ls -ld -- "), "{doctor}");
+    sync(&f, &[&achan[..], &["--apply"]].concat());
     assert_changes(&sync(&f, &["--tools", "ajob", "--apply"]), "replace");
     assert_entries(&f, json!(["mcp", "--workspace", f.home]));
     assert!(ajob_findings(&f).is_empty());
@@ -332,6 +359,81 @@ fn ajob_interrupted_apply_finishes_before_another_tool_writes() {
         for id in ["achan", "ajob"] {
             assert_eq!(find(&repeated, "claude", id)["change"], "unchanged");
         }
+    }
+}
+
+/// While the interrupted operation cannot finish, nothing else writes to the
+/// file, so that the original command still can.
+#[test]
+fn ajob_interrupted_operation_holds_the_other_tools() {
+    let all = ["--hosts", "claude", "--tools", "abot,achan,ajob"];
+    for (kind, written) in [
+        (Operation::Apply, false),
+        (Operation::Apply, true),
+        (Operation::Undo, false),
+        (Operation::Undo, true),
+    ] {
+        let f = installed();
+        ACHAN.install_into(&f);
+        ABOT.install_into(&f);
+        let config = f.store.home().join("config.toml");
+        let file = f.home.join(".claude.json");
+        let original = fs::read(&file).unwrap();
+        sync(&f, &[&CLAUDE[..], &["--apply"]].concat());
+        let undo = matches!(kind, Operation::Undo);
+        interrupt(&f, "ajob", &original, kind);
+        if undo == written {
+            fs::write(&file, &original).unwrap();
+        }
+        fs::write(
+            &config,
+            format!("[tools.ajob]\nworkspace = {}\n", json!(f.home)),
+        )
+        .unwrap();
+        let before = snapshot(&f);
+        let preview = sync(&f, &all);
+        assert_eq!(snapshot(&f), before);
+        assert_eq!(refused(&f, &[&all[..], &["--apply"]].concat()), preview);
+        assert_eq!(snapshot(&f), before);
+        for id in ["abot", "achan", "ajob"] {
+            let action = find(&preview, "claude", id);
+            assert_eq!(action["code"], "pending-operation", "{action}");
+            let held = action["reason"].as_str().unwrap().contains("sync of ajob");
+            assert_eq!(held, id != "ajob", "{action}");
+        }
+        fs::remove_file(&config).unwrap();
+        if undo {
+            sync(&f, &[&CLAUDE[..], &["--undo"]].concat());
+        }
+        sync(&f, &[&all[..], &["--apply"]].concat());
+        let repeated = sync(&f, &all);
+        for id in ["abot", "achan", "ajob"] {
+            assert_eq!(find(&repeated, "claude", id)["change"], "unchanged");
+        }
+    }
+}
+
+/// The order of the tools depends on the host file, which is read only as far
+/// as a sync may read it. A plain read of the pipe would wait forever.
+#[test]
+fn ajob_pending_apply_does_not_read_through_a_link() {
+    let f = installed();
+    ACHAN.install_into(&f);
+    let file = f.home.join(".claude.json");
+    let original = fs::read(&file).unwrap();
+    sync(&f, &[&CLAUDE[..], &["--apply"]].concat());
+    interrupt_apply(&f, &original);
+    let pipe = f._temp.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&pipe, &file).unwrap();
+    let both = ["--hosts", "claude", "--tools", "achan,ajob"];
+    let preview = sync(&f, &both);
+    assert_eq!(refused(&f, &[&both[..], &["--apply"]].concat()), preview);
+    for id in ["achan", "ajob"] {
+        let action = find(&preview, "claude", id);
+        assert_eq!(action["change"], "refused", "{action}");
     }
 }
 

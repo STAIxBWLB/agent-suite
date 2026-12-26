@@ -320,8 +320,18 @@ pub fn plan_entry(
 /// Whether the file is still where an interrupted operation left it, so
 /// rerunning that operation with its original options can complete it.
 pub fn pending_resumable(target: &Target, pending: &Pending) -> Result<bool> {
-    let actual = receipt::image_digest(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?)?;
-    Ok(actual == pending.start || actual == pending.result)
+    Ok(pending_written(&target.file, pending)?.is_some())
+}
+
+/// Whether the interrupted operation had already written the file. `None`
+/// means that the file changed since, so that nothing can complete it.
+pub fn pending_written(file: &Path, pending: &Pending) -> Result<Option<bool>> {
+    let actual = receipt::image_digest(&fs_safe::read_image(file, CONFIG_LIMIT)?)?;
+    Ok(if actual == pending.result {
+        Some(true)
+    } else {
+        (actual == pending.start).then_some(false)
+    })
 }
 
 /// Inspect the MCP value with the same codec used by sync. An image selects a receipt

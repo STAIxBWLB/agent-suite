@@ -499,6 +499,8 @@ struct HostContext<'a> {
     receipt_invalid: bool,
 }
 
+const PENDING_FILE: &str = "repair withheld: another interrupted sync is pending for this file and a write would break its resume; settle it first";
+
 fn host_alignment(
     store: &Store,
     tool: &Tool,
@@ -682,7 +684,7 @@ fn host_alignment(
         } else if let Some(reason) = &invalid_setting {
             Err(reason.clone())
         } else if context.pending_files.contains(file) {
-            Err("repair withheld: another interrupted sync is pending for this file and a write would break its resume; settle it first".to_owned())
+            Err(PENDING_FILE.to_owned())
         } else {
             plan_entry(
                 &paths,
@@ -722,11 +724,13 @@ fn host_alignment(
             repair,
         ));
     } else if state == "host-entry-skew" {
+        let pending = context.pending_files.contains(file);
+        let withheld = skipped.is_some() || invalid_setting.is_some() || pending;
         let repair = skew_repair(
             &tool.id,
             target,
             context.paths,
-            context.receipts_unreadable || skipped.is_some() || invalid_setting.is_some(),
+            context.receipts_unreadable || withheld,
             false,
         );
         let refusal = match (skipped, invalid_setting) {
@@ -734,6 +738,7 @@ fn host_alignment(
                 format!("; sync leaves it alone because {reason}. Review the entry by hand")
             }
             (None, Some(reason)) => format!("; {reason}"),
+            (None, None) if pending => format!("; {PENDING_FILE}"),
             (None, None) => String::new(),
         };
         let (refusal, repair) = launcher_repair(store, tool, false, refusal, repair);

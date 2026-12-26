@@ -5,9 +5,12 @@ use std::path::PathBuf;
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
     Refusal,
-    entry::{Change, apply_entry, inspect_entry, plan_entry, preview_owned, read_entry_receipt},
+    entry::{
+        Change, Plan, apply_entry, inspect_entry, pending_written, plan_entry, preview_owned,
+        read_entry_receipt,
+    },
     paths::{Environment, HostPaths},
-    receipt::{Image, Receipt, Target},
+    receipt::{Receipt, Target},
 };
 use suite_supervisor::status::foreign_workspace_entry;
 
@@ -33,22 +36,29 @@ pub(super) fn in_order<'a>(
     paths: &HostPaths,
     host: &str,
 ) -> Vec<&'a Registration> {
-    let rank = |registration: &&Registration| {
-        let receipt = paths.suite_receipts.as_deref().and_then(|directory| {
-            read_entry_receipt(paths, host, &registration.mcp.server, directory).ok()?
-        });
-        match receipt {
-            Some(r) if r.pending.is_some() => {
-                let written = std::fs::read(&r.target.file)
-                    .is_ok_and(|bytes| Image::new(bytes, r.after.mode) == r.after);
-                if written { 0 } else { 1 }
-            }
-            _ => 2,
-        }
+    let rank = |registration: &&Registration| match registration.interrupted(paths, host) {
+        Some(true) => 0,
+        Some(false) => 1,
+        None => 2,
     };
     let mut ordered: Vec<_> = registrations.iter().collect();
     ordered.sort_by_key(rank);
     ordered
+}
+
+/// Refuse a write to a file that another tool needs as it is to finish an
+/// interrupted operation.
+pub(super) fn refuse_held(plan: &Plan, held: Option<&str>) -> Result<()> {
+    match held {
+        Some(id) if plan.change != Change::Unchanged => Err(Box::new(Refusal {
+            code: "pending-operation",
+            file: plan.target.file.clone(),
+            reason: format!(
+                "an interrupted sync of {id} is pending for this file and a write would break its resume; settle it first, then rerun this command"
+            ),
+        })),
+        _ => Ok(()),
+    }
 }
 
 impl Registration {
@@ -61,14 +71,27 @@ impl Registration {
         }
     }
 
+    /// Whether an interrupted operation that can still finish has written the
+    /// file. A receipt or file that cannot be read safely gives `None`, because
+    /// the sync of the entry refuses it.
+    fn interrupted(&self, paths: &HostPaths, host: &str) -> Option<bool> {
+        let directory = paths.suite_receipts.as_deref()?;
+        let receipt = read_entry_receipt(paths, host, &self.mcp.server, directory).ok()??;
+        let file = paths.paths.get(host)?.first()?;
+        pending_written(file, receipt.pending.as_ref()?).ok()?
+    }
+
+    /// `held` names the tool whose interrupted operation this file waits for,
+    /// and is set when this sync leaves one behind.
     pub(super) fn sync(
         &self,
         paths: &HostPaths,
         host: &str,
         options: &Options,
         variables: &Environment,
+        held: &mut Option<String>,
     ) -> Action {
-        let mut action = match self.reconcile(paths, host, options, variables) {
+        let mut action = match self.reconcile(paths, host, options, variables, held.as_deref()) {
             Ok(action) => action,
             Err(error) => Action::new(host, &self.id).refused(error.as_ref()),
         };
@@ -78,6 +101,12 @@ impl Registration {
                 .get(host)
                 .and_then(|files| files.first())
                 .cloned();
+        }
+        if held.is_none()
+            && matches!(action.change.as_str(), "refused" | "skipped")
+            && self.interrupted(paths, host).is_some()
+        {
+            *held = Some(self.id.clone());
         }
         action
     }
@@ -104,6 +133,7 @@ impl Registration {
         host: &str,
         options: &Options,
         variables: &Environment,
+        held: Option<&str>,
     ) -> Result<Action> {
         let directory = paths
             .suite_receipts
@@ -164,6 +194,7 @@ impl Registration {
             // Never adopt an existing entry, even if it already matches.
             return Ok(blocked("there is no Suite receipt"));
         }
+        refuse_held(&plan, held)?;
         let mut action = Action::new(host, &self.id);
         action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change

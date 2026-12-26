@@ -556,8 +556,9 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 actions.push(action);
             }
         }
+        let mut held = None;
         for registration in workspace::in_order(&registrations, &paths, host) {
-            actions.push(registration.sync(&paths, host, &options, &variables));
+            actions.push(registration.sync(&paths, host, &options, &variables, &mut held));
         }
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             if options.undo {
@@ -572,6 +573,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
             };
             let result =
                 plan_entry(&paths, host, &mcp.server, Some(entry), Some(OWNER)).and_then(|plan| {
+                    workspace::refuse_held(&plan, held.as_deref())?;
                     if options.apply {
                         let directory = directory.ok_or_else(|| suite_path_error(&paths))?;
                         change_name(apply_entry(&plan, directory, &variables)?.change)

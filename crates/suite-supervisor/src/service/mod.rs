@@ -25,6 +25,7 @@ pub use runner::run;
 use unit::*;
 pub use unit::{Manager, Plan, Probe};
 pub use workspace::load_workspace;
+pub(crate) use workspace::{Place, workspace_place};
 
 pub struct Paths<'a> {
     pub user_home: &'a Path,

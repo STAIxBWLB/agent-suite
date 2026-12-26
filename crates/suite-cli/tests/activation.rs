@@ -18,6 +18,8 @@ mod claude_amem;
 mod doctor_update;
 #[path = "activation/offline_release.rs"]
 mod offline_release;
+#[path = "activation/workspace_advice.rs"]
+mod workspace_advice;
 
 use semver::Version;
 use serde_json::{Value, json};

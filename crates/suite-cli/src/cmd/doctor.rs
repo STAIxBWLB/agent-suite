@@ -1,6 +1,5 @@
 use super::{Context, print_report, report, status::Paths, write_json};
-use staix_cli_output::Report;
-use staix_cli_output::Role;
+use staix_cli_output::{Report, Role, Span};
 use suite_catalog::Result;
 use suite_supervisor::Finding;
 
@@ -60,6 +59,12 @@ pub(super) fn show_findings(report: &mut Report, findings: &[Finding]) {
             &format!("{}  {}", finding.code, finding.detail),
             Some(Role::Value),
         );
-        report.note(&finding.repair, Some(Role::Hint));
+        // Lines after the first are for a file or a shell, so they never wrap.
+        let mut lines = finding.repair.lines();
+        report.note(lines.next().unwrap_or_default(), Some(Role::Hint));
+        let lines: Vec<_> = lines
+            .map(|line| vec![Span::role(format!("  {line}"), Role::Hint)])
+            .collect();
+        report.append(&lines);
     }
 }

@@ -4,7 +4,7 @@ use std::fs;
 pub(super) const MANIFEST: &str =
     include_str!("../../../../contracts/agent-channels-v0.1.1/manifest.json");
 
-const ACHAN: BinaryRelease = BinaryRelease {
+pub(super) const ACHAN: BinaryRelease = BinaryRelease {
     id: "achan",
     source: "STAIxBWLB/agent-channels",
 };

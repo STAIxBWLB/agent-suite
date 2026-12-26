@@ -11,6 +11,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod owned;
+pub use owned::preview_owned;
+use owned::{nothing_to_apply, restore_owned, resume};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Change {
@@ -316,8 +320,18 @@ pub fn plan_entry(
 /// Whether the file is still where an interrupted operation left it, so
 /// rerunning that operation with its original options can complete it.
 pub fn pending_resumable(target: &Target, pending: &Pending) -> Result<bool> {
-    let actual = receipt::image_digest(&fs_safe::read_image(&target.file, CONFIG_LIMIT)?)?;
-    Ok(actual == pending.start || actual == pending.result)
+    Ok(pending_written(&target.file, pending)?.is_some())
+}
+
+/// Whether the interrupted operation had already written the file. `None`
+/// means that the file changed since, so that nothing can complete it.
+pub fn pending_written(file: &Path, pending: &Pending) -> Result<Option<bool>> {
+    let actual = receipt::image_digest(&fs_safe::read_image(file, CONFIG_LIMIT)?)?;
+    Ok(if actual == pending.result {
+        Some(true)
+    } else {
+        (actual == pending.start).then_some(false)
+    })
 }
 
 /// Inspect the MCP value with the same codec used by sync. An image selects a receipt
@@ -406,29 +420,8 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         if let Some(previous) = &previous
             && let Some(pending) = &previous.pending
         {
-            if pending.kind != Operation::Apply || previous.intent != plan.intent {
-                let cause = if pending.kind == Operation::Apply {
-                    "an interrupted apply with different options (tool version, launcher or --direct) is pending"
-                } else {
-                    "an interrupted undo is pending"
-                };
-                return Err(refuse(
-                    "pending-operation",
-                    &path,
-                    format!(
-                        "{cause}; rerun that command with its original options first, then this one"
-                    ),
-                ));
-            }
-            let backup = recovery(&path, &previous.target, pending)?;
-            if !at_result(&target.file, &path, pending, &previous.after, &current)? {
-                if after != previous.after {
-                    return Err(refuse(
-                        "pending-operation",
-                        &path,
-                        "pending apply image changed",
-                    ));
-                }
+            let (backup, done) = resume(plan, &path, previous, pending, &current, &after)?;
+            if !done {
                 fs_safe::publish(&target.file, CONFIG_LIMIT, &current, &after)?;
             }
             let mut completed = previous.clone();
@@ -437,11 +430,9 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
             remove_recovery(backup)?;
             return Ok(outcome(target, path, change, None));
         }
-        if previous
-            .as_ref()
-            .is_some_and(|previous| previous.intent == plan.intent && previous.owner == plan.owner)
-            && change == Change::Unchanged
-        {
+        if previous.as_ref().is_some_and(|previous| {
+            previous.intent == plan.intent && nothing_to_apply(plan, previous, change)
+        }) {
             return Ok(outcome(target, path, change, None));
         }
         if current != plan.before || after != plan.after {
@@ -560,11 +551,9 @@ fn at_result(
     ))
 }
 
-fn recovery(
-    path: &Path,
-    target: &Target,
-    pending: &Pending,
-) -> Result<(PathBuf, Image, Option<Receipt>)> {
+type Recovery = (PathBuf, Image, Option<Receipt>);
+
+fn recovery(path: &Path, target: &Target, pending: &Pending) -> Result<Recovery> {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(
         ".previous-{}",
@@ -585,33 +574,11 @@ fn recovery(
     Ok((path, image, receipt))
 }
 
-fn remove_recovery(backup: (PathBuf, Image, Option<Receipt>)) -> Result<()> {
+fn remove_recovery(backup: Recovery) -> Result<()> {
     if backup.2.is_some() {
         receipt::write_receipt(&backup.0, &backup.1, None)?;
     }
     Ok(())
-}
-
-fn restore_owned(target: &Target, receipt: &Receipt, current: &Image) -> Result<Image> {
-    edit_config(target, || {
-        let codec = Codec::new(target, false);
-        if codec.read(current)? != codec.read(&receipt.after)? {
-            return Err(refuse(
-                "managed-entry-changed",
-                &target.file,
-                "managed entry changed since installation; compare the named config with the receipt and reconcile the entry before retrying",
-            ));
-        }
-        let next = if current.bytes == receipt.after.bytes {
-            receipt.before.clone()
-        } else {
-            codec.restore(&receipt.before, &receipt.after, current, false)?
-        };
-        Ok(Image {
-            mode: current.mode,
-            ..next
-        })
-    })
 }
 
 pub fn undo_entry(

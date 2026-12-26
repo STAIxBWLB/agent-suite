@@ -45,6 +45,25 @@ impl BinaryRelease {
             fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(stubs.join("bun"), "#!/bin/sh\necho 1.0.0\n").unwrap();
+        self.serve(&f);
+        fs::write(
+            f.home.join(".claude.json"),
+            r#"{"mcpServers":{"foreign":{"command":"keep"}}}"#,
+        )
+        .unwrap();
+        fs::create_dir(f.home.join(".codex")).unwrap();
+        fs::write(f.home.join(".codex/config.toml"), "# keep\n").unwrap();
+        fs::write(
+            f.store.home().join("config.toml"),
+            "# existing service config\n",
+        )
+        .unwrap();
+        f
+    }
+
+    // Downloads come from the assets directory for this tool only.
+    fn serve(&self, f: &Fixture) {
+        let stubs = f.home.parent().unwrap().join("registry-bin");
         fs::write(
             stubs.join("curl"),
             r#"#!/bin/sh
@@ -76,19 +95,6 @@ esac
             .replace("@id@", self.id),
         )
         .unwrap();
-        fs::write(
-            f.home.join(".claude.json"),
-            r#"{"mcpServers":{"foreign":{"command":"keep"}}}"#,
-        )
-        .unwrap();
-        fs::create_dir(f.home.join(".codex")).unwrap();
-        fs::write(f.home.join(".codex/config.toml"), "# keep\n").unwrap();
-        fs::write(
-            f.store.home().join("config.toml"),
-            "# existing service config\n",
-        )
-        .unwrap();
-        f
     }
 
     fn assert_probe(&self, f: &Fixture, version: &str) {
@@ -330,13 +336,18 @@ esac
     }
 
     pub(super) fn installed_fixture(&self) -> Fixture {
-        let id = self.id;
         let f = self.fixture();
-        let (pin, _) = self.versions();
-        self.archive(&f, pin, &[id]);
-        f.checked(&["install", id, "--version", pin, "--json"]);
-        self.assert_probe(&f, pin);
+        self.install_into(&f);
         f
+    }
+
+    pub(super) fn install_into(&self, f: &Fixture) {
+        let id = self.id;
+        let (pin, _) = self.versions();
+        self.serve(f);
+        self.archive(f, pin, &[id]);
+        f.checked(&["install", id, "--version", pin, "--json"]);
+        self.assert_probe(f, pin);
     }
 
     fn assert_refused(&self, f: &Fixture, reason: &str, expected_calls: &[&[&str]]) {

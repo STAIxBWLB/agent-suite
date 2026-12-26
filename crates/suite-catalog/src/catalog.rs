@@ -99,7 +99,8 @@ impl Tool {
 
     pub fn uses_mcp_shim(&self) -> bool {
         // An explicit ahub MCP entry in an older catalog override remains direct.
-        self.shim && self.id != "ahub"
+        // So does a workspace tool: named sync registers its own launcher.
+        self.shim && self.id != "ahub" && !self.uses_workspace()
     }
 }
 

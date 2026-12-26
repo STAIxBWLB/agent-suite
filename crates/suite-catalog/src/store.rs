@@ -189,12 +189,20 @@ impl Store {
             }
         }
         let package = self.package_dir(&tool.id);
-        fs::create_dir_all(&package)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&package)?;
+        // An earlier install could have made these under a loose umask.
+        for directory in [&self.home.join("pkgs"), &package] {
+            keep_from_others(directory, &fs::metadata(directory)?)?;
+        }
         let directory = Builder::new()
             .prefix(&format!(".staging-{version}-"))
             .tempdir_in(&package)?;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         let mut staged = stage(directory.path())?;
+        keep_tree_from_others(directory.path())?;
         verify_binaries(directory.path(), tool, &staged.binaries)?;
         if staged.manifest.is_none() {
             let binary = tool
@@ -366,6 +374,31 @@ pub fn file_digest(path: &Path) -> Result<String> {
 fn hash_field(digest: &mut Sha256, data: &[u8]) {
     digest.update((data.len() as u64).to_be_bytes());
     digest.update(data);
+}
+
+/// The console loads no plugin that others could replace, whatever the umask or
+/// the archive gave.
+fn keep_tree_from_others(directory: &Path) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_symlink() {
+            continue;
+        }
+        keep_from_others(&path, &metadata)?;
+        if metadata.is_dir() {
+            keep_tree_from_others(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn keep_from_others(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 == 0 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7755))
 }
 
 fn tree_digest(root: &Path) -> Result<String> {

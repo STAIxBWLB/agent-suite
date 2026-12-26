@@ -1202,6 +1202,13 @@ fn plugin(
     if !module.is_file() {
         return Err(format!("{id} console module is not a regular file").into());
     }
+    if let Some((path, command)) = console::refused_module_path(&module)? {
+        return Err(format!(
+            "the console loads no {id} plugin while others own or can write to {}; run {command} on it, correct it and rerun the command",
+            path.display()
+        )
+        .into());
+    }
     let api = metadata.api.ok_or_else(|| {
         format!("{id} has no console plugin API in its manifest or catalog entry")
     })?;
@@ -1379,9 +1386,12 @@ fn console_actions(
             }
             Err(error) => actions.push(action.refused(error.as_ref())),
         }
-        if options.undo && !refused && tool.uses_workspace() {
+        if let Some(removed) = removed {
+            actions.extend(removed);
+        } else if options.undo && !refused && tool.uses_workspace() && id != "achan" {
             // Without a registration, the file can still be there on its own.
-            actions.extend(removed.unwrap_or_else(|| workspace_file(id, name)));
+            // achan has no console plugin, so no such file is its own.
+            actions.extend(workspace_file(id, name));
         }
     }
     Ok(actions)

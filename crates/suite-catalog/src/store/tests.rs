@@ -125,3 +125,51 @@ fn receipts_read_with_and_without_compiled_sha256() {
         verify_tree(&root, &receipt).unwrap();
     }
 }
+
+/// As under umask 0002, or from an archive that was made under it.
+#[test]
+fn an_installed_package_is_not_writable_by_others() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::new(home.path().join("store"));
+    let catalog = crate::catalog::Catalog::parse(
+        r#"version = 1
+[[tools]]
+id = "fixture"
+kind = "release"
+source = "example/fixture"
+binaries = ["fixture"]
+"#,
+    )
+    .unwrap();
+    let tool = catalog.get("fixture").unwrap();
+    let version = Version::new(1, 0, 0);
+    let loose = |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o775));
+    drop(store.lock().unwrap());
+    let package = store.package_dir(&tool.id);
+    fs::create_dir_all(&package).unwrap();
+    loose(package.parent().unwrap()).unwrap();
+    loose(&package).unwrap();
+    store
+        .install_staged(tool, &version, |root| {
+            fs::create_dir(root.join("console"))?;
+            let module = root.join("console/plugin.ts");
+            fs::write(&module, "")?;
+            loose(&module)?;
+            loose(&root.join("console"))?;
+            let mut staged = StagedPackage::default();
+            for name in &tool.binaries {
+                fs::write(root.join(name), "#!/bin/sh\n")?;
+                loose(&root.join(name))?;
+                staged.binaries.insert(name.clone(), name.into());
+            }
+            Ok(staged)
+        })
+        .unwrap();
+    let module = store
+        .version_dir(&tool.id, &version)
+        .join("console/plugin.ts");
+    for path in module.ancestors().take(5) {
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0, "{}", path.display());
+    }
+}

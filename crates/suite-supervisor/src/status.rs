@@ -1134,6 +1134,7 @@ fn console_alignment(
     let path = root.join(format!("{slot}.json"));
     let module_root = store.version_dir(&tool.id, version);
     let mut conflict = None;
+    let mut refused = None;
     let mut inspect = || -> Result<Option<&'static str>> {
         if let Some(receipt) =
             console::pending_undo_conflict(root, &store.home().join("receipts"), slot)?
@@ -1175,7 +1176,12 @@ fn console_alignment(
         if file_digest(&module)? != plugin.sha256 {
             return Ok(Some("console-hash-skew"));
         }
-        Ok(Some("aligned"))
+        refused = console::refused_module_path(&module)?;
+        Ok(Some(if refused.is_some() {
+            "console-module-unsafe"
+        } else {
+            "aligned"
+        }))
     };
     let state = match inspect() {
         Ok(state) => state?,
@@ -1194,6 +1200,16 @@ fn console_alignment(
     };
     if matches!(state, "console-undo-conflict" | "console-undo-pending") {
         findings.push(console_undo(&tool.id, &path, conflict.as_deref()));
+    } else if let Some((part, command)) = refused {
+        findings.push(finding(
+            state,
+            format!(
+                "The console does not load the {} plugin, because others own or can write to {}",
+                tool.id,
+                part.display()
+            ),
+            format!("{command} -- {}", shell_quote(&part)),
+        ));
     } else if state == "console-tool-slot-mismatch" {
         findings.push(finding(
             state,

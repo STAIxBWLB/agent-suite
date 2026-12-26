@@ -7,6 +7,9 @@ use crate::{
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+mod access;
+pub use access::{check_console_reads, refused_module_path};
+
 const OWNER: &str = "asuite";
 
 #[derive(Serialize)]
@@ -410,22 +413,6 @@ pub fn plan_workspace(
         },
         after,
     }))
-}
-
-/// The console ignores the workspaces in a directory that others can write to
-/// or own, and reports it for every plugin. A missing one is created private.
-pub fn check_console_reads(root: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let user = unsafe { libc::getuid() };
-    match fs_safe::check_path(root, true)? {
-        Some(directory) if directory.uid() != user || directory.mode() & 0o022 != 0 => Err(refuse(
-            "unsafe-path",
-            root,
-            "the console ignores a workspace directory that others own or can write to; make it yours with mode 0700, then rerun the command",
-        )),
-        _ => Ok(()),
-    }
 }
 
 /// The operation that settles a workspace file that Suite wrote and that does

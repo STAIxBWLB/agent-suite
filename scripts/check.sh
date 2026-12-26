@@ -28,6 +28,7 @@ scripts/check-vendor-mcp-stdio.sh
 (cd contracts/agent-channels-v0.1.0 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-channels-v0.1.1 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-jobs-v0.1.0 && shasum -a 256 -c SHA256SUMS)
+(cd contracts/agent-jobs-v0.4.0 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-bots-v0.2.0 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-tasks-v0.1.0 && shasum -a 256 -c SHA256SUMS)
 (cd contracts/agent-tasks-v0.2.0 && shasum -a 256 -c SHA256SUMS)

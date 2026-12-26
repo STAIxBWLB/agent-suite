@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     net::SocketAddr,
     os::unix::fs::OpenOptionsExt,
@@ -23,14 +23,18 @@ pub(super) struct RawConfig {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tools {
-    achan: Option<Achan>,
+    achan: Option<Tool>,
+    ajob: Option<Tool>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Achan {
+struct Tool {
     workspace: Option<toml::Value>,
 }
+
+/// Workspaces by tool ID.
+type Workspaces = BTreeMap<&'static str, String>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,16 +80,19 @@ pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>>
     parse_config(&file, &read_config(&file)?, suite_home, catalog)
 }
 
-pub fn load_achan_workspace(suite_home: &Path) -> Result<Option<String>> {
+/// Read `tools.<id>.workspace`.
+pub fn load_workspace(suite_home: &Path, id: &str) -> Result<Option<String>> {
     let file = suite_home.join("config.toml");
-    let (_, workspace) = settings(&file, &read_config(&file)?)?;
-    // A moved or unmounted achan workspace must not disable unrelated services.
+    let (_, mut workspaces) = settings(&file, &read_config(&file)?)?;
+    let workspace = workspaces.remove(id);
+    // A moved or unmounted workspace must not disable unrelated services or
+    // the other tool.
     if let Some(dir) = workspace.as_deref().map(Path::new)
         && (!dir.is_absolute() || !dir.is_dir())
     {
         return Err(config_error(
             &file,
-            "tools.achan.workspace must be an absolute path to an existing directory",
+            format!("tools.{id}.workspace must be an absolute path to an existing directory"),
         ));
     }
     Ok(workspace)
@@ -114,7 +121,7 @@ fn read_config(file: &Path) -> Result<String> {
     .map_err(|error| config_error(file, error))
 }
 
-fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<String>)> {
+fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Workspaces)> {
     let raw: RawConfig = toml::from_str(text).map_err(|error| config_error(file, error))?;
     match raw.version {
         Some(1) => {}
@@ -127,14 +134,20 @@ fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<String>)
             ));
         }
     }
-    let workspace = match raw.tools.achan.and_then(|a| a.workspace) {
-        None => None,
-        Some(toml::Value::String(dir)) => Some(dir),
-        Some(_) => {
-            return Err(config_error(file, "tools.achan.workspace must be a string"));
+    let mut workspaces = Workspaces::new();
+    for (id, tool) in [("achan", raw.tools.achan), ("ajob", raw.tools.ajob)] {
+        match tool.and_then(|tool| tool.workspace) {
+            None => {}
+            Some(toml::Value::String(dir)) => {
+                workspaces.insert(id, dir);
+            }
+            Some(_) => {
+                let detail = format!("tools.{id}.workspace must be a string");
+                return Err(config_error(file, detail));
+            }
         }
-    };
-    Ok((raw.services, workspace))
+    }
+    Ok((raw.services, workspaces))
 }
 
 pub(super) fn parse_config(
@@ -296,26 +309,50 @@ binaries = ["asuite"]
     }
 
     #[test]
-    fn achan_workspace_coexists_with_services() {
+    fn tool_workspaces_coexist_with_services() {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("config.toml");
         let workspace = home.path().to_str().unwrap();
         let services = "version = 1\n[[services]]\nname = \"console\"\ntool = \"acon\"\n";
         fs::write(&file, services).unwrap();
         let original = load_config(home.path(), &catalog()).unwrap();
-        assert!(load_achan_workspace(home.path()).unwrap().is_none());
-        let combined = format!("{services}[tools.achan]\nworkspace = {workspace:?}\n");
-        fs::write(&file, &combined).unwrap();
-        assert_eq!(
-            load_achan_workspace(home.path()).unwrap().as_deref(),
-            Some(workspace)
-        );
-        let updated = load_config(home.path(), &catalog()).unwrap();
-        assert_eq!(serde_json::json!(updated), serde_json::json!(original));
-        assert_eq!(fs::read_to_string(&file).unwrap(), combined);
+        let table = |id| format!("[tools.{id}]\nworkspace = {workspace:?}\n");
+        for (set, tables) in [
+            (&[][..], String::new()),
+            (&["achan"], table("achan")),
+            (&["ajob"], table("ajob")),
+            (&["achan", "ajob"], table("achan") + &table("ajob")),
+        ] {
+            for (services, expected) in [(services, &original[..]), ("", &[])] {
+                let combined = format!("{services}{tables}");
+                fs::write(&file, &combined).unwrap();
+                for id in ["achan", "ajob"] {
+                    let loaded = load_workspace(home.path(), id).unwrap();
+                    let expected = set.contains(&id).then_some(workspace);
+                    assert_eq!(loaded.as_deref(), expected, "{id}: {combined}");
+                }
+                let updated = load_config(home.path(), &catalog()).unwrap();
+                assert_eq!(serde_json::json!(updated), serde_json::json!(expected));
+                assert_eq!(fs::read_to_string(&file).unwrap(), combined);
+            }
+        }
+        // A lost workspace is an error of its own tool only.
+        fs::write(
+            &file,
+            format!(
+                "{}[tools.ajob]\nworkspace = \"/missing/dir\"\n",
+                table("achan")
+            ),
+        )
+        .unwrap();
+        assert!(load_workspace(home.path(), "achan").unwrap().is_some());
+        let error = load_workspace(home.path(), "ajob").unwrap_err().to_string();
+        assert!(error.contains("tools.ajob.workspace must be"), "{error}");
         for invalid in [
             "[tools.achan]\nworkspace = 1",
             "[tools.achan]\nworkdir = 1",
+            "[tools.ajob]\nworkspace = 1",
+            "[tools.ajob]\nworkdir = 1",
             "[tools.other]",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");

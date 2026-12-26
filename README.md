@@ -137,21 +137,38 @@ The archive includes the API 1 console plugin at `console/plugin.ts`. It needs `
 
 ### Install ajob on request
 
-The [agent-jobs 0.1.0 release](https://github.com/STAIxBWLB/agent-jobs/releases/tag/v0.1.0) supports arm64 and x86_64 on macOS and Linux (GNU). The bundled catalog excludes `ajob` from `asuite install --all`.
+The [agent-jobs 0.4.0 release](https://github.com/STAIxBWLB/agent-jobs/releases/tag/v0.4.0) supports arm64 and x86_64 on macOS and Linux (GNU). The bundled catalog excludes `ajob` from `asuite install --all`.
 
 ```sh
-asuite install ajob --version 0.1.0 --dry-run
-asuite install ajob --version 0.1.0
+asuite install ajob --version 0.4.0 --dry-run
+asuite install ajob --version 0.4.0
 asuite list --local
 command -v ajob
 ajob --version
 ```
 
-On a fresh install, Suite checks `ajob manifest --json` and then `ajob --help`. Version 0.1.0 has no manifest, so Suite installs only the binary. Installation runs no job command, registers no scheduler or service, and leaves job workspaces and host settings untouched.
+Installation runs no job command, registers no scheduler or service, and leaves job workspaces and host settings untouched. Suite never installs, starts or removes a schedule.
 
 An existing `~/.local/bin/ajob` stays in place. To switch a standalone symlink to Suite, check its target before running the version-specific `--adopt` command printed by the installer. The JSON report includes that command in `ajob_takeover`. Suite refuses to adopt a regular file.
 
-Without `--version`, `asuite install ajob` selects the latest release at or above 0.1.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
+Without `--version`, `asuite install ajob` selects the latest release at or above 0.4.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Versions 0.1.0 to 0.3.0 have no manifest and no MCP server. Before rolling back to one of them, undo the registration with `asuite sync --tools ajob --undo`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
+
+The [0.4.0 manifest](contracts/agent-jobs-v0.4.0/manifest.json) declares three read-only MCP tools, `ajob_status`, `ajob_next` and `ajob_receipts`. Suite registers ajob only when you name it. Preview with `asuite sync --tools ajob` and register with `asuite sync --tools ajob --apply`. Default sync ignores the workspace setting and preserves existing ajob entries.
+
+The server reads one job workspace. Choose how it finds it:
+
+- **Name the workspace.** Add this table to `<suite home>/config.toml`, with the absolute path of an existing directory:
+
+  ```toml
+  [tools.ajob]
+  workspace = "/absolute/path/to/workspace"
+  ```
+
+  Hosts run the stable `<suite home>/bin/ajob mcp --workspace <path>` launcher.
+
+- **Use the host's launch directory.** Leave the setting out. Hosts run `<suite home>/bin/ajob mcp`.
+
+After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools ajob --undo`. `asuite doctor` prints the table to add when the setting is missing.
 
 ### Install abot on request
 
@@ -370,7 +387,7 @@ With `--dry-run --estimate-size --json`, `size_estimate.logical_bytes` gives the
 
 ## Host sync
 
-`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Default sync (`--tools all`) skips MCP entries for opt-in tools (`include_in_all = false`), including [achan](#install-achan-on-request) with or without a configured workspace. It also skips them for tools with `mcp_in_all = false` in the catalog, which is how the bundled catalog ships arev: its skill and console plugin still sync by default, and agents use the `arev` command. Name a tool with `--tools` to manage its entry. A later default `--apply` preserves those registrations. A default `--undo` restores the previous configuration for all owned entries, including opt-in tools.
+`asuite sync` previews host integration. Use `--apply` to apply it and `--undo` to restore owned entries. Default sync (`--tools all`) skips MCP entries for opt-in tools (`include_in_all = false`), including [achan](#install-achan-on-request) and [ajob](#install-ajob-on-request) with or without a configured workspace. It also skips them for tools with `mcp_in_all = false` in the catalog, which is how the bundled catalog ships arev: its skill and console plugin still sync by default, and agents use the `arev` command. Name a tool with `--tools` to manage its entry. A later default `--apply` preserves those registrations. A default `--undo` restores the previous configuration for all owned entries, including opt-in tools.
 
 Use `asuite sync --tools <id> --undo` to undo a single tool's integration. For example, `asuite sync --tools atask --undo` restores the host settings that preceded the atask registration. Suite uses the launcher recorded when it applied each MCP entry, so it can restore the previous settings even after a rollback to a version without an MCP server. Entries owned by other tools stay in place.
 

@@ -26,7 +26,7 @@ impl BinaryRelease {
         match self.id {
             "achan" => ("0.1.1", "0.1.2"),
             "abot" | "atask" => ("0.2.0", "0.2.1"),
-            _ => ("0.1.0", "0.1.1"),
+            _ => ("0.4.0", "0.4.1"),
         }
     }
 
@@ -110,7 +110,9 @@ esac
             return;
         }
         // A successful manifest probe must not fall back to --help.
-        let calls = if self.id == "atask" || (self.id == "achan" && version == "0.1.1") {
+        let calls = if self.id == "atask"
+            || matches!((self.id, version), ("achan", "0.1.1") | ("ajob", "0.4.0"))
+        {
             &PROBE[..1]
         } else {
             PROBE
@@ -122,6 +124,7 @@ esac
         let manifest = match (self.id, version) {
             ("abot", "0.2.0") => Some(abot::MANIFEST),
             ("achan", "0.1.1") => Some(achan::MANIFEST),
+            ("ajob", "0.4.0") => Some(ajob::MANIFEST),
             ("atask", "0.1.0") => Some(atask::OLDER_MANIFEST),
             ("atask", "0.2.0") => Some(atask::MANIFEST),
             _ => None,
@@ -264,14 +267,6 @@ esac
             fs::read_to_string(f.store.home().join("config.toml")).unwrap(),
             "# existing service config\n"
         );
-    }
-
-    pub(super) fn binary_only_lifecycle(&self) {
-        let (pin, candidate) = self.versions();
-        self.lifecycle(pin, candidate, |manifest, _, actions| {
-            assert!(manifest.is_none());
-            assert_eq!(actions, &json!([]));
-        });
     }
 
     pub(super) fn lifecycle(

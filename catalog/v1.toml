@@ -151,9 +151,18 @@ tools = [
 id = "ajob"
 kind = "release"
 source = "STAIxBWLB/agent-jobs"
-pin = "0.1.0"
+pin = "0.4.0"
 binaries = ["ajob"]
 include_in_all = false
+shim = false
+
+[tools.mcp]
+server = "ajob"
+tools = [
+    { name = "ajob_status", readOnly = true },
+    { name = "ajob_next", readOnly = true },
+    { name = "ajob_receipts", readOnly = true },
+]
 
 [[tools]]
 id = "abot"

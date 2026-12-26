@@ -1,4 +1,5 @@
-//! Named achan sync uses the configured workspace or the host's launch directory.
+//! Named sync of a tool with one workspace, which is the configured one or the
+//! host's launch directory.
 use super::{Action, Context, OWNER, Options, change_name, host_entry, suite_path_error};
 use std::path::PathBuf;
 use suite_catalog::{Result, manifest::Mcp};
@@ -7,7 +8,7 @@ use suite_hosts::{
     paths::{Environment, HostPaths},
     receipt::Receipt,
 };
-use suite_supervisor::service::load_achan_workspace;
+use suite_supervisor::service::load_workspace;
 
 #[derive(PartialEq)]
 enum Previous {
@@ -17,15 +18,16 @@ enum Previous {
 }
 
 pub(super) struct Registration {
+    id: String,
     launcher: PathBuf,
     mcp: Mcp,
     workspace: Option<String>,
 }
 
 impl Registration {
-    pub(super) fn load(context: &Context, mcp: &Mcp) -> Result<Self> {
+    pub(super) fn load(context: &Context, id: &str, mcp: &Mcp) -> Result<Self> {
         let home = context.store.home();
-        let workspace = load_achan_workspace(home).map_err(|error| {
+        let workspace = load_workspace(home, id).map_err(|error| {
             // The settings loader has already formatted the TOML error. Only
             // the lines after the caret are safe to show with the location.
             let message = error.to_string();
@@ -44,7 +46,8 @@ impl Registration {
             format!("{location}: {cause}").into()
         })?;
         Ok(Self {
-            launcher: home.join("bin/achan"),
+            id: id.into(),
+            launcher: home.join("bin").join(id),
             mcp: mcp.clone(),
             workspace,
         })
@@ -59,7 +62,7 @@ impl Registration {
     ) -> Action {
         let mut action = match self.reconcile(paths, host, options, variables) {
             Ok(action) => action,
-            Err(error) => Action::new(host, "achan").refused(error.as_ref()),
+            Err(error) => Action::new(host, &self.id).refused(error.as_ref()),
         };
         if action.file.is_none() {
             action.file = paths
@@ -115,7 +118,7 @@ impl Registration {
         let receipt = read_entry_receipt(paths, host, server, directory)?;
         let previous = self.previous(receipt.as_ref())?;
         let blocked = |reason: &str| {
-            Action::new(host, "achan").skipped(
+            Action::new(host, &self.id).skipped(
                 "existing-mcp-entry",
                 format!(
                     "Suite preserved the existing {server} MCP entry because {reason}. Review the entry in the host configuration before retrying."
@@ -141,7 +144,7 @@ impl Registration {
             // Never adopt an existing entry, even if it already matches.
             return Ok(blocked("there is no Suite receipt"));
         }
-        let mut action = Action::new(host, "achan");
+        let mut action = Action::new(host, &self.id);
         action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change
         } else {

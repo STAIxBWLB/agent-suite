@@ -1,4 +1,8 @@
-use super::binary_release::BinaryRelease;
+use super::{Fixture, Value, binary_release::BinaryRelease, find, home_snapshot, json};
+use std::fs;
+
+pub(super) const MANIFEST: &str =
+    include_str!("../../../../contracts/agent-jobs-v0.4.0/manifest.json");
 
 const AJOB: BinaryRelease = BinaryRelease {
     id: "ajob",
@@ -11,8 +15,234 @@ fn ajob_bundled_preview() {
 }
 
 #[test]
-fn ajob_binary_only_lifecycle() {
-    AJOB.binary_only_lifecycle();
+fn ajob_manifest_lifecycle() {
+    AJOB.lifecycle("0.1.0", "0.4.0", |manifest, version, actions| {
+        if version == "0.1.0" {
+            assert!(manifest.is_none());
+            assert_eq!(actions, &json!([]));
+            return;
+        }
+        let mcp = manifest.unwrap().mcp.as_ref().unwrap();
+        let published: Value = serde_json::from_str(MANIFEST).unwrap();
+        assert_eq!(json!(mcp.tools), published["mcp"]["tools"]);
+        assert_eq!(actions.as_array().unwrap().len(), 2);
+        for host in ["claude", "codex"] {
+            assert_eq!(find(actions, host, "ajob")["change"], "add");
+        }
+    });
+}
+
+fn installed() -> Fixture {
+    let f = AJOB.installed_fixture();
+    fs::create_dir(f.home.join(".claude")).unwrap();
+    f
+}
+
+fn sync(f: &Fixture, args: &[&str]) -> Value {
+    let mut actions = f.checked(&[&["sync", "--json"][..], args].concat());
+    actions
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["code"] != "host-not-installed");
+    actions
+}
+
+fn assert_changes(actions: &Value, change: &str) {
+    assert_eq!(actions.as_array().unwrap().len(), 2, "{actions}");
+    for host in ["claude", "codex"] {
+        assert_eq!(find(actions, host, "ajob")["change"], change);
+    }
+}
+
+fn assert_entries(f: &Fixture, args: Value) {
+    let claude: Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
+    let codex: Value =
+        toml::from_str(&fs::read_to_string(f.home.join(".codex/config.toml")).unwrap()).unwrap();
+    assert_eq!(claude["mcpServers"]["foreign"]["command"], "keep");
+    for entry in [&claude["mcpServers"]["ajob"], &codex["mcp_servers"]["ajob"]] {
+        assert_eq!(entry["command"], json!(f.store.home().join("bin/ajob")));
+        assert_eq!(entry["args"], args);
+    }
+    let grants = codex["mcp_servers"]["ajob"]["tools"].as_object().unwrap();
+    assert_eq!(grants.len(), 3);
+    for name in ["ajob_status", "ajob_next", "ajob_receipts"] {
+        assert_eq!(grants[name]["approval_mode"], "approve");
+    }
+}
+
+fn ajob_findings(f: &Fixture) -> Vec<Value> {
+    let doctor = f.checked(&["doctor", "--read-only", "--json"]);
+    let findings = doctor["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|x| x["code"].as_str().unwrap().starts_with("host-entry")),
+        "{doctor}"
+    );
+    findings
+        .iter()
+        .filter(|x| x["code"].as_str().unwrap().starts_with("ajob-"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn ajob_named_sync_follows_the_workspace_setting() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let before = home_snapshot(&f.home);
+    let first = f._temp.path().join("first workspace");
+    let second = f._temp.path().join("second");
+    for (workspace, change) in [
+        (None, "add"),
+        (Some(&first), "replace"),
+        (Some(&second), "replace"),
+        (None, "replace"),
+    ] {
+        let (config, args) = match workspace {
+            Some(dir) => {
+                fs::create_dir(dir).unwrap();
+                (
+                    format!("version = 1\n[tools.ajob]\nworkspace = {}\n", json!(dir)),
+                    json!(["mcp", "--workspace", dir]),
+                )
+            }
+            None => ("version = 1\n".into(), json!(["mcp"])),
+        };
+        fs::write(&file, &config).unwrap();
+        let previous = home_snapshot(&f.home);
+        // Default sync neither adds the entry nor follows the setting.
+        assert_eq!(sync(&f, &["--apply"]), json!([]));
+        let preview = sync(&f, &["--tools", "ajob"]);
+        assert_changes(&preview, change);
+        assert_eq!(home_snapshot(&f.home), previous);
+        assert_eq!(sync(&f, &["--tools", "ajob", "--apply"]), preview);
+        assert_entries(&f, args);
+        let after = home_snapshot(&f.home);
+        assert_changes(&sync(&f, &["--tools", "ajob", "--apply"]), "unchanged");
+        assert_eq!(home_snapshot(&f.home), after);
+        let findings = ajob_findings(&f);
+        if workspace.is_some() {
+            assert!(findings.is_empty(), "{findings:?}");
+        } else {
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0]["code"], "ajob-workspace-unset");
+            assert!(!findings[0]["detail"].as_str().unwrap().contains("console"));
+            let repair = findings[0]["repair"].as_str().unwrap();
+            assert!(
+                repair.contains("asuite sync --tools ajob")
+                    && repair.contains("[tools.ajob]\nworkspace ="),
+                "{repair}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), config);
+    }
+    sync(&f, &["--tools", "ajob", "--undo"]);
+    assert_eq!(home_snapshot(&f.home), before);
+}
+
+#[test]
+fn ajob_invalid_setting_stops_only_named_sync() {
+    let f = installed();
+    let file = f.store.home().join("config.toml");
+    let receipts = f.store.home().join("receipts");
+    sync(&f, &["--tools", "ajob", "--apply"]);
+    let snapshot = || (home_snapshot(&f.home), home_snapshot(&receipts));
+    let before = snapshot();
+    let missing = f.home.join("missing");
+    for (setting, cause) in [
+        ("workspace = \"relative\"", "tools.ajob.workspace"),
+        (
+            &*format!("workspace = {}", json!(missing)),
+            "tools.ajob.workspace",
+        ),
+        (
+            &format!("workspace = {}", json!(file)),
+            "tools.ajob.workspace",
+        ),
+        ("workspace = 1", "tools.ajob.workspace"),
+        ("workdir = \"private-input\"", "unknown field `workdir`"),
+        ("workspace = \"private-input", "TOML parse error"),
+    ] {
+        fs::write(&file, format!("[tools.ajob]\n{setting}\n")).unwrap();
+        assert_eq!(sync(&f, &["--apply"]), json!([]), "{setting}");
+        for args in [
+            &["sync", "--tools", "ajob"][..],
+            &["sync", "--tools", "ajob", "--apply"],
+        ] {
+            let out = f.run(args);
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                !out.status.success()
+                    && message.contains(file.to_str().unwrap())
+                    && message.contains(cause)
+                    && !message.contains("private-input"),
+                "{setting}: {message}"
+            );
+        }
+        assert_eq!(snapshot(), before, "{setting}");
+        let findings = ajob_findings(&f);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["code"], "ajob-workspace-invalid");
+    }
+    // Undo uses the receipt, so it works with settings that cannot be parsed.
+    assert_changes(&sync(&f, &["--tools", "ajob", "--undo"]), "removed");
+}
+
+#[test]
+fn ajob_sync_skips_foreign_entries() {
+    let f = installed();
+    let file = f.home.join(".claude.json");
+    let entry = r#"{ "mcpServers": { "ajob": {"command":"keep"} } }"#;
+    fs::write(&file, entry).unwrap();
+    for _ in 0..2 {
+        let actions = sync(&f, &["--tools", "ajob", "--apply"]);
+        let skipped = find(&actions, "claude", "ajob");
+        assert_eq!(skipped["change"], "skipped");
+        assert_eq!(skipped["code"], "existing-mcp-entry");
+        let reason = skipped["reason"].as_str().unwrap();
+        assert!(reason.contains("existing ajob MCP entry"), "{reason}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), entry);
+    }
+    sync(&f, &["--tools", "ajob", "--undo"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), entry);
+}
+
+#[test]
+fn ajob_and_achan_sync_together() {
+    let f = installed();
+    let version = "0.1.1";
+    f.stage(
+        "achan",
+        version,
+        "exit 0",
+        Some(serde_json::from_str(super::achan::MANIFEST).unwrap()),
+    );
+    f.checked(&["install", "achan", "--version", version, "--json"]);
+    let jobs = f.home.join("jobs");
+    fs::create_dir(&jobs).unwrap();
+    let file = f.store.home().join("config.toml");
+    let config = format!("[tools.ajob]\nworkspace = {}\n", json!(jobs));
+    fs::write(&file, &config).unwrap();
+    let actions = sync(&f, &["--tools", "achan,ajob", "--apply"]);
+    assert_eq!(actions.as_array().unwrap().len(), 4, "{actions}");
+    assert_entries(&f, json!(["mcp", "--workspace", jobs]));
+    let claude: Value =
+        serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
+    // Each tool reads its own table.
+    assert_eq!(claude["mcpServers"]["achan"]["args"], json!(["mcp"]));
+    // An invalid table of one tool stops the named sync before any write.
+    fs::write(
+        &file,
+        format!("{config}[tools.achan]\nworkspace = \"relative\"\n"),
+    )
+    .unwrap();
+    let before = home_snapshot(&f.home);
+    let out = f.run(&["sync", "--tools", "ajob,achan", "--apply"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tools.achan.workspace"));
+    assert_eq!(home_snapshot(&f.home), before);
 }
 
 #[test]

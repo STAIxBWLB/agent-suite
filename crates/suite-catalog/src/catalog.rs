@@ -70,20 +70,26 @@ pub struct Compiled {
 }
 
 impl Tool {
-    pub fn uses_achan_workspace(&self) -> bool {
-        self.id == "achan" && self.source == "STAIxBWLB/agent-channels"
+    /// The MCP server works on one workspace, set in `[tools.<id>]` of the
+    /// Suite configuration or taken from the host's launch directory.
+    pub fn uses_workspace(&self) -> bool {
+        matches!(
+            (self.id.as_str(), self.source.as_str()),
+            ("achan", "STAIxBWLB/agent-channels") | ("ajob", "STAIxBWLB/agent-jobs")
+        )
     }
 
     pub fn mcp_for<'a>(&'a self, manifest: Option<&'a Manifest>) -> Option<&'a Mcp> {
-        // The binary-only achan 0.1.0 can still be selected or rolled back to.
+        // The binary-only releases achan 0.1.0 and ajob 0.1.0 to 0.3.0 can
+        // still be selected or rolled back to.
         manifest
             .and_then(|m| m.mcp.as_ref())
-            .or_else(|| self.mcp.as_ref().filter(|_| !self.uses_achan_workspace()))
+            .or_else(|| self.mcp.as_ref().filter(|_| !self.uses_workspace()))
     }
 
     pub fn plugin_for<'a>(&'a self, manifest: Option<&'a Manifest>) -> Option<&'a ConsolePlugin> {
-        // The console registration contract cannot pass ACHAN_WORKSPACE.
-        if self.uses_achan_workspace() {
+        // The console registration contract cannot pass a workspace.
+        if self.uses_workspace() {
             return None;
         }
         manifest

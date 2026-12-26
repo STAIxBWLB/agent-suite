@@ -19,7 +19,7 @@ mod runner;
 mod unit;
 use applied::{read_applied, remove_applied, write_applied};
 
-pub use config::{Service, load_achan_workspace, load_config};
+pub use config::{Service, load_config, load_workspace};
 pub use runner::run;
 use unit::*;
 pub use unit::{Manager, Plan, Probe};

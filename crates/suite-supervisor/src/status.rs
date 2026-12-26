@@ -175,8 +175,8 @@ pub fn status(
         let mcp = tool.mcp_for(manifest.as_ref());
         let mut hosts = Vec::new();
         if current_valid && let Some(mcp) = mcp {
-            let achan_workspace = if tool.uses_achan_workspace() {
-                crate::doctor::achan_workspace(store.home(), &mut findings)
+            let tool_workspace = if tool.uses_workspace() {
+                crate::doctor::tool_workspace(store.home(), id, &mut findings)
             } else {
                 None
             };
@@ -223,7 +223,7 @@ pub fn status(
                         pending_files: &pending_files,
                         store_refusal: store_refusal.as_deref(),
                         mcp,
-                        achan_workspace: achan_workspace.as_deref(),
+                        tool_workspace: tool_workspace.as_deref(),
                         manifest_known,
                         receipt_invalid,
                     },
@@ -485,7 +485,7 @@ struct HostContext<'a> {
     pending_files: &'a BTreeSet<PathBuf>,
     store_refusal: Option<&'a str>,
     mcp: &'a Mcp,
-    achan_workspace: Option<&'a str>,
+    tool_workspace: Option<&'a str>,
     manifest_known: bool,
     receipt_invalid: bool,
 }
@@ -560,7 +560,7 @@ fn host_alignment(
                         .binaries
                         .iter()
                         .any(|binary| executable == bin.join(binary))
-                        && match context.achan_workspace {
+                        && match context.tool_workspace {
                             Some(dir) => *args == ["mcp", "--workspace", dir],
                             None => *args == ["mcp"],
                         })
@@ -1132,7 +1132,7 @@ mod tests {
                 pending_files: &BTreeSet::new(),
                 store_refusal: None,
                 mcp: tool.mcp.as_ref().unwrap(),
-                achan_workspace: None,
+                tool_workspace: None,
                 manifest_known: true,
                 receipt_invalid: false,
             },

@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    receipt::{CONFIG_LIMIT, Image, Origin},
+    receipt::{self, CONFIG_LIMIT, Image, Origin},
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, ops::Range};
@@ -126,21 +126,7 @@ impl Codec<'_> {
         let document = self.document(image)?;
         let mut edits = Vec::new();
         let container = document.container();
-        let force_canonical = container.is_some_and(|member| member.name == self.key)
-            && document
-                .root
-                .members
-                .iter()
-                .any(|member| self.aliases.contains(&member.name));
-        let requested_key = options.key.unwrap_or(self.key);
-        let key = if force_canonical {
-            self.key
-        } else {
-            requested_key
-        };
-        // If the alias has reappeared, it already preserves the original
-        // container. Its existence does not justify keeping an empty sibling.
-        let keep_empty = options.keep_empty && key == requested_key;
+        let key = options.key.unwrap_or(self.key);
         let rendered = |value: &Value| {
             options
                 .raw
@@ -155,7 +141,9 @@ impl Codec<'_> {
                         serde_json::to_string(self.name)?,
                         rendered(value)?
                     ),
-                    None if keep_empty => options.empty_container.unwrap_or("{}").to_owned(),
+                    None if options.keep_empty => {
+                        options.empty_container.unwrap_or("{}").to_owned()
+                    }
                     None => return Ok(image.clone()),
                 };
                 edits.push(
@@ -166,7 +154,7 @@ impl Codec<'_> {
             }
             (Some(_), Some(servers))
                 if value.is_none()
-                    && !keep_empty
+                    && !options.keep_empty
                     && servers
                         .members
                         .iter()
@@ -216,6 +204,7 @@ impl Codec<'_> {
         current: &Image,
         owned_only: bool,
         origin: Option<&Origin>,
+        pending_result: Option<&str>,
     ) -> Result<Image> {
         if !owned_only && current == after {
             return Ok(before.clone());
@@ -229,9 +218,9 @@ impl Codec<'_> {
         let previous = original.entry()?;
         let expected = installed.entry()?;
         let present = live.entry()?;
-        let original_key = origin
-            .and_then(|origin| origin.container_name.as_deref())
-            .or_else(|| original.container().map(|member| member.name.as_str()));
+        let recorded_key = origin.and_then(|origin| origin.container_name.as_deref());
+        let original_key =
+            recorded_key.or_else(|| original.container().map(|member| member.name.as_str()));
         let installed_key = installed.container().map(|member| member.name.as_str());
         let pending_layout = original_key.is_some()
             && installed_key.is_some()
@@ -243,12 +232,30 @@ impl Codec<'_> {
         if present != previous && present != expected {
             return Err("managed entry changed".into());
         }
+        // Another writer may have put the alias back. Never rename over it.
+        // Only a named origin proves the empty canonical sibling is Suite's.
+        let alias_returned = live
+            .container()
+            .is_some_and(|member| member.name == self.key)
+            && original_key.is_some_and(|key| {
+                key != self.key && live.root.members.iter().any(|member| member.name == key)
+            });
+        let mut keep_empty = origin.map_or(original_key.is_some(), |origin| origin.container);
+        if alias_returned && recorded_key.is_some() && previous.is_none() {
+            if let Some(result) = pending_result {
+                let old = self.put_with_empty(current, None, true)?;
+                if receipt::image_digest(&old)? == result {
+                    return Ok(old);
+                }
+            }
+            keep_empty = false;
+        }
         let restored = self.edit(
             current,
             previous.as_ref(),
             Put {
-                key: original_key,
-                keep_empty: origin.map_or(original_key.is_some(), |origin| origin.container),
+                key: original_key.filter(|_| !alias_returned),
+                keep_empty,
                 raw: original
                     .owned()
                     .map(|member| &original.text[member.value.clone()]),

@@ -17,13 +17,20 @@ fn undo_jcode_container_names() {
     jcode_round_trips("{ \"mcpServers\": {\"foreign\":{\"command\":\"keep\"}} }\r\n");
 }
 
+const FOREIGN_ALIAS: &str = r#""mcpServers": { "foreign": {"command":"keep"} }"#;
+
+fn reintroduce_alias(file: &Path) {
+    let installed = fs::read_to_string(file).unwrap();
+    let prefix = installed.strip_suffix('}').unwrap();
+    fs::write(file, format!("{prefix},{FOREIGN_ALIAS}}}")).unwrap();
+}
+
 #[test]
 fn undo_jcode_keeps_a_reintroduced_alias_without_an_empty_suite_container() {
     let hosts = Hosts::new();
     let dir = hosts.f.home.join(".jcode");
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("mcp.json");
-    let alias = r#""mcpServers": { "foreign": {"command":"keep"} }"#;
     for (start, remaining) in [
         (r#"{"mcpServers":{}}"#, ""),
         (r#"{"servers":{}}"#, r#""servers":{},"#),
@@ -32,18 +39,72 @@ fn undo_jcode_keeps_a_reintroduced_alias_without_an_empty_suite_container() {
             r#""servers":{"other":{}},"#,
         ),
     ] {
-        fs::write(&file, start).unwrap();
-        jcode(&hosts, "achan", "--apply");
-        let installed = fs::read_to_string(&file).unwrap();
-        let prefix = installed.strip_suffix('}').unwrap();
-        fs::write(&file, format!("{prefix},{alias}}}")).unwrap();
-        jcode(&hosts, "achan", "--undo");
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            format!("{{{remaining}{alias}}}"),
-            "{start}"
-        );
+        for (tools, order) in ORDERS
+            .into_iter()
+            .map(|order| ("achan,ajob", order))
+            .chain([("achan", &["achan"][..])])
+        {
+            fs::write(&file, start).unwrap();
+            jcode(&hosts, tools, "--apply");
+            reintroduce_alias(&file);
+            for (index, undo) in order.iter().enumerate() {
+                jcode(&hosts, undo, "--undo");
+                let text = fs::read_to_string(&file).unwrap();
+                if index + 1 == order.len() {
+                    assert_eq!(
+                        text,
+                        format!("{{{remaining}{FOREIGN_ALIAS}}}"),
+                        "{start} {order:?}"
+                    );
+                } else {
+                    assert!(text.ends_with(&format!(",{FOREIGN_ALIAS}}}")), "{text}");
+                    let live: Value = serde_json::from_str(&text).unwrap();
+                    assert!(live["servers"].get(*undo).is_none());
+                    assert!(live["servers"][order[1]].is_object());
+                }
+            }
+        }
     }
+}
+
+#[test]
+fn undo_jcode_without_an_origin_name_preserves_the_legacy_result() {
+    check_jcode_compatibility(false, true);
+}
+
+#[test]
+fn undo_jcode_resumes_the_journalled_container_layout() {
+    check_jcode_compatibility(true, true);
+    check_jcode_compatibility(true, false);
+}
+
+fn check_jcode_compatibility(pending: bool, keep_empty: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let hosts = Hosts::new();
+    let dir = hosts.f.home.join(".jcode");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    jcode(&hosts, "achan", "--apply");
+    reintroduce_alias(&file);
+    let prefix = if keep_empty { r#""servers":{},"# } else { "" };
+    let expected = format!("{{{prefix}{FOREIGN_ALIAS}}}");
+    let path = hosts.entry_receipts().pop().unwrap();
+    let mut stored: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    if pending {
+        stored.pending = Some(receipt::Pending {
+            kind: receipt::Operation::Undo,
+            start: receipt::image_digest(&Image::new(fs::read(&file).unwrap(), 0o600)).unwrap(),
+            result: receipt::image_digest(&Image::new(&expected, 0o600)).unwrap(),
+        });
+    } else {
+        stored.origin.as_mut().unwrap().container_name = None;
+    }
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    jcode(&hosts, "achan", "--undo");
+    assert_eq!(fs::read_to_string(file).unwrap(), expected);
+    assert!(!path.exists());
 }
 
 #[test]

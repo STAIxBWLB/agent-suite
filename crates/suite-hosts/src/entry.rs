@@ -98,7 +98,9 @@ impl<'a> Codec<'a> {
         pending_result: Option<&str>,
     ) -> Result<Image> {
         match self {
-            Self::Json(codec) => codec.restore(before, after, current, owned_only, origin),
+            Self::Json(codec) => {
+                codec.restore(before, after, current, owned_only, origin, pending_result)
+            }
             Self::Toml(codec) => codec.restore(before, after, current, origin, pending_result),
         }
     }

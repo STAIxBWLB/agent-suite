@@ -1,13 +1,15 @@
-//! Named achan sync uses the configured workspace or the host's launch directory.
+//! Named sync of a tool with one workspace, which is the configured one or the
+//! host's launch directory.
 use super::{Action, Context, OWNER, Options, change_name, host_entry, suite_path_error};
 use std::path::PathBuf;
 use suite_catalog::{Result, manifest::Mcp};
 use suite_hosts::{
+    Refusal,
     entry::{Change, apply_entry, inspect_entry, plan_entry, read_entry_receipt},
     paths::{Environment, HostPaths},
-    receipt::Receipt,
+    receipt::{Receipt, Target},
 };
-use suite_supervisor::service::load_achan_workspace;
+use suite_supervisor::status::foreign_workspace_entry;
 
 #[derive(PartialEq)]
 enum Previous {
@@ -17,37 +19,20 @@ enum Previous {
 }
 
 pub(super) struct Registration {
+    id: String,
     launcher: PathBuf,
     mcp: Mcp,
     workspace: Option<String>,
 }
 
 impl Registration {
-    pub(super) fn load(context: &Context, mcp: &Mcp) -> Result<Self> {
-        let home = context.store.home();
-        let workspace = load_achan_workspace(home).map_err(|error| {
-            // The settings loader has already formatted the TOML error. Only
-            // the lines after the caret are safe to show with the location.
-            let message = error.to_string();
-            let Some((location, detail)) = message.split_once('\n') else {
-                return error;
-            };
-            let mut lines = detail.lines();
-            if !lines.any(|line| {
-                line.trim_start()
-                    .strip_prefix('|')
-                    .is_some_and(|marker| marker.trim_start().starts_with('^'))
-            }) {
-                return format!("{location}. Correct the file and retry.").into();
-            }
-            let cause = lines.collect::<Vec<_>>().join("\n").replace("\n;", ";");
-            format!("{location}: {cause}").into()
-        })?;
-        Ok(Self {
-            launcher: home.join("bin/achan"),
+    pub(super) fn new(context: &Context, id: &str, mcp: &Mcp, workspace: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            launcher: context.store.home().join("bin").join(id),
             mcp: mcp.clone(),
             workspace,
-        })
+        }
     }
 
     pub(super) fn sync(
@@ -59,7 +44,7 @@ impl Registration {
     ) -> Action {
         let mut action = match self.reconcile(paths, host, options, variables) {
             Ok(action) => action,
-            Err(error) => Action::new(host, "achan").refused(error.as_ref()),
+            Err(error) => Action::new(host, &self.id).refused(error.as_ref()),
         };
         if action.file.is_none() {
             action.file = paths
@@ -83,21 +68,8 @@ impl Registration {
         let Some(entry) = inspect_entry(&r.target, Some(&r.after))? else {
             return Ok(Previous::Foreign("the receipt lacks an installed entry"));
         };
-        let (program, args) = match entry["command"].as_array().and_then(|a| a.split_first()) {
-            Some((program, args)) => (program, args),
-            None => (
-                &entry["command"],
-                entry["args"].as_array().map_or(&[][..], Vec::as_slice),
-            ),
-        };
-        if program.as_str().map(std::path::Path::new) != Some(self.launcher.as_path()) {
-            return Ok(Previous::Foreign("the recorded launcher differs"));
-        }
-        Ok(match args {
-            [mcp] if mcp == "mcp" => Previous::Owned,
-            [mcp, flag, _] if mcp == "mcp" && flag == "--workspace" => Previous::Owned,
-            _ => Previous::Foreign("the recorded launcher arguments differ"),
-        })
+        Ok(foreign_workspace_entry(&self.launcher, &self.id, &entry)
+            .map_or(Previous::Owned, Previous::Foreign))
     }
 
     fn reconcile(
@@ -115,7 +87,7 @@ impl Registration {
         let receipt = read_entry_receipt(paths, host, server, directory)?;
         let previous = self.previous(receipt.as_ref())?;
         let blocked = |reason: &str| {
-            Action::new(host, "achan").skipped(
+            Action::new(host, &self.id).skipped(
                 "existing-mcp-entry",
                 format!(
                     "Suite preserved the existing {server} MCP entry because {reason}. Review the entry in the host configuration before retrying."
@@ -136,12 +108,37 @@ impl Registration {
             &self.mcp,
             options.workspace.as_deref(),
         );
-        let plan = plan_entry(paths, host, server, Some(entry), Some(OWNER))?;
+        let plan = match plan_entry(paths, host, server, Some(entry), Some(OWNER)) {
+            Ok(plan) => plan,
+            // An inline table cannot be edited, but it can hold an entry that
+            // Suite would leave alone anyway.
+            Err(error)
+                if previous == Previous::Absent
+                    && error
+                        .downcast_ref::<Refusal>()
+                        .is_some_and(|refusal| refusal.code == "invalid-configuration") =>
+            {
+                let file = paths.paths.get(host).and_then(|files| files.first());
+                let existing = file.is_some_and(|file| {
+                    let target = Target {
+                        host: host.into(),
+                        file: file.clone(),
+                        name: server.clone(),
+                    };
+                    matches!(inspect_entry(&target, None), Ok(Some(_)))
+                });
+                if existing {
+                    return Ok(blocked("there is no Suite receipt"));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if previous == Previous::Absent && plan.change != Change::Add {
             // Never adopt an existing entry, even if it already matches.
             return Ok(blocked("there is no Suite receipt"));
         }
-        let mut action = Action::new(host, "achan");
+        let mut action = Action::new(host, &self.id);
         action.change = change_name(if options.apply {
             apply_entry(&plan, directory, variables)?.change
         } else {

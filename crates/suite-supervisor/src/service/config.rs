@@ -1,6 +1,7 @@
 //! Read-only Suite settings and declared services in `<suite home>/config.toml`.
 
-use serde::{Deserialize, Serialize};
+use super::workspace::{WORKSPACE_TOOLS, workspace_text};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -12,24 +13,13 @@ use suite_catalog::{Result, catalog::Catalog};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawConfig {
+struct RawConfig {
     version: Option<u32>,
     #[serde(default)]
     services: Vec<RawService>,
-    #[serde(default)]
-    tools: Tools,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tools {
-    achan: Option<Achan>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Achan {
-    workspace: Option<toml::Value>,
+    /// Read by `workspace_text`.
+    #[serde(rename = "tools")]
+    _tools: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +50,30 @@ pub(super) fn config_error(
     format!("{}: {detail}; correct the file and retry", file.display()).into()
 }
 
+/// The location, key and cause of a TOML error. Its own text also quotes the
+/// source line, and a type error quotes the value, either of which can be private.
+pub(super) fn toml_error(text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    let cause = match message.rsplit_once(", expected ") {
+        Some((found, expected)) if found.starts_with("invalid ") && found.contains(": ") => {
+            let kind = found.split(": ").next().unwrap_or(found);
+            format!("{kind}, expected {expected}")
+        }
+        _ => message.to_owned(),
+    };
+    match error.span() {
+        Some(span) => located(text, span.start, &cause),
+        None => format!("TOML parse error: {cause}"),
+    }
+}
+
+pub(super) fn located(text: &str, offset: usize, cause: &str) -> String {
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    format!("TOML parse error at line {line}, column {column}: {cause}")
+}
+
 pub(super) fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
@@ -76,22 +90,7 @@ pub fn load_config(suite_home: &Path, catalog: &Catalog) -> Result<Vec<Service>>
     parse_config(&file, &read_config(&file)?, suite_home, catalog)
 }
 
-pub fn load_achan_workspace(suite_home: &Path) -> Result<Option<String>> {
-    let file = suite_home.join("config.toml");
-    let (_, workspace) = settings(&file, &read_config(&file)?)?;
-    // A moved or unmounted achan workspace must not disable unrelated services.
-    if let Some(dir) = workspace.as_deref().map(Path::new)
-        && (!dir.is_absolute() || !dir.is_dir())
-    {
-        return Err(config_error(
-            &file,
-            "tools.achan.workspace must be an absolute path to an existing directory",
-        ));
-    }
-    Ok(workspace)
-}
-
-fn read_config(file: &Path) -> Result<String> {
+pub(super) fn read_config(file: &Path) -> Result<String> {
     // A non-blocking open, then a file-type check on the descriptor, so a
     // FIFO at the path cannot stall the read.
     let opened = fs::OpenOptions::new()
@@ -114,8 +113,9 @@ fn read_config(file: &Path) -> Result<String> {
     .map_err(|error| config_error(file, error))
 }
 
-fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<String>)> {
-    let raw: RawConfig = toml::from_str(text).map_err(|error| config_error(file, error))?;
+pub(super) fn settings(file: &Path, text: &str) -> Result<Vec<RawService>> {
+    let raw: RawConfig =
+        toml::from_str(text).map_err(|error| config_error(file, toml_error(text, &error)))?;
     match raw.version {
         Some(1) => {}
         None if raw.services.is_empty() => {}
@@ -127,14 +127,7 @@ fn settings(file: &Path, text: &str) -> Result<(Vec<RawService>, Option<String>)
             ));
         }
     }
-    let workspace = match raw.tools.achan.and_then(|a| a.workspace) {
-        None => None,
-        Some(toml::Value::String(dir)) => Some(dir),
-        Some(_) => {
-            return Err(config_error(file, "tools.achan.workspace must be a string"));
-        }
-    };
-    Ok((raw.services, workspace))
+    Ok(raw.services)
 }
 
 pub(super) fn parse_config(
@@ -143,7 +136,10 @@ pub(super) fn parse_config(
     suite_home: &Path,
     catalog: &Catalog,
 ) -> Result<Vec<Service>> {
-    let (declared, _) = settings(file, text)?;
+    let declared = settings(file, text)?;
+    for id in WORKSPACE_TOOLS {
+        workspace_text(file, text, id)?;
+    }
     let mut names = BTreeSet::new();
     let mut addresses = BTreeSet::new();
     let mut services = Vec::new();
@@ -265,10 +261,10 @@ pub(super) fn parse_config(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn catalog() -> Catalog {
+    pub(in crate::service) fn catalog() -> Catalog {
         Catalog::parse(
             r#"version = 1
 [[tools]]
@@ -286,7 +282,7 @@ binaries = ["asuite"]
         .unwrap()
     }
 
-    fn parse(text: &str) -> Result<Vec<Service>> {
+    pub(in crate::service) fn parse(text: &str) -> Result<Vec<Service>> {
         parse_config(
             Path::new("/s/config.toml"),
             text,
@@ -296,29 +292,23 @@ binaries = ["asuite"]
     }
 
     #[test]
-    fn achan_workspace_coexists_with_services() {
-        let home = tempfile::tempdir().unwrap();
-        let file = home.path().join("config.toml");
-        let workspace = home.path().to_str().unwrap();
-        let services = "version = 1\n[[services]]\nname = \"console\"\ntool = \"acon\"\n";
-        fs::write(&file, services).unwrap();
-        let original = load_config(home.path(), &catalog()).unwrap();
-        assert!(load_achan_workspace(home.path()).unwrap().is_none());
-        let combined = format!("{services}[tools.achan]\nworkspace = {workspace:?}\n");
-        fs::write(&file, &combined).unwrap();
-        assert_eq!(
-            load_achan_workspace(home.path()).unwrap().as_deref(),
-            Some(workspace)
-        );
-        let updated = load_config(home.path(), &catalog()).unwrap();
-        assert_eq!(serde_json::json!(updated), serde_json::json!(original));
-        assert_eq!(fs::read_to_string(&file).unwrap(), combined);
-        for invalid in [
-            "[tools.achan]\nworkspace = 1",
-            "[tools.achan]\nworkdir = 1",
-            "[tools.other]",
+    fn toml_errors_name_the_place_and_not_the_value() {
+        for (text, expected) in [
+            (
+                "version = 1\n[tools.ajob]\nworkdir = \"private\"",
+                "at line 3, column 1: unknown field `workdir`, expected `workspace`",
+            ),
+            (
+                "version = \"private, expected private\"",
+                "at line 1, column 11: invalid type, expected u32",
+            ),
+            ("[tools.ajob]\nworkspace = \"private", "at line 2, column "),
         ] {
-            assert!(parse(invalid).is_err(), "{invalid}");
+            let error = parse(text).unwrap_err().to_string();
+            assert!(
+                error.contains(expected) && !error.contains("private"),
+                "{error}"
+            );
         }
     }
 

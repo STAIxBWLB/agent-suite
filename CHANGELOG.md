@@ -4,6 +4,9 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Raise the opt-in ajob minimum to 0.4.0. Run `asuite sync --tools ajob` to preview its read-only MCP server. Set `workspace` in the `[tools.ajob]` table of `<suite home>/config.toml` to name the job workspace, a directory you can read and search; without it the server uses the directory the host starts it in. Default sync skips ajob. If Suite 0.1.45 registered ajob, run `asuite sync --tools ajob --apply` to replace that entry. Undo the registration before rolling back to ajob 0.1.0-0.3.0, in each Antigravity project too. Remove the `[tools.ajob]` table before rolling back Suite, because an older asuite refuses it.
+- Report a TOML syntax or type error in `<suite home>/config.toml` by line, column and cause, without quoting the source line or the value.
+
 ## 0.1.45
 
 - Raise the opt-in abot minimum to 0.2.0. Run `asuite sync --tools abot` to preview its read-only MCP server. Default sync skips abot.

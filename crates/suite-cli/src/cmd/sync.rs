@@ -18,16 +18,19 @@ use suite_hosts::{
     },
     skills,
 };
-use suite_supervisor::status::{host_entry, mcp_binary};
+use suite_supervisor::{
+    service::load_workspace,
+    status::{host_entry, mcp_binary},
+};
 
-#[path = "sync_achan.rs"]
-mod achan;
 #[path = "sync_hooks.rs"]
 mod hooks;
 #[path = "sync_launchers.rs"]
 mod launchers;
 #[path = "sync_undo.rs"]
 mod undo;
+#[path = "sync_workspace.rs"]
+mod workspace;
 
 const OWNER: &str = "asuite";
 
@@ -209,7 +212,7 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         tools.retain(|id| !suite_shim::launch::TOOLS.contains(id));
     }
     let mut alean_block = false;
-    let mut channels = None;
+    let mut registrations = Vec::new();
     let mut placements = BTreeMap::new();
     let mut undo_servers = BTreeMap::new();
     for &id in &tools {
@@ -224,6 +227,14 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
         {
             undo_servers.insert(id, server);
         }
+        let named_workspace = !options.undo && options.tools != "all" && tool.uses_workspace();
+        // Check the setting of every named tool, also for a release without a
+        // server, before the first host write.
+        let workspace = if named_workspace {
+            load_workspace(context.store.home(), id)?
+        } else {
+            None
+        };
         let manifest = context.store.read_receipt(id, version)?.manifest;
         if id == "alean" {
             alean_block = manifest
@@ -231,9 +242,9 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 .is_some_and(|m| m.instruction_block.is_some());
         }
         if let Some(mcp) = tool.mcp_for(manifest.as_ref()) {
-            if !options.undo && tool.uses_achan_workspace() {
-                if options.tools != "all" {
-                    channels = Some(achan::Registration::load(context, mcp)?);
+            if !options.undo && tool.uses_workspace() {
+                if named_workspace {
+                    registrations.push(workspace::Registration::new(context, id, mcp, workspace));
                 }
                 continue;
             }
@@ -545,8 +556,8 @@ pub(super) fn run(context: &Context, mut options: Options) -> Result<()> {
                 actions.push(action);
             }
         }
-        if let Some(channels) = &channels {
-            actions.push(channels.sync(&paths, host, &options, &variables));
+        for registration in &registrations {
+            actions.push(registration.sync(&paths, host, &options, &variables));
         }
         for &(&id, (executable, mcp, use_shim)) in &ordered_placements {
             if options.undo {

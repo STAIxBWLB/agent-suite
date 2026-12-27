@@ -7,8 +7,6 @@ use std::{
 
 /// The part of a module's path that makes the console refuse the module, because
 /// others own it or can write to it.
-// ponytail: the console also checks the rest of the package. The modes that
-// Suite installs with are #279; walk the package then, if it is still needed.
 pub fn refused_module_path(module: &Path) -> Result<Option<PathBuf>> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let user = unsafe { libc::getuid() };

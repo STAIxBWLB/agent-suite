@@ -1,6 +1,6 @@
 use super::*;
 
-fn fixture_catalog() -> crate::catalog::Catalog {
+pub(super) fn fixture_catalog() -> crate::catalog::Catalog {
     crate::catalog::Catalog::parse(
         r#"version = 1
 [[tools]]
@@ -179,7 +179,16 @@ fn a_staged_link_never_changes_an_outside_file() {
             fs::symlink_metadata(&outside).unwrap().mode() & 0o777,
             0o666
         );
-        assert!(result.is_err(), "installed a link to an outside file");
+        let error = result
+            .err()
+            .expect("installed a link to an outside file")
+            .to_string();
+        if hard {
+            assert!(
+                error.contains("/link") && error.contains("independent copy"),
+                "{error}"
+            );
+        }
         assert!(!store.version_dir(&tool.id, &version).exists());
     }
 }

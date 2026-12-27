@@ -15,6 +15,8 @@ mod list;
 mod mcp_shim;
 #[path = "cmd/ps.rs"]
 mod ps;
+#[path = "cmd/repair.rs"]
+mod repair;
 #[path = "cmd/secrets.rs"]
 mod secrets;
 #[path = "cmd/service.rs"]
@@ -106,6 +108,14 @@ enum Command {
     },
     /// Remove inactive versions after checking running processes.
     Gc(gc::Options),
+    /// Remove group and other write access from verified copies of installed versions offline.
+    Repair {
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Emit machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview, apply, or undo host integration.
     Sync(sync::Options),
     /// Print instruction blocks shipped by active tools.
@@ -250,13 +260,13 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         env::var_os("HOME")
             .ok_or("HOME is not set. Set HOME to your absolute home directory and retry.")?,
     );
-    if matches!(&command, Command::Gc(_)) {
+    if matches!(&command, Command::Gc(_) | Command::Repair { .. }) {
         if home.to_str().is_none() || !home.is_absolute() || !home.is_dir() {
-            return Err("HOME must be an existing absolute UTF-8 directory. Set HOME to your home directory and retry gc.".into());
+            return Err("HOME must be an existing absolute UTF-8 directory. Set HOME to your home directory and retry.".into());
         }
         if env::var_os("AGENTHUB_HOME").is_some_and(|value| value.to_str().is_none()) {
             return Err(
-                "AGENTHUB_HOME is not valid UTF-8. Set it to an absolute UTF-8 path and retry gc."
+                "AGENTHUB_HOME is not valid UTF-8. Set it to an absolute UTF-8 path and retry."
                     .into(),
             );
         }
@@ -310,6 +320,7 @@ pub fn run(executable: PathBuf, launcher_home: Option<PathBuf>) -> Result<()> {
         Command::Rollback { id, options } => rollback(&context, &id, options),
         Command::List { json, local } => list::run(&context, json, local),
         Command::Gc(options) => gc::run(&context, options),
+        Command::Repair { id, json } => repair::run(&context, &id, json),
         Command::Sync(options) => sync::run(&context, options),
         Command::Blocks { json } => blocks::run(&context, json),
         Command::McpShim { tool } => mcp_shim::run(&context.store, &context.catalog, &tool, None),

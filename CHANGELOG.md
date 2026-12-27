@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- In Jcode, if Suite created the server container and you renamed it, `asuite sync --undo` keeps your name while other entries remain.
+
 ## 0.1.48
 
 - When you edit a registered MCP entry to match the new settings, `asuite sync --apply` updates its receipt without rewriting the host file. For a tool that default sync skips, such as ajob or achan, name it with `--tools`. `asuite doctor` clears the drift warning, and undo keeps edits to other settings.

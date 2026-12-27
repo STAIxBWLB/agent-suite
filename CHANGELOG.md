@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.50
+
 - Default `asuite sync` now leaves opt-in tools' skill links alone. Use `asuite sync --tools achan --hosts <host> --apply` to link the four bundled skills and register six read-only MCP tools on a selected host. Without an explicit version, achan installs and updates now require 0.1.5 or later. Undo the sync before rolling back to a release without skills.
 
 ## 0.1.49

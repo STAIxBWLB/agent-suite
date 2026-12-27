@@ -1,7 +1,8 @@
 //! Find other entry receipts for a resolved host file, including other hosts.
+use super::inspect_entry;
 use crate::{
     Result, fs_safe,
-    receipt::{self, RECEIPT_LIMIT, Target},
+    receipt::{self, Image, RECEIPT_LIMIT, Receipt, Target},
     refuse,
 };
 use std::{
@@ -22,7 +23,32 @@ pub(super) struct Candidate {
     pub pending: bool,
 }
 
+impl Candidate {
+    /// Discovery alone does not prove ownership. A replaced file or a
+    /// legacy path may have left a valid receipt for an entry no longer here.
+    pub fn live(&self, current: &Image) -> Option<Receipt> {
+        if !receipt::valid_name(&self.target.name) {
+            return None;
+        }
+        let stored = receipt::read_receipt(&self.path, &self.target).ok()?.1?;
+        let live = inspect_entry(&self.target, Some(current)).ok()??;
+        (stored.owner.as_deref() == Some("asuite")
+            && Some(live) == inspect_entry(&self.target, Some(&stored.after)).ok()?)
+        .then_some(stored)
+    }
+}
+
 pub(super) fn others(
+    target: &Target,
+    legacy_paths: &[PathBuf],
+    directory: &Path,
+) -> Result<Vec<Candidate>> {
+    let mut entries = for_file(target, legacy_paths, directory)?;
+    entries.retain(|entry| entry.target.name != target.name);
+    Ok(entries)
+}
+
+pub(super) fn for_file(
     target: &Target,
     legacy_paths: &[PathBuf],
     directory: &Path,
@@ -72,7 +98,7 @@ pub(super) fn others(
             }
             continue;
         };
-        if found.name == target.name || path != receipt::receipt_path(directory, &found)? {
+        if path != receipt::receipt_path(directory, &found)? {
             continue;
         }
         // Match find_receipt's current-before-legacy order. The path encodes

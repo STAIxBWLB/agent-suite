@@ -16,6 +16,7 @@ mod owned;
 mod pending;
 mod preview;
 mod scan;
+mod shared;
 use owned::restore_owned;
 pub use pending::{Launcher, recorded_launcher, shell_quote};
 pub use preview::Preview;
@@ -331,7 +332,9 @@ pub fn read_entry_receipt(
 ) -> Result<Option<Receipt>> {
     let target = target(paths, host, name)?;
     let legacy_paths = paths.legacy_paths.get(host).map_or(&[][..], Vec::as_slice);
-    Ok(find_receipt(directory, &target, legacy_paths)?.2)
+    Ok(find_receipt(directory, &target, legacy_paths)
+        .map_err(|error| shared::collision(error, &target, directory, legacy_paths))?
+        .2)
 }
 
 /// Look up the current target first, then its legacy paths in sync order.
@@ -393,7 +396,14 @@ pub fn apply_entry(plan: &Plan, directory: &Path, environment: &Environment) -> 
         )?;
         let current = fs_safe::read_image(&target.file, CONFIG_LIMIT)?;
         let (after, change) = plan_images(target, &current, plan.entry.as_ref())?;
-        let (path, image, step) = preview::prepare(plan, directory, &current, after, change, &[])?;
+        let (path, image, step) = preview::prepare(
+            plan,
+            directory,
+            &current,
+            after,
+            change,
+            &Preview::default(),
+        )?;
         let (previous, mut completed) = match step {
             Step::Unchanged => return Ok(outcome(target, path, change, None)),
             Step::Resume {

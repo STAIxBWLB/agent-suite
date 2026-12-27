@@ -3,7 +3,7 @@
 use super::{
     Change, Plan, Recovery, assert_suite_owner, find_receipt, host_guard, legacy_baseline, origin,
     owned::{refresh_owned, restore_owned, resume},
-    pending, plan_images, target,
+    pending, plan_images, shared, target,
 };
 use crate::{
     Result, fs_safe,
@@ -21,6 +21,7 @@ use std::{
 pub struct Preview {
     files: BTreeMap<PathBuf, Image>,
     settled: Vec<Target>,
+    registrations: Vec<shared::Registration>,
 }
 
 impl Preview {
@@ -48,7 +49,10 @@ impl Preview {
         if serde_json::to_vec(&entry)?.len() > CONFIG_LIMIT {
             return Err(refuse("size-limit", &target.file, "entry exceeds 8 MiB"));
         }
-        assert_suite_owner(&target, paths.suite_receipts.as_deref(), owner)?;
+        if let Some(directory) = paths.suite_receipts.as_deref() {
+            assert_suite_owner(&target, Some(directory), owner)
+                .map_err(|error| shared::collision(error, &target, directory, &[]))?;
+        }
         host_guard(
             &target,
             entry.as_ref(),
@@ -63,6 +67,9 @@ impl Preview {
             None => fs_safe::read_image(&target.file, CONFIG_LIMIT)?,
         };
         let (after, change) = plan_images(&target, &before, entry.as_ref())?;
+        if change != Change::Unchanged {
+            shared::check_name(&target, &self.registrations)?;
+        }
         let intent = receipt::digest(&(&target.host, &target.file, &target.name, &entry))?;
         Ok(Plan {
             target,
@@ -87,17 +94,21 @@ impl Preview {
             &plan.before,
             plan.after.clone(),
             plan.change,
-            &self.settled,
+            self,
         )?;
-        let image = match step {
+        let receipt = match step {
             Step::Unchanged => return Ok(plan.change),
             Step::Resume { stored, .. } => {
-                self.settled.push(stored.target);
-                stored.after
+                self.settled.push(stored.target.clone());
+                stored
             }
-            Step::Register { completed, .. } => completed.after,
+            Step::Register { completed, .. } => completed,
         };
-        self.files.insert(plan.target.file, image);
+        if receipt.owner.as_deref() == Some("asuite") && plan.entry.is_some() {
+            self.registrations
+                .push(shared::Registration::new(&plan.target, &receipt));
+        }
+        self.files.insert(plan.target.file, receipt.after);
         Ok(plan.change)
     }
 }
@@ -122,16 +133,34 @@ pub(super) fn prepare(
     current: &Image,
     after: Image,
     change: Change,
-    settled: &[Target],
+    preview: &Preview,
 ) -> Result<(PathBuf, Image, Step)> {
     let target = &plan.target;
-    let (path, image, previous) = find_receipt(directory, target, &plan.legacy_paths)?;
-    pending::check_apply(plan, directory, current, change, previous.as_ref(), settled)?;
+    let (path, image, previous) = find_receipt(directory, target, &plan.legacy_paths)
+        .map_err(|error| shared::collision(error, target, directory, &plan.legacy_paths))?;
+    let others = pending::check_apply(
+        plan,
+        directory,
+        current,
+        change,
+        previous.as_ref(),
+        &preview.settled,
+    )?;
     let mut refreshed = None;
     let previous = match previous {
         Some(mut stored) => {
             if let Some(pending) = stored.pending.take() {
                 let (backup, done) = resume(plan, &path, &stored, &pending, current, &after)?;
+                if !done {
+                    shared::check(
+                        target,
+                        current,
+                        &stored.after,
+                        &others,
+                        &preview.registrations,
+                        Some(&stored),
+                    )?;
+                }
                 return Ok((
                     path,
                     image,
@@ -189,6 +218,14 @@ pub(super) fn prepare(
     } else {
         current.clone()
     };
+    shared::check(
+        target,
+        current,
+        &after,
+        &others,
+        &preview.registrations,
+        None,
+    )?;
     let origin = origin::first(plan, directory, previous.as_ref(), &baseline)?;
     let completed = Receipt {
         version: 1,

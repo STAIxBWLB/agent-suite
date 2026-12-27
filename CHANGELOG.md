@@ -4,6 +4,7 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- When Jcode shares `mcp.json` with Kimi or Pi, `asuite sync` now refuses registrations that would hide another host's Suite entry. Preview and apply both explain how to separate the host homes or undo the conflicting registration.
 - In Jcode, if Suite created the server container and you renamed it, `asuite sync --undo` keeps your name while other entries remain.
 
 ## 0.1.48

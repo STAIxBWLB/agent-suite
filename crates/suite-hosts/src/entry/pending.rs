@@ -105,27 +105,21 @@ pub(super) fn check_apply(
     change: Change,
     own: Option<&Receipt>,
     settled: &[Target],
-) -> Result<()> {
+) -> Result<Vec<scan::Candidate>> {
     // Completing an already published result only retires the journal.
     // At the start the recorded result may differ from a fresh plan.
     if let Some(pending) = own.and_then(|stored| stored.pending.as_ref()) {
         if receipt::image_digest(current)? == pending.result {
-            return Ok(());
+            return Ok(Vec::new());
         }
     } else if change == Change::Unchanged {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    if let Some(hold) = blocker(
-        &plan.target,
-        &plan.legacy_paths,
-        directory,
-        current,
-        own,
-        settled,
-    )? {
+    let candidates = scan::others(&plan.target, &plan.legacy_paths, directory)?;
+    if let Some(hold) = blocker(&plan.target, &candidates, current, own, settled)? {
         return Err(refuse("pending-operation", &plan.target.file, hold.reason));
     }
-    Ok(())
+    Ok(candidates)
 }
 
 struct Hold {
@@ -136,13 +130,11 @@ struct Hold {
 
 fn blocker(
     target: &Target,
-    legacy: &[PathBuf],
-    directory: &Path,
+    candidates: &[scan::Candidate],
     current: &Image,
     own: Option<&Receipt>,
     settled: &[Target],
 ) -> Result<Option<Hold>> {
-    let candidates = scan::others(target, legacy, directory)?;
     let mut pending = candidates
         .iter()
         .filter(|c| c.pending && !settled.contains(&c.target))
@@ -208,7 +200,8 @@ pub(super) fn prepare_undo(
     image: &mut Image,
     existing: &mut Option<Receipt>,
 ) -> Result<Option<(&'static str, String)>> {
-    let hold = blocker(target, legacy, directory, current, existing.as_ref(), &[])?;
+    let candidates = scan::others(target, legacy, directory)?;
+    let hold = blocker(target, &candidates, current, existing.as_ref(), &[])?;
     let allow_write = || match &hold {
         Some(hold) => Err(refuse("pending-operation", &target.file, &hold.reason)),
         None => Ok(()),

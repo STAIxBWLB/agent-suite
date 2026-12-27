@@ -3,6 +3,7 @@ use suite_catalog::store::file_digest;
 
 #[path = "offline_release/lifecycle.rs"]
 pub(super) mod lifecycle;
+mod private_installs;
 
 const TOOLS: [&str; 4] = ["ajob", "achan", "atask", "abot"];
 

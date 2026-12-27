@@ -30,7 +30,7 @@ fn stage_plugin(f: &Fixture, version: &str) {
 }
 
 /// Returns the warnings of the install about the console.
-fn stage_plugin_with(f: &Fixture, version: &str, console_mode: u32) -> Value {
+fn stage_plugin_with(f: &Fixture, version: &str, version_mode: u32) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     manifest["version"] = json!(version);
     manifest["console_plugin"] = json!({"path": "console/plugin.ts", "api": 1});
@@ -38,21 +38,11 @@ fn stage_plugin_with(f: &Fixture, version: &str, console_mode: u32) -> Value {
     f.stage_with("ajob", version, &body, Some(manifest), |root| {
         fs::create_dir(root.join("console")).unwrap();
         fs::write(root.join("console/plugin.ts"), "export default {}\n").unwrap();
-        // Whatever the umask of the test run. The modes are in the digest.
-        let mode = |path: &Path, mode| {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        };
-        mode(&root.join("console/plugin.ts"), 0o644);
-        mode(&root.join("console"), console_mode);
-        // The staging directory becomes the version directory.
-        for path in [
-            root,
-            root.parent().unwrap(),
-            root.parent().unwrap().parent().unwrap(),
-        ] {
-            mode(path, 0o755);
-        }
     });
+    // New staging strips other write bits. Simulate a previously installed
+    // version with an unsafe ancestor. The root mode is outside the digest.
+    let root = f.store.package_dir("ajob").join(version);
+    fs::set_permissions(&root, fs::Permissions::from_mode(version_mode)).unwrap();
     f.checked(&["install", "ajob", "--version", version, "--json"])["console_warnings"].clone()
 }
 
@@ -397,7 +387,7 @@ fn an_unsafe_module_of_an_update_is_reported_before_an_apply() {
     let warnings = stage_plugin_with(&f, "0.6.0", 0o775);
     // The refresh of the install kept the previous registration.
     assert_eq!(home_snapshot(&console(&f)), registered);
-    let part = f.store.package_dir("ajob").join("0.6.0/console");
+    let part = f.store.package_dir("ajob").join("0.6.0");
     let warning = warnings[0].as_str().unwrap();
     assert!(warning.contains(part.canonicalize().unwrap().to_str().unwrap()));
     assert!(!warning.contains("asuite sync"), "{warning}");

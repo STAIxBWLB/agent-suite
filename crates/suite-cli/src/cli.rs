@@ -108,7 +108,7 @@ enum Command {
     },
     /// Remove inactive versions after checking running processes.
     Gc(gc::Options),
-    /// Remove group and other write access from verified copies of installed versions offline.
+    /// Repair unsafe package ownership and write permissions offline.
     Repair {
         #[arg(value_name = "ID")]
         id: String,

@@ -88,14 +88,15 @@ fn require_owner(path: &Path, owner: u32) -> Result<()> {
     Ok(())
 }
 
+fn loose_entry(owner: u32, mode: u32, symlink: bool) -> bool {
+    ![invoking_uid(), 0].contains(&owner) || (!symlink && mode & 0o022 != 0)
+}
+
 /// Include the version root and receipt, even though neither mode is hashed.
-/// A link has no independent write permission. Its target is checked at its own path.
+/// Only the link owner matters here. The target is checked at its own path.
 pub fn first_loose_path(path: &Path) -> io::Result<Option<PathBuf>> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.is_symlink() {
-        return Ok(None);
-    }
-    if meta.mode() & 0o022 != 0 {
+    if loose_entry(meta.uid(), meta.mode(), meta.is_symlink()) {
         return Ok(Some(path.to_owned()));
     }
     if meta.is_dir() {
@@ -158,6 +159,21 @@ fn tighten(fd: &OwnedFd, path: &Path) -> Result<()> {
         fchmod(fd, Mode::from_raw_mode(stat.st_mode & !0o022))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn package_entries_check_ownership_even_for_symlinks() {
+    let user = invoking_uid();
+    let other = if user == 1 { 2 } else { 1 };
+    for owner in [user, 0] {
+        assert!(!loose_entry(owner, 0o644, false));
+        assert!(loose_entry(owner, 0o664, false));
+        assert!(!loose_entry(owner, 0o777, true));
+    }
+    assert!(loose_entry(other, 0o644, false));
+    assert!(loose_entry(other, 0o755, false));
+    assert!(loose_entry(other, 0o777, true));
 }
 
 #[cfg(test)]

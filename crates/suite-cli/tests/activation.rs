@@ -26,6 +26,8 @@ mod pending_hold;
 mod preview_parity;
 #[path = "activation/receipt_refresh.rs"]
 mod receipt_refresh;
+#[path = "activation/shared_container.rs"]
+mod shared_container;
 #[path = "activation/undo_origin.rs"]
 mod undo_origin;
 #[path = "activation/workspace_advice.rs"]

@@ -92,7 +92,7 @@ fn of_image(target: &Target, image: &Image, names: &[&str]) -> Result<(usize, Or
     })
 }
 
-fn same_container(left: &Target, right: &Target) -> bool {
+pub(super) fn same_container(left: &Target, right: &Target) -> bool {
     left.host == right.host
         || matches!(
             (&TABLE.hosts[&left.host].format, TABLE.hosts.get(&right.host).map(|host| &host.format)),
@@ -107,16 +107,7 @@ fn same_container(left: &Target, right: &Target) -> bool {
 fn other_receipts(plan: &Plan, directory: &Path, baseline: &Image) -> Result<Vec<Receipt>> {
     Ok(scan::others(&plan.target, &plan.legacy_paths, directory)?
         .into_iter()
-        .filter_map(|candidate| {
-            let scan::Candidate { path, target, .. } = candidate;
-            if !same_container(&plan.target, &target) || !receipt::valid_name(&target.name) {
-                return None;
-            }
-            let receipt = receipt::read_receipt(&path, &target).ok()?.1?;
-            let codec = Codec::new(&target, false);
-            let live = codec.read(baseline).ok()??;
-            let here = Some(live) == codec.read(&receipt.after).ok()?;
-            (here && receipt.owner.as_deref() == Some("asuite")).then_some(receipt)
-        })
+        .filter(|candidate| same_container(&plan.target, &candidate.target))
+        .filter_map(|candidate| candidate.live(baseline))
         .collect())
 }

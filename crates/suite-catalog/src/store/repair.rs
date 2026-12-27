@@ -4,7 +4,8 @@ use crate::{
     activate,
     process::{self, Inspection, VersionRoot},
 };
-use std::{ffi::CString, os::unix::fs::symlink};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use std::os::unix::fs::symlink;
 
 #[derive(Debug, Serialize)]
 pub struct RepairOutcome {
@@ -203,31 +204,9 @@ fn copy_tree(source: &Path, target: &Path, top: bool) -> io::Result<()> {
 }
 
 fn exchange(staged: &Path, installed: &Path) -> io::Result<()> {
-    let a = CString::new(staged.as_os_str().as_bytes())?;
-    let b = CString::new(installed.as_os_str().as_bytes())?;
-    // SAFETY: both strings are NUL-terminated and live through the syscall.
-    // There is deliberately no fallback that could leave a pointer dangling.
-    let result = unsafe {
-        #[cfg(target_os = "macos")]
-        {
-            libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                a.as_ptr(),
-                libc::AT_FDCWD,
-                b.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        }
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    // Linux releases target glibc 2.17, before its renameat2 wrapper.
+    // Keep EXCHANGE mandatory so neither pointer can dangle during repair.
+    renameat_with(CWD, staged, CWD, installed, RenameFlags::EXCHANGE).map_err(Into::into)
 }
 
 #[cfg(test)]

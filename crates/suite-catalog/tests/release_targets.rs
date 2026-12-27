@@ -70,7 +70,7 @@ fn bundled_achan_matches_the_published_manifest() {
     let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
     let tool = catalog.get("achan").unwrap();
     let manifest = suite_catalog::manifest::Manifest::parse(include_bytes!(
-        "../../../contracts/agent-channels-v0.1.1/manifest.json"
+        "../../../contracts/agent-channels-v0.1.5/manifest.json"
     ))
     .unwrap();
     assert_eq!(tool.kind, Kind::Release);
@@ -79,6 +79,15 @@ fn bundled_achan_matches_the_published_manifest() {
     assert!(!tool.include_in_all && !tool.uses_mcp_shim());
     assert!(tool.skills.is_empty() && tool.instruction_block.is_none());
     assert_eq!(manifest.name.as_deref(), Some(tool.id.as_str()));
+    let tools = &manifest.mcp.as_ref().unwrap().tools;
+    assert_eq!(tools.len(), 6);
+    assert!(tools.iter().all(|entry| matches!(
+        entry,
+        suite_catalog::manifest::McpTool::Detail {
+            read_only: Some(true),
+            ..
+        }
+    )));
     assert_eq!(tool.pin.as_ref(), Some(&manifest.version));
     assert_eq!(serde_json::json!(tool.mcp), serde_json::json!(manifest.mcp));
     assert_eq!(

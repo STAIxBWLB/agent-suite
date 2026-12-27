@@ -24,13 +24,13 @@ impl BinaryRelease {
     // The published pin and a synthetic candidate for rejection tests.
     fn versions(&self) -> (&'static str, &'static str) {
         match self.id {
-            "achan" => ("0.1.1", "0.1.2"),
+            "achan" => (achan::VERSION, "0.1.6"),
             "abot" | "atask" => ("0.2.0", "0.2.1"),
             _ => ("0.4.0", "0.4.1"),
         }
     }
 
-    fn fixture(&self) -> Fixture {
+    pub(super) fn fixture(&self) -> Fixture {
         let f = Fixture::new("");
         fs::remove_file(f.store.home().join("catalog.toml")).unwrap();
         let stubs = f.home.parent().unwrap().join("registry-bin");
@@ -117,8 +117,10 @@ esac
         }
         // A successful manifest probe must not fall back to --help.
         let calls = if self.id == "atask"
-            || matches!((self.id, version), ("achan", "0.1.1") | ("ajob", "0.4.0"))
-        {
+            || matches!(
+                (self.id, version),
+                ("achan", "0.1.1" | achan::VERSION) | ("ajob", "0.4.0")
+            ) {
             &PROBE[..1]
         } else {
             PROBE
@@ -126,10 +128,11 @@ esac
         assert_calls(f, calls);
     }
 
-    fn archive(&self, f: &Fixture, version: &str, files: &[&str]) {
+    pub(super) fn archive(&self, f: &Fixture, version: &str, files: &[&str]) {
         let manifest = match (self.id, version) {
             ("abot", "0.2.0") => Some(abot::MANIFEST),
-            ("achan", "0.1.1") => Some(achan::MANIFEST),
+            ("achan", "0.1.1") => Some(achan::OLDER_MANIFEST),
+            ("achan", achan::VERSION) => Some(achan::MANIFEST),
             ("ajob", "0.4.0") => Some(ajob::MANIFEST),
             ("atask", "0.1.0") => Some(atask::OLDER_MANIFEST),
             ("atask", "0.2.0") => Some(atask::MANIFEST),
@@ -184,10 +187,18 @@ esac
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         fs::copy(&binary, dir.join("extra").join(id)).unwrap();
         let mut files = files.to_vec();
-        if id == "achan" && version == "0.1.1" {
+        if id == "achan" && matches!(version, "0.1.1" | achan::VERSION) {
             fs::create_dir_all(dir.join("console")).unwrap();
             fs::write(dir.join("console/plugin.ts"), "// fixture\n").unwrap();
             files.push("console/plugin.ts");
+            if version == achan::VERSION {
+                for name in achan::SKILLS {
+                    let skill = dir.join("skills").join(name);
+                    fs::create_dir_all(&skill).unwrap();
+                    fs::write(skill.join("SKILL.md"), name).unwrap();
+                }
+                files.push("skills");
+            }
         }
         assert!(
             f.command("tar")
@@ -342,12 +353,15 @@ esac
     }
 
     pub(super) fn install_into(&self, f: &Fixture) {
+        self.install_version_into(f, self.versions().0);
+    }
+
+    pub(super) fn install_version_into(&self, f: &Fixture, version: &str) {
         let id = self.id;
-        let (pin, _) = self.versions();
         self.serve(f);
-        self.archive(f, pin, &[id]);
-        f.checked(&["install", id, "--version", pin, "--json"]);
-        self.assert_probe(f, pin);
+        self.archive(f, version, &[id]);
+        f.checked(&["install", id, "--version", version, "--json"]);
+        self.assert_probe(f, version);
     }
 
     fn assert_refused(&self, f: &Fixture, reason: &str, expected_calls: &[&[&str]]) {

@@ -31,7 +31,7 @@ pub struct Tool {
     pub source: String,
     /// Minimum version for implicit installs and updates.
     pub pin: Option<Version>,
-    /// Include this tool when expanding an explicit install --all.
+    /// Include this tool in install --all and default sync of MCP entries and skills.
     #[serde(default = "default_true")]
     pub include_in_all: bool,
     /// Register the MCP entry in a default sync. When false, only a sync that

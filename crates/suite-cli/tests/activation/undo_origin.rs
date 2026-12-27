@@ -2,7 +2,7 @@
 //! any order and after any number of replacements.
 
 use super::{
-    Fixture, Value, achan,
+    Fixture, Value,
     ajob::{self, sync},
     json,
 };
@@ -38,15 +38,9 @@ struct Hosts {
 
 impl Hosts {
     fn new() -> Self {
-        let f = ajob::installed();
-        f.stage(
-            "achan",
-            "0.1.1",
-            "exit 0",
-            Some(serde_json::from_str(achan::MANIFEST).unwrap()),
-        );
-        f.checked(&["install", "achan", "--version", "0.1.1", "--json"]);
-        Self { f }
+        Self {
+            f: super::pending_hold::pair(),
+        }
     }
 
     fn files(&self) -> [PathBuf; 2] {

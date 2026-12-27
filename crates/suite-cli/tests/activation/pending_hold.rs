@@ -18,7 +18,9 @@ mod competition;
 
 pub(super) fn pair() -> Fixture {
     let f = installed();
-    ACHAN.install_into(&f);
+    // These tests isolate writes to the shared MCP file and its receipts.
+    // Later achan releases also manage independent skill links.
+    ACHAN.install_version_into(&f, "0.1.1");
     f
 }
 

@@ -394,8 +394,7 @@ fn ajob_interrupted_operation_holds_the_other_tools() {
         (Operation::Undo, false),
         (Operation::Undo, true),
     ] {
-        let f = installed();
-        ACHAN.install_into(&f);
+        let f = super::pending_hold::pair();
         ABOT.install_into(&f);
         let config = f.store.home().join("config.toml");
         let file = f.home.join(".claude.json");

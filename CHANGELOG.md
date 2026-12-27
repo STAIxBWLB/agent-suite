@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- Default `asuite sync` now leaves opt-in tools' skill links alone. Use `asuite sync --tools achan --hosts <host> --apply` to link the four bundled skills and register six read-only MCP tools on a selected host. Without an explicit version, achan installs and updates now require 0.1.5 or later. Undo the sync before rolling back to a release without skills.
+
 ## 0.1.49
 
 - `asuite doctor` and `asuite status` now identify unsafe paths for all active console panels and show how to correct them. `asuite repair <ID>` corrects unsafe ownership and write permissions using verified local copies, preserving the current and previous selections. Like GC, it keeps versions with known live processes, reports PIDs skipped for lack of permission and stops on other inspection errors. Install refusals for links and incorrect ownership now name the path and the next step.

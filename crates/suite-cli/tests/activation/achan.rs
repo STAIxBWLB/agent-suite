@@ -1,7 +1,11 @@
 use super::{Fixture, Value, binary_release::BinaryRelease, find, home_snapshot, json};
 use std::fs;
 
+pub(super) const VERSION: &str = "0.1.5";
+pub(super) const SKILLS: [&str; 4] = ["achan-fetch", "achan-file", "achan-send", "achan-triage"];
 pub(super) const MANIFEST: &str =
+    include_str!("../../../../contracts/agent-channels-v0.1.5/manifest.json");
+pub(super) const OLDER_MANIFEST: &str =
     include_str!("../../../../contracts/agent-channels-v0.1.1/manifest.json");
 
 pub(super) const ACHAN: BinaryRelease = BinaryRelease {
@@ -16,7 +20,7 @@ fn achan_bundled_preview() {
 
 #[test]
 fn achan_manifest_lifecycle() {
-    ACHAN.lifecycle("0.1.0", "0.1.1", |manifest, version, actions| {
+    ACHAN.lifecycle("0.1.0", VERSION, |manifest, version, actions| {
         if version == "0.1.0" {
             assert!(manifest.is_none());
             assert_eq!(actions, &json!([]));
@@ -28,8 +32,8 @@ fn achan_manifest_lifecycle() {
             manifest.console_plugin.as_ref().unwrap().path,
             "console/plugin.ts"
         );
-        assert_eq!(manifest.mcp.as_ref().unwrap().tools.len(), 3);
-        assert_eq!(actions.as_array().unwrap().len(), 2);
+        assert_eq!(manifest.mcp.as_ref().unwrap().tools.len(), 6);
+        assert_eq!(actions.as_array().unwrap().len(), 2 * (1 + SKILLS.len()));
         for host in ["claude", "codex"] {
             assert_eq!(find(actions, host, "achan")["change"], "add");
         }
@@ -38,11 +42,13 @@ fn achan_manifest_lifecycle() {
 
 fn installed() -> Fixture {
     let f = ACHAN.installed_fixture();
-    fs::create_dir(f.home.join(".claude")).unwrap();
+    for host in [".claude", ".codex"] {
+        fs::create_dir_all(f.home.join(host).join("skills")).unwrap();
+    }
     fs::create_dir_all(f._temp.path().join("hub/console")).unwrap();
     assert!(
         f.store
-            .version_dir("achan", &"0.1.1".parse().unwrap())
+            .version_dir("achan", &VERSION.parse().unwrap())
             .join("console/plugin.ts")
             .is_file()
     );
@@ -75,9 +81,16 @@ fn assert_entries(f: &Fixture, args: Value) {
         assert_eq!(entry["command"], json!(f.store.home().join("bin/achan")));
         assert_eq!(entry["args"], args);
     }
+    assert_grants(&codex, MANIFEST);
+}
+
+fn assert_grants(codex: &Value, manifest: &str) {
+    let published: Value = serde_json::from_str(manifest).unwrap();
+    let tools = published["mcp"]["tools"].as_array().unwrap();
     let grants = codex["mcp_servers"]["achan"]["tools"].as_object().unwrap();
-    assert_eq!(grants.len(), 3);
-    for name in ["achan_status", "achan_pending", "achan_inspect"] {
+    assert_eq!(grants.len(), tools.len());
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
         assert_eq!(grants[name]["approval_mode"], "approve");
     }
 }
@@ -90,7 +103,7 @@ fn achan_without_workspace() {
     let before = home_snapshot(&f.home);
     assert_eq!(sync(&f, &["--apply"]), json!([]));
     let preview = sync(&f, &["--tools", "achan"]);
-    assert_eq!(preview.as_array().unwrap().len(), 2);
+    assert_eq!(preview.as_array().unwrap().len(), 2 * (1 + SKILLS.len()));
     assert_eq!(home_snapshot(&f.home), before);
     assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), preview);
     assert_entries(&f, json!(["mcp"]));
@@ -122,7 +135,7 @@ fn achan_workspace_sync() {
     let f = installed();
     let file = f.store.home().join("config.toml");
     let opencode = f.home.join(".config/opencode/opencode.json");
-    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::create_dir_all(opencode.parent().unwrap().join("skills")).unwrap();
     fs::write(&opencode, b"{ \"mcp\": {} }\n").unwrap();
     let before = home_snapshot(&f.home);
     for (dir, change) in [("first workspace", "add"), ("second", "replace")] {
@@ -177,6 +190,125 @@ fn achan_workspace_sync() {
     assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), preview);
     assert_entries(&f, json!(["mcp"]));
     sync(&f, &["--tools", "achan", "--undo"]);
+    assert_eq!(home_snapshot(&f.home), before);
+}
+
+#[test]
+fn achan_upgrade_links_only_selected_host() {
+    let f = ACHAN.fixture();
+    ACHAN.install_version_into(&f, "0.1.1");
+    fs::create_dir(f.home.join(".claude")).unwrap();
+    let root = f.home.join(".codex/skills");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("keep"), "foreign").unwrap();
+    let before = home_snapshot(&f.home);
+    let claude = f.home.join(".claude.json");
+    let untouched = fs::read(&claude).unwrap();
+    let codex =
+        || toml::from_str(&fs::read_to_string(f.home.join(".codex/config.toml")).unwrap()).unwrap();
+    let named = |args: &[&str]| {
+        sync(
+            &f,
+            &[&["--tools", "achan", "--hosts", "codex"][..], args].concat(),
+        )
+    };
+    let first = named(&["--apply"]);
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert_eq!(find(&first, "codex", "achan")["change"], "add");
+    assert_grants(&codex(), OLDER_MANIFEST);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    ACHAN.archive(&f, VERSION, &["achan"]);
+    f.checked(&["update", "achan", "--json"]);
+    let old = home_snapshot(&f.home);
+    let preview = named(&[]);
+    assert_eq!(home_snapshot(&f.home), old);
+    assert_eq!(preview.as_array().unwrap().len(), 1 + SKILLS.len());
+    assert_eq!(find(&preview, "codex", "achan")["change"], "replace");
+    assert_eq!(named(&["--apply"]), preview);
+    assert_grants(&codex(), MANIFEST);
+    let package = f.store.version_dir("achan", &VERSION.parse().unwrap());
+    let status = f.checked(&["status", "--json"]);
+    let tool = status["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "achan")
+        .unwrap();
+    let aligned = tool["skills"].as_array().unwrap();
+    for name in SKILLS {
+        let link = root.join(name);
+        assert_eq!(find(&preview, "skill:codex", name)["change"], "add");
+        assert!(link.is_symlink() && link.join("SKILL.md").is_file());
+        assert_eq!(
+            link.canonicalize().unwrap(),
+            package.join("skills").join(name)
+        );
+        assert!(
+            aligned
+                .iter()
+                .any(|row| row["file"] == json!(link) && row["state"] == "aligned")
+        );
+    }
+    assert!(!f.home.join(".claude/skills").exists());
+    assert_eq!(fs::read(claude).unwrap(), untouched);
+    let after = home_snapshot(&f.home);
+    let repeated = named(&["--apply"]);
+    assert_eq!(repeated.as_array().unwrap().len(), 1 + SKILLS.len());
+    assert!(
+        repeated
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["change"] == "unchanged")
+    );
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    assert_eq!(home_snapshot(&f.home), after);
+    named(&["--undo"]);
+    assert_eq!(home_snapshot(&f.home), before);
+}
+
+#[test]
+fn achan_preserves_unmanaged_skill() {
+    let f = installed();
+    let dir = f.home.join(".codex/skills/achan-fetch");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), "foreign").unwrap();
+    let before = home_snapshot(&f.home);
+    let args = ["--hosts", "codex", "--tools", "achan"];
+    let preview = sync(&f, &args);
+    let collision = find(&preview, "skill:codex", "achan-fetch");
+    assert_eq!(collision["change"], "refused");
+    assert_eq!(collision["code"], "unmanaged-skill-target");
+    assert_eq!(home_snapshot(&f.home), before);
+    let applied = super::ajob::refused(&f, &[&args[..], &["--apply"]].concat());
+    assert_eq!(find(&applied, "skill:codex", "achan-fetch"), collision);
+    assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), "foreign");
+    sync(&f, &[&args[..], &["--undo"]].concat());
+    assert_eq!(home_snapshot(&f.home), before);
+}
+
+#[test]
+fn achan_default_sync_skips_skills_and_undo_removes_owned_links() {
+    let f = installed();
+    let before = home_snapshot(&f.home);
+    assert_eq!(sync(&f, &[]), json!([]));
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    assert_eq!(home_snapshot(&f.home), before);
+
+    let applied = sync(&f, &["--tools", "achan", "--apply"]);
+    let after = home_snapshot(&f.home);
+    assert_eq!(sync(&f, &[]), json!([]));
+    assert_eq!(sync(&f, &["--apply"]), json!([]));
+    assert_eq!(home_snapshot(&f.home), after);
+    let undo = sync(&f, &["--undo"]);
+    for host in ["claude", "codex"] {
+        let target = format!("skill:{host}");
+        for name in SKILLS {
+            assert_eq!(find(&applied, &target, name)["change"], "add");
+            assert_eq!(find(&undo, &target, name)["change"], "removed");
+        }
+    }
     assert_eq!(home_snapshot(&f.home), before);
 }
 
@@ -357,10 +489,8 @@ fn blocked_registrations() -> Fixture {
     let opencode = f.home.join(".config/opencode/opencode.json");
     fs::create_dir_all(opencode.parent().unwrap()).unwrap();
     fs::write(&opencode, r#"{"mcp":{}}"#).unwrap();
-    sync(
-        &f,
-        &["--hosts", "codex,opencode", "--tools", "achan", "--apply"],
-    );
+    // Settle the skill links so the subsequent sync isolates foreign entries.
+    sync(&f, &["--tools", "achan", "--apply"]);
     let target = Target {
         host: "codex".into(),
         file: f.home.join(".codex/config.toml"),
@@ -399,7 +529,7 @@ fn achan_configured_sync_preserves_foreign_entries() {
     )
     .unwrap();
     let named = sync(&f, &["--tools", "achan"]);
-    assert_eq!(named.as_array().unwrap().len(), 3);
+    assert_eq!(named.as_array().unwrap().len(), 3 * (1 + SKILLS.len()));
     assert_eq!(sync(&f, &["--tools", "achan", "--apply"]), named);
     assert_eq!(sync(&f, &[]), json!([]));
     assert_eq!(sync(&f, &["--apply"]), json!([]));

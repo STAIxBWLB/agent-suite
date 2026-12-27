@@ -281,21 +281,14 @@ fn ajob_sync_skips_a_foreign_inline_entry() {
 #[test]
 fn ajob_and_achan_sync_together() {
     let f = installed();
-    let version = "0.1.1";
-    f.stage(
-        "achan",
-        version,
-        "exit 0",
-        Some(serde_json::from_str(super::achan::MANIFEST).unwrap()),
-    );
-    f.checked(&["install", "achan", "--version", version, "--json"]);
+    super::achan::ACHAN.install_into(&f);
     let jobs = f.home.join("jobs");
     fs::create_dir(&jobs).unwrap();
     let file = f.store.home().join("config.toml");
     let config = format!("[tools.ajob]\nworkspace = {}\n", json!(jobs));
     fs::write(&file, &config).unwrap();
     let actions = sync(&f, &["--tools", "achan,ajob", "--apply"]);
-    assert_eq!(actions.as_array().unwrap().len(), 4, "{actions}");
+    assert_eq!(actions.as_array().unwrap().len(), 12, "{actions}");
     assert_entries(&f, json!(["mcp", "--workspace", jobs]));
     let claude: Value =
         serde_json::from_slice(&fs::read(f.home.join(".claude.json")).unwrap()).unwrap();
@@ -352,14 +345,8 @@ fn ajob_and_achan_sync_together() {
 #[test]
 fn ajob_setting_is_checked_without_a_server() {
     let f = installed();
-    f.stage(
-        "achan",
-        "0.1.1",
-        "exit 0",
-        Some(serde_json::from_str(super::achan::MANIFEST).unwrap()),
-    );
+    super::achan::ACHAN.install_into(&f);
     f.stage("ajob", "0.1.0", "exit 0", None);
-    f.checked(&["install", "achan", "--version", "0.1.1", "--json"]);
     f.checked(&["install", "ajob", "--version", "0.1.0", "--json"]);
     let file = f.store.home().join("config.toml");
     let receipts = f.store.home().join("receipts");
@@ -382,7 +369,7 @@ fn ajob_setting_is_checked_without_a_server() {
     fs::write(&file, "version = 1\n").unwrap();
     assert!(ajob_findings(&f).is_empty());
     let actions = sync(&f, &["--tools", "achan,ajob", "--apply"]);
-    assert_eq!(actions.as_array().unwrap().len(), 2, "{actions}");
+    assert_eq!(actions.as_array().unwrap().len(), 10, "{actions}");
     for host in ["claude", "codex"] {
         assert_eq!(find(&actions, host, "achan")["change"], "add");
     }

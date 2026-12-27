@@ -1525,7 +1525,10 @@ fn skill_actions(
             .catalog
             .get(id)
             .ok_or_else(|| format!("unknown tool {id}"))?;
-        if !options.undo && tool.skill_hosts_skip.iter().any(|skip| skip == host) {
+        if !options.undo
+            && ((options.tools == "all" && !tool.include_in_all)
+                || tool.skill_hosts_skip.iter().any(|skip| skip == host))
+        {
             continue;
         }
         let assets = manifests[id]

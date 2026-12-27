@@ -381,6 +381,7 @@ mod tests {
     fn achan_release_assets_match_the_published_checksums() {
         check_release_assets("achan", "agent-channels", Version::new(0, 1, 0));
         check_release_assets("achan", "agent-channels", Version::new(0, 1, 1));
+        check_release_assets("achan", "agent-channels", Version::new(0, 1, 5));
     }
 
     #[test]

@@ -19,6 +19,8 @@ use std::{
 };
 use tempfile::{Builder, TempDir};
 
+mod permissions;
+
 pub const RECEIPT: &str = ".suite.json";
 
 #[derive(Deserialize, Serialize)]
@@ -183,17 +185,17 @@ impl Store {
         };
         {
             let _locked = self.lock()?;
+            permissions::prepare_package(&self.home, &tool.id)?;
             if let Some(metadata) = version_metadata(self, tool, version)? {
                 require_version_directory(self, tool, version, &metadata)?;
                 return Ok(prepared);
             }
         }
         let package = self.package_dir(&tool.id);
-        fs::create_dir_all(&package)?;
         let directory = Builder::new()
             .prefix(&format!(".staging-{version}-"))
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&package)?;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         let mut staged = stage(directory.path())?;
         verify_binaries(directory.path(), tool, &staged.binaries)?;
         if staged.manifest.is_none() {
@@ -230,6 +232,9 @@ impl Store {
             )
             .into());
         }
+        // The digest includes file and directory modes. Never correct them
+        // in a version that is already installed.
+        permissions::tighten_staging(directory.path())?;
         let receipt = InstallReceipt {
             source: tool.source.clone(),
             version: version.clone(),
@@ -247,7 +252,10 @@ impl Store {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o644)
             .open(&receipt_path)?;
+        // A restrictive umask can also mask bits from the requested mode.
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
         serde_json::to_writer_pretty(&file, &receipt)?;
         file.sync_all()?;
         prepared.directory = Some(directory);

@@ -20,6 +20,9 @@ use std::{
 use tempfile::{Builder, TempDir};
 
 mod permissions;
+mod repair;
+pub use permissions::first_loose_path;
+pub use repair::{RepairOutcome, RepairReport};
 
 pub const RECEIPT: &str = ".suite.json";
 
@@ -383,12 +386,16 @@ fn tree_digest(root: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn hash_dir(root: &Path, dir: &Path, canonical: &Path, digest: &mut Sha256) -> Result<()> {
+fn sorted_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<Vec<_>>>()?;
     paths.sort_unstable();
-    for path in paths {
+    Ok(paths)
+}
+
+fn hash_dir(root: &Path, dir: &Path, canonical: &Path, digest: &mut Sha256) -> Result<()> {
+    for path in sorted_entries(dir)? {
         let relative = path.strip_prefix(root)?;
         if relative == Path::new(RECEIPT) {
             continue;

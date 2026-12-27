@@ -1,4 +1,7 @@
+mod panel;
+
 use crate::{Finding, Result, finding};
+pub use panel::refused_panel;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1142,13 +1145,25 @@ fn console_alignment(
     let module_root = store.version_dir(&tool.id, version);
     let mut conflict = None;
     // Of the active release, whatever is registered: an apply registers that one.
-    let refused = tool
-        .uses_workspace()
-        .then(|| {
-            let module = store.package_asset(tool, version, Path::new(&declared.path));
-            console::refused_module_path(&module.ok()?).ok()?
-        })
-        .flatten();
+    let refused = refused_panel(store, tool, version, declared).unwrap_or_else(|error| {
+        findings.push(finding(
+            "console-module-unreadable",
+            format!("Could not inspect the {} panel: {error}", tool.id),
+            format!("ls -ld -- {}", shell_quote(&module_root)),
+        ));
+        None
+    });
+    if let Some((part, repair)) = &refused {
+        findings.push(finding(
+            "console-module-unsafe",
+            format!(
+                "The console cannot load the {} panel because others own or can write to {}",
+                tool.id,
+                part.display()
+            ),
+            repair,
+        ));
+    }
     let mut inspect = || -> Result<Option<&'static str>> {
         if let Some(receipt) =
             console::pending_undo_conflict(root, &store.home().join("receipts"), slot)?
@@ -1165,9 +1180,7 @@ fn console_alignment(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Without a console, there is nothing to register the panel in.
-                let expected = refused.is_some() && root.parent().is_some_and(Path::is_dir);
-                return Ok((owned || expected).then_some("console-manifest-missing"));
+                return Ok((owned || refused.is_some()).then_some("console-manifest-missing"));
             }
             Err(error) => return Err(error.into()),
         };
@@ -1222,16 +1235,6 @@ fn console_alignment(
     };
     if matches!(state, "console-undo-conflict" | "console-undo-pending") {
         findings.push(console_undo(&tool.id, &path, conflict.as_deref()));
-    } else if let Some(part) = refused.filter(|_| state == "console-module-unsafe") {
-        findings.push(finding(
-            state,
-            format!(
-                "The console does not load the {} panel, because others own or can write to {}; the modes inside a package are part of its checksum",
-                tool.id,
-                part.display()
-            ),
-            format!("ls -ld -- {}", shell_quote(&part)),
-        ));
     } else if state == "console-tool-slot-mismatch" {
         findings.push(finding(
             state,

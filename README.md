@@ -174,7 +174,7 @@ A later ajob release can include a panel for the agent-hub console; 0.4.0 has no
 
 - The file follows the setting. If you remove the setting, the next named apply removes the file and keeps the panel registered. `asuite status` and `asuite doctor` report a file that no longer matches.
 - Suite skips a workspace file that it did not write, and refuses to replace one that was edited since. To let Suite write it again, delete the file and repeat the named apply. It also refuses a `console/workspaces` directory that others own or can write to, because the console ignores it.
-- Suite does not register the panel while others own or can write to its module or a directory above it, because the console would not load it. The message names that part, and that sync leaves the `ajob` entries of the other hosts alone, too. A sync that names only other hosts still writes them.
+- Suite refuses panel registration if the console cannot safely load the module, including when the package contains a file or directory others can write to. The message names the path, and that sync leaves the `ajob` entries of the other hosts alone, too. A sync that names only other hosts still writes them.
 - `asuite sync --tools ajob --undo` removes the registration and the file. `asuite update` and `asuite rollback` do not change the file. After a rollback to a release without a panel, the console still loads the newer one until you run that undo; Suite warns about it.
 - A console release that does not read `console/workspaces` loads the panel without a workspace.
 
@@ -261,6 +261,7 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite rollback` | Activate a tool's previous version. |
 | `asuite list [--local] [--json]` | Inspect installed and active versions, live processes, and compatibility. Use `--local` to skip all registry and release lookups. |
 | `asuite gc [--dry-run [--estimate-size]] [--json]` | Remove inactive versions after checking running processes, or preview candidates and optionally estimate their logical size. |
+| `asuite repair <ID> [--json]` | Repair unsafe ownership and write permissions using verified local copies. |
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite mcp-shim` | Run a version-bound MCP session on stdio. |
@@ -390,6 +391,12 @@ Tools that inspect their own Suite install can vendor the supported [store layou
 Implicit installs and updates select the newest registry or release version at or above the catalog minimum. If lookup fails, the report names the minimum used as a fallback. Implicit operations keep newer active versions. Set `--version` on install to select an exact version, including a version below the minimum. Updates and rollbacks move the version used by new launches. Running launches retain their selected version. Garbage collection preserves the active and previous versions and versions held by processes of the invoking user. The GC report includes the inspected UID and any own-UID PIDs skipped because inspection was denied.
 
 Use `asuite gc --dry-run` to list removal candidates without deleting anything. Add `--estimate-size` to count logical bytes in regular files, including install receipts. Only this option adds a size scan, and it requires `--dry-run`. The scan skips symlinks. It counts hard links once per candidate and once across all candidates, so the total can be smaller than the sum of the rows. Sparse files and links to files retained elsewhere make actual disk savings uncertain.
+
+If a panel cannot load, follow the repair printed by `asuite doctor` or `asuite status` and check again. Suite flags entries owned by anyone other than you or root. For files and directories it also checks group and other write permissions. For symbolic links it checks only the link owner.
+
+Modes inside a version contribute to its checksum. Changing them by hand can invalidate the installation. `asuite repair <ID>` checks each local version against its receipt and atomically replaces affected versions with copies you own, with group and other write access removed. It preserves the current and previous selections. A checksum mismatch or a detected running process leaves that version in place.
+
+Like GC, repair skips and reports your processes when the operating system denies access to them. A skipped process could still hold an open file. Failure to list processes or any other inspection error prevents all swaps. The command reports each result and exits with an error if any version was refused. JSON output includes `permission_denied_pids` and `versions`. After repair, repeat the named sync if registration was refused.
 
 With `--dry-run --estimate-size --json`, `size_estimate.logical_bytes` gives the total and `size_estimate.candidates` lists each tool's `id`, `version` and `logical_bytes`. If a scan fails, that candidate includes an `error` and both its size and the total are `unknown` (`null` in JSON). Other candidates keep their estimates.
 

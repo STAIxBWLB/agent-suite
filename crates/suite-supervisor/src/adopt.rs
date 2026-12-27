@@ -174,12 +174,12 @@ fn location(path: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Garbage collection only operates on suite package roots outside hub releases.
+/// Garbage collection and repair only operate outside hub releases.
 pub fn check_gc_location(store: &Store, hub_home: &Path) -> Result<()> {
     let packages = location(&store.home().join("pkgs"))?;
     let releases = location(&hub_home.join("releases"))?;
     if packages.starts_with(&releases) || releases.starts_with(&packages) {
-        return Err(format!("{} overlaps the hub release directory. Select a separate AGENT_SUITE_HOME before running gc.", packages.display()).into());
+        return Err(format!("{} overlaps the hub release directory. Select a separate AGENT_SUITE_HOME before retrying.", packages.display()).into());
     }
     Ok(())
 }

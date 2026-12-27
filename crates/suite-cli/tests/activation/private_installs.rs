@@ -168,6 +168,12 @@ fn linked_directory(level: &str) {
     symlink(&target, &link).unwrap();
     let out = install(&f, "addon", "0002");
     assert!(!out.status.success(), "installed through {level}");
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(message.contains(link.to_str().unwrap()), "{message}");
+    assert!(
+        message.contains("real directory") && message.contains("AGENT_SUITE_HOME"),
+        "{message}"
+    );
     assert!(
         !f.home.join("bun-called").exists(),
         "fetched through {level}"

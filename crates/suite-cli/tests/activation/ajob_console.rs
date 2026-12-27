@@ -12,6 +12,7 @@ use std::{
 };
 
 mod recovery;
+mod repair;
 
 const NAMED: [&str; 2] = ["--tools", "ajob"];
 const APPLY: [&str; 3] = ["--tools", "ajob", "--apply"];
@@ -326,7 +327,11 @@ fn console_findings(f: &Fixture) -> Vec<(String, String)> {
 
 fn unsafe_module(part: &Path) -> Vec<(String, String)> {
     let part = part.canonicalize().unwrap();
-    let repair = format!("ls -ld -- '{}'", part.display());
+    let repair = if part.ends_with("pkgs/ajob") || part.ends_with("pkgs") {
+        format!("chmod go-w '{}'", part.display())
+    } else {
+        "asuite repair ajob".into()
+    };
     vec![("console-module-unsafe".into(), repair)]
 }
 
@@ -363,7 +368,12 @@ fn a_module_that_others_can_replace_is_not_registered() {
     assert_eq!(panel["change"], "refused");
     assert_eq!(panel["code"], "console-module-unsafe");
     assert_eq!(panel["file"], json!(package.canonicalize().unwrap()));
-    assert!(!actions.to_string().contains("chmod"), "{actions}");
+    assert!(
+        panel["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&unsafe_module(&package)[0].1)
+    );
     // Before the first registration, too.
     assert_eq!(console_findings(&f), unsafe_module(&package));
     // Without the console, the hosts do not depend on its panel.
@@ -398,11 +408,14 @@ fn an_unsafe_module_of_an_update_is_reported_before_an_apply() {
 }
 
 #[test]
-fn an_unsafe_module_is_no_finding_without_a_console() {
+fn an_unsafe_active_panel_is_reported_even_before_the_console_is_installed() {
     let f = installed();
     stage_plugin_with(&f, "0.5.0", 0o775);
     set(&f, "jobs");
-    assert_eq!(console_findings(&f), []);
+    assert_eq!(
+        console_findings(&f),
+        unsafe_module(&f.store.package_dir("ajob").join("0.5.0"))
+    );
     // The hosts do not wait for a console that is not there.
     let actions = sync(&f, &APPLY);
     assert_eq!(find(&actions, "claude", "ajob")["change"], "add");

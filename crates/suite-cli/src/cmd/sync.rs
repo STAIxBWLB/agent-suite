@@ -1186,16 +1186,16 @@ fn plugin(
     if !module.is_file() {
         return Err(format!("{id} console module is not a regular file").into());
     }
-    // ponytail: only for a workspace tool. A default sync would fail for the
-    // others without a repair; extend it with the install modes (#279).
+    // Default sync still registers ordinary tools. Status diagnoses all panels.
     if tool.uses_workspace()
-        && let Some(file) = console::refused_module_path(&module)?
+        && let Some((file, repair)) =
+            suite_supervisor::status::refused_panel(&context.store, tool, version, metadata)?
     {
         return Err(Box::new(Refusal {
             code: "console-module-unsafe",
             file,
             reason: format!(
-                "the console loads no {id} panel while others own or can write to this path, and the modes inside a package are part of its checksum"
+                "the console cannot load the {id} panel while others own or can write to this path. Run {repair}"
             ),
         }));
     }

@@ -4,6 +4,7 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+- `asuite doctor` and `asuite status` now identify unsafe paths for all active console panels and show how to correct them. `asuite repair <ID>` corrects unsafe ownership and write permissions using verified local copies, preserving the current and previous selections. Like GC, it keeps versions with known live processes, reports PIDs skipped for lack of permission and stops on other inspection errors. Install refusals for links and incorrect ownership now name the path and the next step.
 - New installs remove group and other write permissions from staged packages before recording the checksum. Suite also checks ownership of `pkgs` and `pkgs/<tool>`, removes those write permissions and refuses symbolic links there. Existing versions keep their recorded permissions.
 - When Jcode shares `mcp.json` with Kimi or Pi, `asuite sync` now refuses registrations that would hide another host's Suite entry. Preview and apply both explain how to separate the host homes or undo the conflicting registration.
 - In Jcode, if Suite created the server container and you renamed it, `asuite sync --undo` keeps your name while other entries remain.

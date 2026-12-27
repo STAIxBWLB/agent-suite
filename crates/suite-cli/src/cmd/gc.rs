@@ -1,6 +1,6 @@
 use super::{Context, print_report, report, sync, write_json};
 use clap::Args;
-use staix_cli_output::{MarkerName, Role};
+use staix_cli_output::{MarkerName, Report, Role};
 use suite_catalog::{Result, gc};
 
 #[derive(Args)]
@@ -14,6 +14,16 @@ pub(super) struct Options {
     /// Estimate logical bytes for removal candidates. Requires --dry-run.
     #[arg(long, requires = "dry_run")]
     estimate_size: bool,
+}
+
+pub(super) fn show_denied(report: &mut Report, pids: &[u32]) {
+    for pid in pids {
+        report.bullet(
+            MarkerName::Warn,
+            &format!("Skipped PID {pid}: permission denied"),
+            false,
+        );
+    }
 }
 
 pub(super) fn run(context: &Context, options: Options) -> Result<()> {
@@ -36,13 +46,7 @@ pub(super) fn run(context: &Context, options: Options) -> Result<()> {
         &format!("Inspected UID {}", result.inspected_uid),
         Some(Role::Hint),
     );
-    for pid in &result.permission_denied_pids {
-        report.bullet(
-            MarkerName::Warn,
-            &format!("Skipped PID {pid}: permission denied"),
-            false,
-        );
-    }
+    show_denied(&mut report, &result.permission_denied_pids);
     let (label, versions) = if result.dry_run {
         ("Would remove", &result.would_remove)
     } else {

@@ -5,7 +5,12 @@ use rustix::{
     fs::{AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, openat, statat},
     io::Errno,
 };
-use std::path::Path;
+use std::{
+    ffi::OsStr,
+    fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
 
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
@@ -15,6 +20,15 @@ const DIRECTORY: OFlags = READ.union(OFlags::DIRECTORY);
 /// Run under the store lock, before even looking up an installed version.
 /// Resolve one component at a time so neither parent can redirect a chmod.
 pub(super) fn prepare_package(home: &Path, id: &str) -> Result<()> {
+    package_directories(home, id, true)
+}
+
+/// Repair checks the same boundary without changing either parent.
+pub(super) fn check_package(home: &Path, id: &str) -> Result<()> {
+    package_directories(home, id, false)
+}
+
+fn package_directories(home: &Path, id: &str, install: bool) -> Result<()> {
     if !crate::catalog::valid_name(id) {
         return Err(format!("invalid package directory name {id:?}").into());
     }
@@ -22,20 +36,32 @@ pub(super) fn prepare_package(home: &Path, id: &str) -> Result<()> {
     let mut path = home.to_owned();
     for name in ["pkgs", id] {
         path.push(name);
-        let created = match mkdirat(&parent, name, Mode::RWXU) {
-            Ok(()) => true,
-            Err(Errno::EXIST) => false,
-            Err(error) => return Err(format!("create {}: {error}", path.display()).into()),
+        let created = install
+            && match mkdirat(&parent, name, Mode::RWXU) {
+                Ok(()) => true,
+                Err(Errno::EXIST) => false,
+                Err(error) => return Err(format!("create {}: {error}", path.display()).into()),
+            };
+        parent = match openat(&parent, name, DIRECTORY, Mode::empty()) {
+            Ok(directory) => directory,
+            Err(error) => {
+                // A foreign 0700 directory can deny the open itself. Only
+                // diagnose by name here. The write check below uses the fd.
+                if let Ok(info) = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(info.st_mode) == FileType::Directory
+                {
+                    require_owner(&path, info.st_uid)?;
+                }
+                return Err(format!(
+                    "cannot open {} as a directory without following links: {error}. Use a real directory there or select another AGENT_SUITE_HOME",
+                    path.display()
+                ).into());
+            }
         };
-        parent = openat(&parent, name, DIRECTORY, Mode::empty()).map_err(|error| {
-            format!(
-                "cannot open {} as a directory without following links: {error}",
-                path.display()
-            )
-        })?;
         let stat = fstat(&parent)?;
-        if stat.st_uid != invoking_uid() {
-            return Err(format!("{} must belong to the installing user", path.display()).into());
+        require_owner(&path, stat.st_uid)?;
+        if !install {
+            continue;
         }
         let mode = Mode::from_raw_mode(stat.st_mode);
         let wanted = if created {
@@ -50,12 +76,45 @@ pub(super) fn prepare_package(home: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn tighten_staging(root: &Path) -> Result<()> {
-    tighten_directory(open(root, DIRECTORY, Mode::empty())?)
+fn require_owner(path: &Path, owner: u32) -> Result<()> {
+    let user = invoking_uid();
+    if owner != user {
+        return Err(format!(
+            "{} belongs to UID {owner}. Have its ownership corrected to UID {user} before retrying",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
-fn tighten_directory(directory: OwnedFd) -> Result<()> {
-    tighten(&directory)?;
+fn loose_entry(owner: u32, mode: u32, symlink: bool) -> bool {
+    ![invoking_uid(), 0].contains(&owner) || (!symlink && mode & 0o022 != 0)
+}
+
+/// Include the version root and receipt, even though neither mode is hashed.
+/// Only the link owner matters here. The target is checked at its own path.
+pub fn first_loose_path(path: &Path) -> io::Result<Option<PathBuf>> {
+    let meta = fs::symlink_metadata(path)?;
+    if loose_entry(meta.uid(), meta.mode(), meta.is_symlink()) {
+        return Ok(Some(path.to_owned()));
+    }
+    if meta.is_dir() {
+        for child in super::sorted_entries(path)? {
+            if let Some(part) = first_loose_path(&child)? {
+                return Ok(Some(part));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn tighten_staging(root: &Path) -> Result<()> {
+    tighten_directory(open(root, DIRECTORY, Mode::empty())?, root)
+}
+
+fn tighten_directory(directory: OwnedFd, path: &Path) -> Result<()> {
+    tighten(&directory, path)?;
     let mut entries = Dir::new(directory)?;
     while let Some(entry) = entries.read() {
         let entry = entry?;
@@ -65,13 +124,17 @@ fn tighten_directory(directory: OwnedFd) -> Result<()> {
         }
         let parent = entries.fd()?;
         let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let child = || path.join(OsStr::from_bytes(name.to_bytes()));
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
-                tighten_directory(openat(parent, name, DIRECTORY, Mode::empty())?)?;
+                tighten_directory(openat(parent, name, DIRECTORY, Mode::empty())?, &child())?;
             }
             FileType::RegularFile if stat.st_mode & 0o022 != 0 => {
+                if stat.st_nlink != 1 {
+                    return Err(hard_link(&child()).into());
+                }
                 let file = openat(parent, name, READ | OFlags::NONBLOCK, Mode::empty())?;
-                tighten(&file)?;
+                tighten(&file, &child())?;
             }
             // The digest walk checks symlink destinations and rejects special files.
             _ => {}
@@ -80,13 +143,47 @@ fn tighten_directory(directory: OwnedFd) -> Result<()> {
     Ok(())
 }
 
-fn tighten(fd: &OwnedFd) -> Result<()> {
+fn hard_link(path: &Path) -> String {
+    format!(
+        "cannot change permissions of hard-linked staged file {}. Stage an independent copy instead and retry the install",
+        path.display()
+    )
+}
+
+fn tighten(fd: &OwnedFd, path: &Path) -> Result<()> {
     let stat = fstat(fd)?;
     if stat.st_mode & 0o022 != 0 {
         if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink != 1 {
-            return Err("cannot change permissions of a hard-linked staged file".into());
+            return Err(hard_link(path).into());
         }
         fchmod(fd, Mode::from_raw_mode(stat.st_mode & !0o022))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn package_entries_check_ownership_even_for_symlinks() {
+    let user = invoking_uid();
+    let other = if user == 1 { 2 } else { 1 };
+    for owner in [user, 0] {
+        assert!(!loose_entry(owner, 0o644, false));
+        assert!(loose_entry(owner, 0o664, false));
+        assert!(!loose_entry(owner, 0o777, true));
+    }
+    assert!(loose_entry(other, 0o644, false));
+    assert!(loose_entry(other, 0o755, false));
+    assert!(loose_entry(other, 0o777, true));
+}
+
+#[cfg(test)]
+#[test]
+fn wrong_owner_names_the_directory_and_the_required_owner() {
+    let user = invoking_uid();
+    let other = user.wrapping_add(1);
+    let error = require_owner(Path::new("pkgs/fixture"), other)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pkgs/fixture") && error.contains(&format!("UID {other}")));
+    assert!(error.contains(&format!("corrected to UID {user}")));
 }

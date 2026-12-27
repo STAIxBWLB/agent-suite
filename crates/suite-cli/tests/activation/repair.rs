@@ -90,13 +90,11 @@ fn printed_repairs_register_the_panel_and_preserve_rollback() {
     assert_eq!(first_loose_path(&current).unwrap(), None);
     assert_eq!(first_loose_path(&previous).unwrap(), None);
     let after = home_snapshot(&package);
-    let rows = f.checked(&["repair", "ajob", "--json"]);
-    assert!(
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["state"] == "unchanged")
-    );
+    let report = f.checked(&["repair", "ajob", "--json"]);
+    assert!(report["permission_denied_pids"].is_array());
+    let rows = report["versions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r["state"] == "unchanged"));
     assert_eq!(home_snapshot(&package), after);
     sync(&f, &APPLY);
     assert!(registration(&f).is_file());
@@ -137,7 +135,9 @@ fn repair_names_a_live_holder_and_refuses_a_bad_digest_without_changes() {
     let before = home_snapshot(&package);
     let result = f.run(&["repair", "ajob", "--json"]);
     assert!(!result.status.success());
-    let rows: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(report["permission_denied_pids"].is_array());
+    let rows = &report["versions"];
     assert_eq!(rows[0]["state"], "refused");
     assert!(
         rows[0]["reason"]
@@ -170,7 +170,8 @@ fn repair_inspection_failure_leaves_every_candidate_in_place() {
     fs::write(leases.join("invalid-pid"), "").unwrap();
     let result = f.run(&["repair", "ajob", "--json"]);
     assert!(!result.status.success());
-    let rows: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let rows = report["versions"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row["state"], "refused");

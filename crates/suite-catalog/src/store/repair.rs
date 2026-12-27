@@ -7,6 +7,12 @@ use crate::{
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::os::unix::fs::symlink;
 
+#[derive(Debug, Default, Serialize)]
+pub struct RepairReport {
+    pub permission_denied_pids: Vec<u32>,
+    pub versions: Vec<RepairOutcome>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RepairOutcome {
     pub version: Version,
@@ -16,7 +22,7 @@ pub struct RepairOutcome {
 }
 
 impl LockedStore<'_> {
-    pub fn repair(&self, tool: &Tool) -> Result<Vec<RepairOutcome>> {
+    pub fn repair(&self, tool: &Tool) -> Result<RepairReport> {
         if process::invoking_uid() == 0 {
             return Err("repair cannot inspect root processes. Run it as the suite owner".into());
         }
@@ -28,7 +34,7 @@ impl LockedStore<'_> {
         tool: &Tool,
         inspect: impl FnOnce(&Store, &[VersionRoot]) -> Result<Inspection>,
         swap: impl Fn(&Path, &Path) -> io::Result<()>,
-    ) -> Result<Vec<RepairOutcome>> {
+    ) -> Result<RepairReport> {
         let store = self.store;
         let id = &tool.id;
         permissions::check_package(store.home(), id)?;
@@ -36,7 +42,7 @@ impl LockedStore<'_> {
         if versions.is_empty() {
             return Err(format!("{id} has no installed versions").into());
         }
-        let mut results = Vec::new();
+        let mut result = RepairReport::default();
         let mut roots = Vec::new();
         let mut copies = Vec::new();
         for version in versions {
@@ -49,25 +55,25 @@ impl LockedStore<'_> {
                 Ok(None) => {}
                 Ok(Some((root, copy))) => {
                     roots.push(root);
-                    copies.push((results.len(), copy));
+                    copies.push((result.versions.len(), copy));
                 }
                 Err(error) => {
                     row.state = "refused";
                     row.reason = Some(error.to_string());
                 }
             }
-            results.push(row);
+            result.versions.push(row);
         }
         if roots.is_empty() {
-            return Ok(results);
+            return Ok(result);
         }
 
         // As for GC, inspect once under the lock after all expensive work.
-        // A denied PID could hold any candidate. Never partially publish in
-        // that case. Defer deletion until all exchanges have finished.
+        // Report skipped own-UID PIDs. A listing or other inspection error
+        // blocks every exchange. Defer deletion until all swaps have finished.
         let inspection = inspect(store, &roots);
         for (root, (index, copy)) in roots.iter().zip(&copies) {
-            let row = &mut results[*index];
+            let row = &mut result.versions[*index];
             let refusal = match &inspection {
                 Err(error) => Some(format!(
                     "process inspection failed: {error}. Retry after correcting the inspection failure"
@@ -81,11 +87,6 @@ impl LockedStore<'_> {
                         .collect();
                     if !pids.is_empty() {
                         Some(format!("in use by PIDs {pids:?}. Retry when they exit"))
-                    } else if !report.denied_pids.is_empty() {
-                        Some(format!(
-                            "permission denied inspecting PIDs {:?}. Retry when inspection is possible",
-                            report.denied_pids
-                        ))
                     } else {
                         swap(copy.path(), &root.path).err().map(|error| format!(
                             "cannot atomically exchange {}: {error}. Check filesystem support and permissions",
@@ -103,7 +104,9 @@ impl LockedStore<'_> {
         for (index, copy) in copies {
             let path = copy.path().to_owned();
             if let Err(error) = copy.close() {
-                let reason = results[index].reason.get_or_insert_with(String::new);
+                let reason = result.versions[index]
+                    .reason
+                    .get_or_insert_with(String::new);
                 if !reason.is_empty() {
                     reason.push_str(". ");
                 }
@@ -113,7 +116,10 @@ impl LockedStore<'_> {
                 ));
             }
         }
-        Ok(results)
+        if let Ok(report) = inspection {
+            result.permission_denied_pids = report.denied_pids;
+        }
+        Ok(result)
     }
 }
 

@@ -22,7 +22,7 @@ use tempfile::{Builder, TempDir};
 mod permissions;
 mod repair;
 pub use permissions::first_loose_path;
-pub use repair::RepairOutcome;
+pub use repair::{RepairOutcome, RepairReport};
 
 pub const RECEIPT: &str = ".suite.json";
 

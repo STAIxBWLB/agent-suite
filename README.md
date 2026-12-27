@@ -394,7 +394,9 @@ Use `asuite gc --dry-run` to list removal candidates without deleting anything. 
 
 If a panel cannot load, follow the repair printed by `asuite doctor` or `asuite status` and check again. Suite flags entries owned by anyone other than you or root. For files and directories it also checks group and other write permissions. For symbolic links it checks only the link owner.
 
-Modes inside a version contribute to its checksum. Changing them by hand can invalidate the installation. `asuite repair <ID>` checks each local version against its receipt and atomically replaces affected versions with copies you own, with group and other write access removed. It preserves the current and previous selections. A checksum mismatch or a running process leaves that version in place. An incomplete process inspection prevents all swaps. The command reports each result and exits with an error if any version was refused. After repair, repeat the named sync if registration was refused.
+Modes inside a version contribute to its checksum. Changing them by hand can invalidate the installation. `asuite repair <ID>` checks each local version against its receipt and atomically replaces affected versions with copies you own, with group and other write access removed. It preserves the current and previous selections. A checksum mismatch or a detected running process leaves that version in place.
+
+Like GC, repair skips and reports your processes when the operating system denies access to them. A skipped process could still hold an open file. Failure to list processes or any other inspection error prevents all swaps. The command reports each result and exits with an error if any version was refused. JSON output includes `permission_denied_pids` and `versions`. After repair, repeat the named sync if registration was refused.
 
 With `--dry-run --estimate-size --json`, `size_estimate.logical_bytes` gives the total and `size_estimate.candidates` lists each tool's `id`, `version` and `logical_bytes`. If a scan fails, that candidate includes an `error` and both its size and the total are `unknown` (`null` in JSON). Other candidates keep their estimates.
 

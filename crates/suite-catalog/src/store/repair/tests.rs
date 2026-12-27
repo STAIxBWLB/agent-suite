@@ -41,7 +41,7 @@ fn repair_exchanges_only_the_loose_tree_and_preserves_receipt_fields_and_links()
         || -> Value { serde_json::from_slice(&fs::read(root.join(RECEIPT)).unwrap()).unwrap() };
     let mut before = read();
     let old = root.metadata().unwrap().ino();
-    let results = lock.repair_with(tool, idle, exchange).unwrap();
+    let results = lock.repair_with(tool, idle, exchange).unwrap().versions;
     assert_eq!(results[0].state, "repaired", "{results:?}");
     let new = root.metadata().unwrap().ino();
     assert_ne!(new, old);
@@ -64,14 +64,15 @@ fn repair_exchanges_only_the_loose_tree_and_preserves_receipt_fields_and_links()
     assert_eq!(read(), before);
     let results = lock
         .repair_with(tool, |_, _| panic!("nothing to inspect"), exchange)
-        .unwrap();
+        .unwrap()
+        .versions;
     assert_eq!(results[0].state, "unchanged");
     assert_eq!(root.metadata().unwrap().ino(), new);
     assert_eq!(read(), before);
 }
 
 #[test]
-fn repair_refuses_the_entire_batch_on_denial_or_inspection_failure_and_never_falls_back() {
+fn repair_refuses_the_batch_on_inspection_failure_and_never_falls_back() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("suite"));
     let catalog = fixture_catalog();
@@ -85,19 +86,16 @@ fn repair_refuses_the_entire_batch_on_denial_or_inspection_failure_and_never_fal
     // Includes receipts, both links and modes of both version directories.
     let snapshot = || tree_digest(&package).unwrap();
     let original = snapshot();
-    for expected in ["listing failed", "12345", "exchange failed"] {
+    for expected in ["listing failed", "exchange failed"] {
         let results = lock
             .repair_with(
                 tool,
                 |_, roots| {
                     assert_eq!(roots.len(), 2);
-                    match expected {
-                        "listing failed" => Err("listing failed".into()),
-                        "12345" => Ok(Inspection {
-                            live: vec![],
-                            denied_pids: vec![12345],
-                        }),
-                        _ => idle(&store, roots),
+                    if expected == "listing failed" {
+                        Err("listing failed".into())
+                    } else {
+                        idle(&store, roots)
                     }
                 },
                 |_, _| {
@@ -106,13 +104,43 @@ fn repair_refuses_the_entire_batch_on_denial_or_inspection_failure_and_never_fal
                 },
             )
             .unwrap();
-        assert_eq!(results.len(), 2);
-        for row in results {
+        assert_eq!(results.versions.len(), 2);
+        for row in results.versions {
             assert_eq!(row.state, "refused");
             assert!(row.reason.unwrap().contains(expected));
         }
         assert_eq!(snapshot(), original);
     }
+}
+
+#[test]
+fn repair_reports_denied_pids_without_blocking_the_exchange() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("suite"));
+    let catalog = fixture_catalog();
+    let lock = store.lock().unwrap();
+    let root = loose(&store, "1.0.0");
+    let result = lock
+        .repair_with(
+            catalog.get("fixture").unwrap(),
+            |_, _| {
+                Ok(Inspection {
+                    live: vec![],
+                    denied_pids: vec![12345, 12346],
+                })
+            },
+            exchange,
+        )
+        .unwrap();
+    assert_eq!(first_loose_path(&root).unwrap(), None);
+    assert!(result.versions[0].reason.is_none());
+    assert_eq!(
+        json!(result),
+        json!({
+            "permission_denied_pids": [12345, 12346],
+            "versions": [{"version": "1.0.0", "state": "repaired"}]
+        })
+    );
 }
 
 #[test]
@@ -140,12 +168,14 @@ fn repair_skips_a_live_and_a_corrupt_version_but_repairs_the_other() {
                 assert_eq!(roots.len(), 2);
                 Ok(Inspection {
                     live: process::leases(store)?,
-                    denied_pids: vec![],
+                    denied_pids: vec![12345],
                 })
             },
             exchange,
         )
         .unwrap();
+    assert_eq!(results.permission_denied_pids, [12345]);
+    let results = results.versions;
     assert_eq!(
         results.iter().map(|r| r.state).collect::<Vec<_>>(),
         ["refused", "refused", "repaired"]

@@ -267,7 +267,7 @@ Check `command -v asuite`, `asuite version` and `asuite list`. The running CLI v
 | `asuite rollback` | Activate a tool's previous version. |
 | `asuite list [--local] [--json]` | Inspect installed and active versions, live processes, and compatibility. Use `--local` to skip all registry and release lookups. |
 | `asuite gc [--dry-run [--estimate-size]] [--json]` | Remove inactive versions after checking running processes, or preview candidates and optionally estimate their logical size. |
-| `asuite repair <ID> [--json]` | Repair unsafe ownership and write permissions using verified local copies. |
+| `asuite repair <ID> [--json]` | Remove added Python caches and repair unsafe ownership and write permissions offline. |
 | `asuite sync` | Preview, apply, or undo host integration. |
 | `asuite blocks` | Print instruction blocks shipped by active tools. |
 | `asuite mcp-shim` | Run a version-bound MCP session on stdio. |
@@ -400,7 +400,14 @@ Use `asuite gc --dry-run` to list removal candidates without deleting anything. 
 
 If a panel cannot load, follow the repair printed by `asuite doctor` or `asuite status` and check again. Suite flags entries owned by anyone other than you or root. For files and directories it also checks group and other write permissions. For symbolic links it checks only the link owner.
 
-Modes inside a version contribute to its checksum. Changing them by hand can invalidate the installation. `asuite repair <ID>` checks each local version against its receipt and atomically replaces affected versions with copies you own, with group and other write access removed. It preserves the current and previous selections. A checksum mismatch or a detected running process leaves that version in place.
+Run `asuite doctor` to check installed versions against their receipts. If Python wrote bytecode next to an installed module, the finding tells you how to proceed.
+
+- `store-python-cache` lists the added `__pycache__` directories. Each contains only regular `.pyc` files, and the rest of the tree matches the receipt. Run `asuite repair <ID>` before reinstalling. Doctor and install leave the caches in place.
+- `store-integrity` means the mismatch cannot be explained by added caches alone. Repair leaves the version untouched. Inspect it before restoring it. This includes a changed package file, a link or foreign file in an added cache, or new bytecode in a cache the package shipped.
+
+`asuite repair <ID>` checks every local version and preserves the current and previous selections. It removes the identified caches in place, even while the version is running, then verifies the full checksum again. The report lists the directories removed relative to each version (`removed_caches` in JSON). Python can recreate them on a later import.
+
+Modes inside a version contribute to its checksum. Changing them by hand can invalidate the installation. If a verified version needs permission repairs, Suite atomically replaces it with a copy you own, with group and other write access removed. A running process blocks this replacement. Any caches already removed still appear in the report.
 
 Like GC, repair skips and reports your processes when the operating system denies access to them. A skipped process could still hold an open file. Failure to list processes or any other inspection error prevents all swaps. The command reports each result and exits with an error if any version was refused. JSON output includes `permission_denied_pids` and `versions`. After repair, repeat the named sync if registration was refused.
 

@@ -30,6 +30,105 @@ fn idle(_: &Store, _: &[VersionRoot]) -> Result<Inspection> {
 }
 
 #[test]
+fn cache_removal_rechecks_the_directory_files_and_ancestors() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("suite"));
+    let _lock = store.lock().unwrap();
+    let root = loose(&store, "1.0.0");
+    let bin = root.join("bin");
+    let cache = bin.join("__pycache__");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("a.pyc"), "first").unwrap();
+    fs::write(cache.join("b.pyc"), "second").unwrap();
+    let receipt = read_receipt(&root.join(RECEIPT)).unwrap();
+    let InstalledTree::PythonCaches(caches) = inspect_tree(&root, &receipt).unwrap() else {
+        panic!("expected a generated cache");
+    };
+    let remove = || caches[0].remove(store.home(), &root);
+
+    let saved = temp.path().join("saved");
+    fs::rename(cache.join("b.pyc"), &saved).unwrap();
+    fs::write(cache.join("b.pyc"), "replacement").unwrap();
+    assert!(remove().is_err());
+    assert_eq!(fs::read(cache.join("a.pyc")).unwrap(), b"first");
+    assert_eq!(fs::read(cache.join("b.pyc")).unwrap(), b"replacement");
+    fs::rename(&saved, cache.join("b.pyc")).unwrap();
+
+    // Keep the original files (and their inodes) under a new directory.
+    fs::rename(&cache, &saved).unwrap();
+    fs::create_dir(&cache).unwrap();
+    for name in ["a.pyc", "b.pyc"] {
+        fs::hard_link(saved.join(name), cache.join(name)).unwrap();
+    }
+    assert!(remove().is_err());
+    assert_eq!(fs::read(cache.join("a.pyc")).unwrap(), b"first");
+    fs::remove_dir_all(&cache).unwrap();
+    fs::rename(&saved, &cache).unwrap();
+
+    // Redirect an ancestor to the very same directory outside the version.
+    // Identity checks alone would still match.
+    fs::rename(&bin, &saved).unwrap();
+    symlink(&saved, &bin).unwrap();
+    assert!(remove().is_err());
+    assert_eq!(fs::read(cache.join("b.pyc")).unwrap(), b"second");
+}
+
+#[test]
+fn cache_cleanup_preserves_the_independent_lockfile_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("suite"));
+    let lock = store.lock().unwrap();
+    let root = loose(&store, "1.0.0");
+    fs::write(root.join("bun.lock"), "local").unwrap();
+    let path = root.join(RECEIPT);
+    let mut receipt = read_receipt(&path).unwrap();
+    receipt.tree_sha256 = tree_digest(&root).unwrap();
+    receipt.lockfile_sha256 = Some("different".into());
+    fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    fs::create_dir(root.join("__pycache__")).unwrap();
+    fs::write(root.join("__pycache__/x.pyc"), "keep").unwrap();
+    let before = tree_digest(&root).unwrap();
+    let report = lock
+        .repair_with(fixture_catalog().get("fixture").unwrap(), idle, exchange)
+        .unwrap();
+    let row = &report.versions[0];
+    assert_eq!(row.state, "refused");
+    assert!(row.reason.as_ref().unwrap().contains("bun.lock"));
+    assert!(row.removed_caches.is_empty());
+    assert_eq!(tree_digest(&root).unwrap(), before);
+}
+
+#[test]
+fn a_live_loose_version_reports_cache_cleanup_even_when_exchange_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("suite"));
+    let lock = store.lock().unwrap();
+    let root = loose(&store, "1.0.0");
+    let before = tree_digest(&root).unwrap();
+    fs::create_dir(root.join("__pycache__")).unwrap();
+    fs::write(root.join("__pycache__/x.pyc"), "added").unwrap();
+    let _lease = process::lease(&lock, "fixture", &Version::new(1, 0, 0)).unwrap();
+    let report = lock
+        .repair_with(
+            fixture_catalog().get("fixture").unwrap(),
+            |store, _| {
+                assert_eq!(tree_digest(&root).unwrap(), before);
+                Ok(Inspection {
+                    live: process::leases(store)?,
+                    denied_pids: vec![],
+                })
+            },
+            |_, _| panic!("no exchange for a live version"),
+        )
+        .unwrap();
+    let row = &report.versions[0];
+    assert_eq!(row.state, "refused");
+    assert_eq!(row.removed_caches, [PathBuf::from("__pycache__")]);
+    assert!(row.reason.as_ref().unwrap().contains("in use"));
+    assert_eq!(tree_digest(&root).unwrap(), before);
+}
+
+#[test]
 fn repair_exchanges_only_the_loose_tree_and_preserves_receipt_fields_and_links() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("suite"));

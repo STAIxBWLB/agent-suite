@@ -13,7 +13,7 @@ use suite_catalog::{
     activate,
     catalog::Catalog,
     process,
-    store::{RECEIPT, Store, verify_tree},
+    store::{InstalledTree, RECEIPT, Store, inspect_tree},
 };
 use suite_hosts::paths::HostEnvironment;
 
@@ -172,12 +172,22 @@ pub fn doctor(
         let inspect_version = format!("find {} -print", shell_quote(&root.path));
         match receipt {
             Ok(receipt) => {
-                if let Err(error) = verify_tree(&root.path, &receipt) {
-                    findings.push(finding(
+                match inspect_tree(&root.path, &receipt) {
+                    Ok(InstalledTree::Verified) => {}
+                    Ok(InstalledTree::PythonCaches(caches)) => {
+                        let paths = caches.iter().map(|cache| cache.path.display().to_string())
+                            .collect::<Vec<_>>().join(", ");
+                        findings.push(finding(
+                            "store-python-cache",
+                            format!("{id} {version}: installed files match the receipt apart from added Python caches: {paths}"),
+                            format!("asuite repair {id}"),
+                        ));
+                    }
+                    Err(error) => findings.push(finding(
                         "store-integrity",
                         format!("{id} {version} failed its recorded digest: {error}. Restore or move the damaged version directory aside after its last process exits."),
                         &inspect_version,
-                    ));
+                    )),
                 }
                 if let Some(tool) = catalog.get(id)
                     && receipt.source != tool.source

@@ -22,9 +22,10 @@ use tempfile::{Builder, TempDir};
 mod permissions;
 mod repair;
 pub use permissions::first_loose_path;
-pub use repair::{RepairOutcome, RepairReport};
+pub use repair::{PythonCache, RepairOutcome, RepairReport};
 
 pub const RECEIPT: &str = ".suite.json";
+const PYTHON_CACHE: &str = "__pycache__";
 
 #[derive(Deserialize, Serialize)]
 pub struct InstallReceipt {
@@ -292,7 +293,13 @@ impl LockedStore<'_> {
                 )
                 .into());
             }
-            verify_tree(&into, &receipt)?;
+            if let InstalledTree::PythonCaches(_) = inspect_tree(&into, &receipt)? {
+                return Err(format!(
+                    "{} {version} contains added Python bytecode. Run asuite repair {} before reinstalling",
+                    tool.id, tool.id
+                )
+                .into());
+            }
             verify_binaries(&into, tool, &receipt.binaries)?;
             return Ok(receipt);
         }
@@ -355,10 +362,41 @@ fn read_receipt(path: &Path) -> Result<InstallReceipt> {
 
 pub fn verify_tree(root: &Path, receipt: &InstallReceipt) -> Result<()> {
     compare_digest("tree", &receipt.tree_sha256, &tree_digest(root)?)?;
+    verify_lockfile(root, receipt)
+}
+
+fn verify_lockfile(root: &Path, receipt: &InstallReceipt) -> Result<()> {
     if let Some(expected) = &receipt.lockfile_sha256 {
         compare_digest("bun.lock", expected, &file_digest(&root.join("bun.lock"))?)?;
     }
     Ok(())
+}
+
+#[must_use]
+pub enum InstalledTree {
+    Verified,
+    PythonCaches(Vec<PythonCache>),
+}
+
+/// Only diagnose an installed tree. Staging and post-repair checks always use
+/// verify_tree, which includes every cache in the digest.
+pub fn inspect_tree(root: &Path, receipt: &InstallReceipt) -> Result<InstalledTree> {
+    let strict = tree_digest(root)?;
+    let result = match compare_digest("tree", &receipt.tree_sha256, &strict) {
+        Ok(()) => InstalledTree::Verified,
+        Err(mismatch) => {
+            let mut caches = Vec::new();
+            let reduced = hash_tree(root, Some(&mut caches));
+            if caches.is_empty()
+                || !reduced.is_ok_and(|hash| receipt.tree_sha256.eq_ignore_ascii_case(&hash))
+            {
+                return Err(mismatch);
+            }
+            InstalledTree::PythonCaches(caches)
+        }
+    };
+    verify_lockfile(root, receipt)?;
+    Ok(result)
 }
 
 pub(crate) fn compare_digest(label: &str, expected: &str, actual: &str) -> Result<()> {
@@ -380,9 +418,13 @@ fn hash_field(digest: &mut Sha256, data: &[u8]) {
 }
 
 fn tree_digest(root: &Path) -> Result<String> {
+    hash_tree(root, None)
+}
+
+fn hash_tree(root: &Path, skipped: Option<&mut Vec<PythonCache>>) -> Result<String> {
     let mut digest = Sha256::new();
     let canonical = root.canonicalize()?;
-    hash_dir(root, root, &canonical, &mut digest)?;
+    hash_dir(root, root, &canonical, &mut digest, skipped)?;
     Ok(format!("{:x}", digest.finalize()))
 }
 
@@ -394,19 +436,32 @@ fn sorted_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn hash_dir(root: &Path, dir: &Path, canonical: &Path, digest: &mut Sha256) -> Result<()> {
+fn hash_dir(
+    root: &Path,
+    dir: &Path,
+    canonical: &Path,
+    digest: &mut Sha256,
+    mut skipped: Option<&mut Vec<PythonCache>>,
+) -> Result<()> {
     for path in sorted_entries(dir)? {
         let relative = path.strip_prefix(root)?;
         if relative == Path::new(RECEIPT) {
             continue;
         }
-        hash_field(digest, relative.as_os_str().as_bytes());
         let metadata = fs::symlink_metadata(&path)?;
+        if let Some(found) = skipped.as_deref_mut()
+            && metadata.is_dir()
+            && path.file_name().is_some_and(|name| name == PYTHON_CACHE)
+        {
+            found.push(PythonCache::inspect(root, relative)?);
+            continue;
+        }
+        hash_field(digest, relative.as_os_str().as_bytes());
         digest.update((metadata.permissions().mode() & 0o777).to_be_bytes());
         let kind = metadata.file_type();
         if kind.is_dir() {
             digest.update(b"d");
-            hash_dir(root, &path, canonical, digest)?;
+            hash_dir(root, &path, canonical, digest, skipped.as_deref_mut())?;
         } else if kind.is_file() {
             digest.update(b"f");
             digest.update(metadata.len().to_be_bytes());

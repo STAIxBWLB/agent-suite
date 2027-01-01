@@ -1,11 +1,18 @@
-//! Rebuild loose versions offline. Only an atomic exchange publishes a copy.
+//! Remove proven cache additions in place. Only an atomic exchange publishes
+//! a copy with repaired permissions.
 use super::*;
 use crate::{
     activate,
     process::{self, Inspection, VersionRoot},
 };
-use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::os::unix::fs::symlink;
+use rustix::{
+    fd::OwnedFd,
+    fs::{
+        AtFlags, CWD, Dev, Dir, FileType, Mode, OFlags, RenameFlags, fstat, open, openat,
+        renameat_with, statat, unlinkat,
+    },
+};
+use std::{ffi::CString, os::unix::fs::symlink};
 
 #[derive(Debug, Default, Serialize)]
 pub struct RepairReport {
@@ -17,8 +24,86 @@ pub struct RepairReport {
 pub struct RepairOutcome {
     pub version: Version,
     pub state: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_caches: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+// Bind the diagnosis to the directory and files observed on the second walk.
+// A process using the version can write bytecode without taking the store lock.
+#[derive(PartialEq)]
+pub struct PythonCache {
+    pub path: PathBuf,
+    directory: (Dev, u64),
+    files: BTreeMap<CString, (Dev, u64)>,
+}
+
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+
+fn open_directory(root: &Path, relative: &Path) -> Result<OwnedFd> {
+    let mut dir = open(root, DIRECTORY, Mode::empty())?;
+    for name in relative {
+        dir = openat(&dir, name, DIRECTORY, Mode::empty())?;
+    }
+    Ok(dir)
+}
+
+impl PythonCache {
+    pub(super) fn inspect(root: &Path, relative: &Path) -> Result<Self> {
+        Self::snapshot(&open_directory(root, relative)?, relative)
+    }
+
+    fn snapshot(dir: &OwnedFd, relative: &Path) -> Result<Self> {
+        let stat = fstat(dir)?;
+        let mut files = BTreeMap::new();
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let file = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if !name.to_bytes().ends_with(b".pyc")
+                || FileType::from_raw_mode(file.st_mode) != FileType::RegularFile
+            {
+                return Err(format!("unexpected entry in {}", relative.display()).into());
+            }
+            files.insert(name.to_owned(), (file.st_dev, file.st_ino));
+        }
+        Ok(Self {
+            path: relative.to_owned(),
+            directory: (stat.st_dev, stat.st_ino),
+            files,
+        })
+    }
+
+    fn remove(&self, home: &Path, installed: &Path) -> Result<()> {
+        let relative = installed.strip_prefix(home)?.join(&self.path);
+        let parent = open_directory(home, relative.parent().ok_or("missing cache parent")?)?;
+        let dir = openat(&parent, PYTHON_CACHE, DIRECTORY, Mode::empty())?;
+        if Self::snapshot(&dir, &self.path)? != *self {
+            return Err("cache changed during repair".into());
+        }
+        // Never recursively remove a path. A new entry must block rmdir,
+        // and neither a replaced ancestor nor a symlink can redirect unlinkat.
+        for (file, identity) in &self.files {
+            let stat = statat(&dir, file, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (stat.st_dev, stat.st_ino) != *identity {
+                return Err("bytecode changed during repair".into());
+            }
+            unlinkat(&dir, file, AtFlags::empty())?;
+        }
+        let stat = statat(&parent, PYTHON_CACHE, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (stat.st_dev, stat.st_ino) != self.directory {
+            return Err("cache directory changed during repair".into());
+        }
+        unlinkat(&parent, PYTHON_CACHE, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
 }
 
 impl LockedStore<'_> {
@@ -49,9 +134,10 @@ impl LockedStore<'_> {
             let mut row = RepairOutcome {
                 version,
                 state: "unchanged",
+                removed_caches: Vec::new(),
                 reason: None,
             };
-            match prepare(store, tool, &row.version) {
+            match prepare(store, tool, &mut row) {
                 Ok(None) => {}
                 Ok(Some((root, copy))) => {
                     roots.push(root);
@@ -126,8 +212,9 @@ impl LockedStore<'_> {
 fn prepare(
     store: &Store,
     tool: &Tool,
-    version: &Version,
+    row: &mut RepairOutcome,
 ) -> Result<Option<(VersionRoot, TempDir)>> {
+    let version = &row.version;
     let installed = store.version_dir(&tool.id, version);
     let metadata = fs::symlink_metadata(&installed)?;
     require_version_directory(store, tool, version, &metadata)?;
@@ -141,7 +228,16 @@ fn prepare(
     if receipt.version != *version || receipt.source != tool.source {
         return Err(format!("receipt version or source mismatch at {}", path.display()).into());
     }
-    verify_tree(&installed, &receipt)?;
+    if let InstalledTree::PythonCaches(caches) = inspect_tree(&installed, &receipt)? {
+        for cache in caches {
+            cache
+                .remove(store.home(), &installed)
+                .map_err(|e| format!("cannot remove {}: {e}", cache.path.display()))?;
+            row.removed_caches.push(cache.path);
+        }
+        verify_tree(&installed, &receipt)?;
+        row.state = "repaired";
+    }
     verify_binaries(&installed, tool, &receipt.binaries)?;
     if first_loose_path(&installed)?.is_none() {
         return Ok(None);

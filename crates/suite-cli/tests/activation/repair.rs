@@ -1,13 +1,161 @@
 //! Follow the diagnostics as a user of a pre-existing loose install would.
 use super::*;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, symlink};
 use suite_catalog::{
     process,
-    store::{RECEIPT, first_loose_path},
+    store::{RECEIPT, first_loose_path, verify_tree},
 };
 
 fn mode(path: &Path, bits: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+}
+
+fn add_cache(parent: &Path) {
+    let cache = parent.join("__pycache__");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("x.pyc"), "bytecode").unwrap();
+}
+
+#[test]
+fn python_cache_on_a_live_version_is_diagnosed_then_removed_only_by_repair() {
+    let f = with_plugin();
+    let package = f.store.package_dir("ajob");
+    let root = package.join("0.5.0");
+    let version = "0.5.0".parse().unwrap();
+    let receipt = f.store.read_receipt("ajob", &version).unwrap();
+    let before = home_snapshot(&package);
+    let inode = root.metadata().unwrap().ino();
+    let _lease = process::lease(&f.store.lock().unwrap(), "ajob", &version).unwrap();
+    add_cache(&root);
+    add_cache(&root.join("console"));
+    let dirty = home_snapshot(&package);
+    assert!(verify_tree(&root, &receipt).is_err());
+
+    let report = f.checked(&["doctor", "--read-only", "--json"]);
+    let findings = report["findings"].as_array().unwrap();
+    let cache = findings
+        .iter()
+        .find(|r| r["code"] == "store-python-cache")
+        .expect("cache finding");
+    assert_eq!(cache["repair"], "asuite repair ajob");
+    let detail = cache["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("ajob 0.5.0") && detail.contains("console/__pycache__"),
+        "{detail}"
+    );
+    assert_eq!(detail.matches("__pycache__").count(), 2);
+    assert!(findings.iter().all(|r| r["code"] != "store-integrity"));
+    let install = f.run(&["install", "ajob", "--version", "0.5.0"]);
+    assert!(!install.status.success());
+    let message = String::from_utf8(install.stderr).unwrap();
+    assert!(message.contains("asuite repair ajob"), "{message}");
+    assert_eq!(home_snapshot(&package), dirty);
+
+    let result = f.checked(&["repair", "ajob", "--json"]);
+    assert_eq!(
+        result["versions"][1],
+        json!({
+            "version": "0.5.0", "state": "repaired",
+            "removed_caches": ["__pycache__", "console/__pycache__"]
+        })
+    );
+    assert_eq!(root.metadata().unwrap().ino(), inode);
+    assert_eq!(home_snapshot(&package), before);
+    verify_tree(&root, &receipt).unwrap();
+    let again = f.checked(&["repair", "ajob", "--json"]);
+    assert_eq!(
+        again["versions"][1],
+        json!({"version":"0.5.0", "state":"unchanged"})
+    );
+}
+
+#[test]
+fn python_cache_with_other_changes_never_allows_partial_cleanup() {
+    let f = Fixture::new(
+        r#"version = 1
+[[tools]]
+id = "addon"
+kind = "release"
+source = "example/addon"
+binaries = ["addon"]
+"#,
+    );
+    let package = f.store.package_dir("addon");
+    let cases = [
+        "changed",
+        "missing",
+        "link",
+        "foreign",
+        "linked-file",
+        "subdir",
+        "shipped",
+    ];
+    for (index, case) in cases.into_iter().enumerate() {
+        let version = format!("1.0.{index}");
+        f.stage_with("addon", &version, "exit 0", None, |root| {
+            fs::create_dir(root.join("lib")).unwrap();
+            if case == "shipped" {
+                add_cache(root);
+            }
+        });
+        let root = package.join(version);
+        // A second, valid cache must survive any mismatch elsewhere.
+        add_cache(&root.join("lib"));
+        let cache = root.join("__pycache__");
+        match case {
+            "link" => symlink("lib/__pycache__", cache).unwrap(),
+            "shipped" => fs::write(cache.join("new.pyc"), "extra").unwrap(),
+            other => {
+                add_cache(&root);
+                match other {
+                    "changed" => fs::write(root.join("addon"), "changed").unwrap(),
+                    "missing" => fs::remove_file(root.join("addon")).unwrap(),
+                    "foreign" => fs::write(cache.join("notes"), "keep").unwrap(),
+                    "linked-file" => symlink("../addon", cache.join("other.pyc")).unwrap(),
+                    "subdir" => fs::create_dir(cache.join("nested.pyc")).unwrap(),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    let before = home_snapshot(&package);
+    let report = f.checked(&["doctor", "--read-only", "--json"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|r| r["code"] == "store-integrity")
+            .count(),
+        cases.len()
+    );
+    assert!(findings.iter().all(|r| r["code"] != "store-python-cache"));
+    let result = f.run(&["repair", "addon", "--json"]);
+    assert!(!result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let rows = report["versions"].as_array().unwrap();
+    assert_eq!(rows.len(), cases.len());
+    assert!(
+        rows.iter()
+            .all(|r| r["state"] == "refused" && r.get("removed_caches").is_none())
+    );
+    assert_eq!(home_snapshot(&package), before);
+}
+
+#[test]
+fn python_cache_cleanup_precedes_permission_repair() {
+    let f = with_plugin();
+    let root = f.store.package_dir("ajob").join("0.5.0");
+    mode(&root, 0o775);
+    add_cache(&root);
+    let result = f.run(&["repair", "ajob"]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success(), "{text}");
+    assert!(
+        text.contains("0.5.0") && text.contains("repaired") && text.contains("__pycache__"),
+        "{text}"
+    );
+    assert!(!root.join("__pycache__").exists());
+    assert_eq!(first_loose_path(&root).unwrap(), None);
 }
 
 fn advice(f: &Fixture, path: &Path) -> String {

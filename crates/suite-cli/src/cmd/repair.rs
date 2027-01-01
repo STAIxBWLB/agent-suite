@@ -19,6 +19,9 @@ pub(super) fn run(context: &Context, id: &str, json: bool) -> Result<()> {
                 &format!("{id} {}  {}", row.version, row.state),
                 Some(Role::Value),
             );
+            for path in &row.removed_caches {
+                report.note(&format!("Removed {}", path.display()), Some(Role::Value));
+            }
             if let Some(reason) = &row.reason {
                 report.note(reason, Some(Role::Hint));
             }

@@ -108,7 +108,7 @@ enum Command {
     },
     /// Remove inactive versions after checking running processes.
     Gc(gc::Options),
-    /// Repair unsafe package ownership and write permissions offline.
+    /// Remove added Python caches and repair unsafe ownership and permissions offline.
     Repair {
         #[arg(value_name = "ID")]
         id: String,

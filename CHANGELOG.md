@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.51
+
 - The catalog pins `ajob` 0.5.0, the first release with a panel for the agent-hub console. Without an explicit version, ajob installs and updates now require 0.5.0 or later. `asuite sync --tools ajob --apply` registers the panel together with the read-only MCP server. Scheduled jobs stay on the version that installed them, so see [Install ajob on request](README.md#install-ajob-on-request) before you update.
 
 ## 0.1.50

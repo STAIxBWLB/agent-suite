@@ -1,0 +1,25 @@
+{
+  "consolePlugin": {
+    "api": 1,
+    "path": "console/plugin.ts"
+  },
+  "mcp": {
+    "server": "ajob",
+    "shared": false,
+    "tools": [
+      {
+        "name": "ajob_status",
+        "readOnly": true
+      },
+      {
+        "name": "ajob_next",
+        "readOnly": true
+      },
+      {
+        "name": "ajob_receipts",
+        "readOnly": true
+      }
+    ]
+  },
+  "version": "0.5.0"
+}

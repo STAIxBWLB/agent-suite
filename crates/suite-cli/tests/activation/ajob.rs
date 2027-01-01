@@ -1,7 +1,12 @@
 use super::{Fixture, Value, binary_release::BinaryRelease, find, home_snapshot, json};
 use std::fs;
 
+pub(super) const VERSION: &str = "0.5.0";
+/// The last release without a console plugin.
+pub(super) const OLDER: &str = "0.4.0";
 pub(super) const MANIFEST: &str =
+    include_str!("../../../../contracts/agent-jobs-v0.5.0/manifest.json");
+pub(super) const OLDER_MANIFEST: &str =
     include_str!("../../../../contracts/agent-jobs-v0.4.0/manifest.json");
 
 const AJOB: BinaryRelease = BinaryRelease {
@@ -16,24 +21,33 @@ fn ajob_bundled_preview() {
 
 #[test]
 fn ajob_manifest_lifecycle() {
-    AJOB.lifecycle("0.1.0", "0.4.0", |manifest, version, actions| {
+    AJOB.lifecycle("0.1.0", VERSION, |manifest, version, actions| {
         if version == "0.1.0" {
             assert!(manifest.is_none());
             assert_eq!(actions, &json!([]));
             return;
         }
-        let mcp = manifest.unwrap().mcp.as_ref().unwrap();
+        let manifest = manifest.unwrap();
+        assert_eq!(
+            manifest.console_plugin.as_ref().unwrap().path,
+            "console/plugin.ts"
+        );
+        let mcp = manifest.mcp.as_ref().unwrap();
         let published: Value = serde_json::from_str(MANIFEST).unwrap();
         assert_eq!(json!(mcp.tools), published["mcp"]["tools"]);
-        assert_eq!(actions.as_array().unwrap().len(), 2);
-        for host in ["claude", "codex"] {
-            assert_eq!(find(actions, host, "ajob")["change"], "add");
+        assert_eq!(actions.as_array().unwrap().len(), 3, "{actions}");
+        // The sync names the console, so the preview also registers the panel.
+        for target in ["claude", "codex", "console"] {
+            assert_eq!(find(actions, target, "ajob")["change"], "add");
         }
     });
 }
 
+/// A release without a console plugin, so that a sync concerns the hosts only.
+/// `ajob_console` adds the plugin.
 pub(super) fn installed() -> Fixture {
-    let f = AJOB.installed_fixture();
+    let f = AJOB.fixture();
+    AJOB.install_version_into(&f, OLDER);
     fs::create_dir(f.home.join(".claude")).unwrap();
     f
 }

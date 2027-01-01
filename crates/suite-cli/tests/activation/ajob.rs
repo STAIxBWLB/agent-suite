@@ -35,9 +35,10 @@ fn ajob_manifest_lifecycle() {
         let mcp = manifest.mcp.as_ref().unwrap();
         let published: Value = serde_json::from_str(MANIFEST).unwrap();
         assert_eq!(json!(mcp.tools), published["mcp"]["tools"]);
-        assert_eq!(actions.as_array().unwrap().len(), 2);
-        for host in ["claude", "codex"] {
-            assert_eq!(find(actions, host, "ajob")["change"], "add");
+        assert_eq!(actions.as_array().unwrap().len(), 3, "{actions}");
+        // The sync names the console, so the preview also registers the panel.
+        for target in ["claude", "codex", "console"] {
+            assert_eq!(find(actions, target, "ajob")["change"], "add");
         }
     });
 }

@@ -154,10 +154,11 @@ tools = [
 id = "ajob"
 kind = "release"
 source = "STAIxBWLB/agent-jobs"
-pin = "0.4.0"
+pin = "0.5.0"
 binaries = ["ajob"]
 include_in_all = false
 shim = false
+console_plugin = { path = "console/plugin.ts", api = 1 }
 
 [tools.mcp]
 server = "ajob"

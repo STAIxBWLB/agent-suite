@@ -388,6 +388,7 @@ mod tests {
     fn ajob_release_assets_match_the_published_checksums() {
         check_release_assets("ajob", "agent-jobs", Version::new(0, 1, 0));
         check_release_assets("ajob", "agent-jobs", Version::new(0, 4, 0));
+        check_release_assets("ajob", "agent-jobs", Version::new(0, 5, 0));
     }
 
     #[test]

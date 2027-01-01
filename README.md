@@ -141,11 +141,11 @@ The archive includes the API 1 console plugin at `console/plugin.ts`. It needs `
 
 ### Install ajob on request
 
-The [agent-jobs 0.4.0 release](https://github.com/STAIxBWLB/agent-jobs/releases/tag/v0.4.0) supports arm64 and x86_64 on macOS and Linux (GNU). The bundled catalog excludes `ajob` from `asuite install --all`.
+The [agent-jobs 0.5.0 release](https://github.com/STAIxBWLB/agent-jobs/releases/tag/v0.5.0) supports arm64 and x86_64 on macOS and Linux (GNU). The bundled catalog excludes `ajob` from `asuite install --all`.
 
 ```sh
-asuite install ajob --version 0.4.0 --dry-run
-asuite install ajob --version 0.4.0
+asuite install ajob --version 0.5.0 --dry-run
+asuite install ajob --version 0.5.0
 asuite list --local
 command -v ajob
 ajob --version
@@ -155,9 +155,11 @@ Installation runs no job command, registers no scheduler or service, and leaves 
 
 An existing `~/.local/bin/ajob` stays in place. To switch a standalone symlink to Suite, check its target before running the version-specific `--adopt` command printed by the installer. The JSON report includes that command in `ajob_takeover`. Suite refuses to adopt a regular file.
 
-Without `--version`, `asuite install ajob` selects the latest release at or above 0.4.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Versions 0.1.0 to 0.3.0 have no manifest and no MCP server. Before rolling back to one of them, undo the registration with `asuite sync --tools ajob --undo`. Antigravity registers ajob per host project, so also run `asuite sync --hosts agy --tools ajob --workspace <project> --undo` for each project you registered. That `<project>` is the Antigravity project, not the job workspace in `[tools.ajob]`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
+Without `--version`, `asuite install ajob` selects the latest release at or above 0.5.0. Upgrade with `asuite update ajob`. Once active, ajob also participates in `asuite update`. Versions 0.1.0 to 0.3.0 have no manifest and no MCP server. Before rolling back to one of them, undo the registration with `asuite sync --tools ajob --undo`. Antigravity registers ajob per host project, so also run `asuite sync --hosts agy --tools ajob --workspace <project> --undo` for each project you registered. That `<project>` is the Antigravity project, not the job workspace in `[tools.ajob]`. Preview a rollback with `asuite rollback ajob --dry-run`, then use `asuite rollback ajob` to switch new invocations to the previous installed version. Running processes keep their original version.
 
-The [0.4.0 manifest](contracts/agent-jobs-v0.4.0/manifest.json) declares three read-only MCP tools, `ajob_status`, `ajob_next` and `ajob_receipts`. Suite registers ajob only when you name it. Preview with `asuite sync --tools ajob` and register with `asuite sync --tools ajob --apply`. Default sync ignores the workspace setting and preserves existing ajob entries.
+Scheduled jobs also keep the version that installed them, because each timer names the path of that binary. After an update or a rollback, the active `ajob` reports their registrations as drift and installs no further jobs in that workspace. To move them, remove the registrations with `ajob rollback` before the update and run `ajob install` after it. Preview both commands first. Do not run `asuite gc` while a timer still uses an older version: it does not check timers and can remove that binary.
+
+The [0.5.0 manifest](contracts/agent-jobs-v0.5.0/manifest.json) declares three read-only MCP tools, `ajob_status`, `ajob_next` and `ajob_receipts`. Suite registers ajob only when you name it. Preview with `asuite sync --tools ajob` and register with `asuite sync --tools ajob --apply`. Default sync ignores the workspace setting and preserves existing ajob entries.
 
 The server reads one job workspace. Choose how it finds it:
 
@@ -174,7 +176,7 @@ The server reads one job workspace. Choose how it finds it:
 
 After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools ajob --undo`. `asuite doctor` prints what to add when the setting is missing.
 
-A later ajob release can include a panel for the agent-hub console; 0.4.0 has none. When the active release declares one and the console is installed, the same named sync also registers the panel and writes the workspace setting to `console/workspaces/ajob.json` in the agent-hub home (`~/.agenthub` or `$AGENTHUB_HOME`), where the console reads it. Restart the console after a change.
+ajob 0.5.0 includes a panel for the agent-hub console that lists the jobs of the workspace; earlier releases have none. When the active release declares a panel and the console is installed, the same named sync also registers the panel and writes the workspace setting to `console/workspaces/ajob.json` in the agent-hub home (`~/.agenthub` or `$AGENTHUB_HOME`), where the console reads it. Restart the console after a change.
 
 - The file follows the setting. If you remove the setting, the next named apply removes the file and keeps the panel registered. `asuite status` and `asuite doctor` report a file that no longer matches.
 - Suite skips a workspace file that it did not write, and refuses to replace one that was edited since. To let Suite write it again, delete the file and repeat the named apply. It also refuses a `console/workspaces` directory that others own or can write to, because the console ignores it.

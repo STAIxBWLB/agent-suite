@@ -26,7 +26,7 @@ impl BinaryRelease {
         match self.id {
             "achan" => (achan::VERSION, "0.1.6"),
             "abot" | "atask" => ("0.2.0", "0.2.1"),
-            _ => ("0.4.0", "0.4.1"),
+            _ => (ajob::VERSION, "0.5.1"),
         }
     }
 
@@ -119,7 +119,7 @@ esac
         let calls = if self.id == "atask"
             || matches!(
                 (self.id, version),
-                ("achan", "0.1.1" | achan::VERSION) | ("ajob", "0.4.0")
+                ("achan", "0.1.1" | achan::VERSION) | ("ajob", ajob::OLDER | ajob::VERSION)
             ) {
             &PROBE[..1]
         } else {
@@ -133,7 +133,8 @@ esac
             ("abot", "0.2.0") => Some(abot::MANIFEST),
             ("achan", "0.1.1") => Some(achan::OLDER_MANIFEST),
             ("achan", achan::VERSION) => Some(achan::MANIFEST),
-            ("ajob", "0.4.0") => Some(ajob::MANIFEST),
+            ("ajob", ajob::OLDER) => Some(ajob::OLDER_MANIFEST),
+            ("ajob", ajob::VERSION) => Some(ajob::MANIFEST),
             ("atask", "0.1.0") => Some(atask::OLDER_MANIFEST),
             ("atask", "0.2.0") => Some(atask::MANIFEST),
             _ => None,
@@ -187,11 +188,14 @@ esac
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         fs::copy(&binary, dir.join("extra").join(id)).unwrap();
         let mut files = files.to_vec();
-        if id == "achan" && matches!(version, "0.1.1" | achan::VERSION) {
+        if matches!(
+            (id, version),
+            ("achan", "0.1.1" | achan::VERSION) | ("ajob", ajob::VERSION)
+        ) {
             fs::create_dir_all(dir.join("console")).unwrap();
             fs::write(dir.join("console/plugin.ts"), "// fixture\n").unwrap();
             files.push("console/plugin.ts");
-            if version == achan::VERSION {
+            if id == "achan" && version == achan::VERSION {
                 for name in achan::SKILLS {
                     let skill = dir.join("skills").join(name);
                     fs::create_dir_all(&skill).unwrap();

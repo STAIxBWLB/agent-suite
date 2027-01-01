@@ -34,7 +34,6 @@ fn stage_plugin(f: &Fixture, version: &str) {
 fn stage_plugin_with(f: &Fixture, version: &str, version_mode: u32) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     manifest["version"] = json!(version);
-    manifest["console_plugin"] = json!({"path": "console/plugin.ts", "api": 1});
     let body = format!("echo 'ajob {version}'");
     f.stage_with("ajob", version, &body, Some(manifest), |root| {
         fs::create_dir(root.join("console")).unwrap();

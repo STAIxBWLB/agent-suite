@@ -96,13 +96,16 @@ impl Tool {
             .unwrap_or(&self.id)
     }
 
+    /// Earlier achan panels declare the same API but only read ACHAN_WORKSPACE.
+    pub fn needs_achan_console_update(&self, version: &Version) -> bool {
+        self.id == "achan"
+            && self.uses_workspace()
+            && version.cmp_precedence(&Version::new(0, 1, 12)).is_lt()
+    }
+
     pub fn plugin_for<'a>(&'a self, manifest: Option<&'a Manifest>) -> Option<&'a ConsolePlugin> {
-        // achan reads ACHAN_WORKSPACE, not the workspace that the console passes.
-        if self.uses_workspace() && self.id == "achan" {
-            return None;
-        }
-        // The releases ajob 0.1.0 to 0.4.0 without a plugin stay selectable.
         manifest
+            .filter(|m| !self.needs_achan_console_update(&m.version))
             .and_then(|m| m.console_plugin.as_ref())
             .or_else(|| {
                 self.console_plugin
@@ -254,6 +257,32 @@ pub(crate) fn valid_name(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn achan_console_needs_a_supported_version_and_a_declared_panel() {
+        let catalog = Catalog::parse(DEFAULT_CATALOG).unwrap();
+        let tool = catalog.get("achan").unwrap();
+        let mut manifest = Manifest::parse(include_bytes!(
+            "../../../contracts/agent-channels-v0.1.5/manifest.json"
+        ))
+        .unwrap();
+        assert!(tool.plugin_for(None).is_none());
+        for (version, supported) in [
+            ("0.1.11", false),
+            ("0.1.12-rc.1", false),
+            ("0.1.12", true),
+            ("0.1.13", true),
+        ] {
+            manifest.version = version.parse().unwrap();
+            assert_eq!(
+                tool.plugin_for(Some(&manifest)).is_some(),
+                supported,
+                "{version}"
+            );
+        }
+        manifest.console_plugin = None;
+        assert!(tool.plugin_for(Some(&manifest)).is_none());
+    }
 
     #[test]
     fn a_case_variant_of_the_asuite_alias_is_refused() {

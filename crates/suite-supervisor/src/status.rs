@@ -135,6 +135,7 @@ pub fn status(
             .cloned()
             .collect();
         if let Some(version) = &current {
+            findings.extend(crate::doctor::achan_console(tool, version));
             let marker = snapshot::stale_path(store, id, version);
             match marker.try_exists() {
                 // Nothing reads or recaptures a snapshot without the shim.
@@ -1042,8 +1043,7 @@ fn console_undo(id: &str, path: &Path, conflict: Option<&Path>) -> Finding {
     }
 }
 
-/// A registration of another version that stays after a rollback to a version
-/// without a plugin.
+/// A registration left after a rollback to a release without a compatible panel.
 fn console_unprovided(
     store: &Store,
     tool: &Tool,
@@ -1064,7 +1064,7 @@ fn console_unprovided(
     Some(finding(
         "console-version-skew",
         format!(
-            "{} is the console plugin of another version, and {id} {version} has none",
+            "{} registers another version's panel. {id} {version} has no compatible panel.",
             file.display()
         ),
         format!("asuite sync --hosts console --tools {id} --undo"),
@@ -1102,7 +1102,7 @@ fn console_workspace(
         Ok(None) => return None,
         Ok(Some(_)) if plugin.is_none() => (
             format!(
-                "{} is left from a console plugin, and the active {id} has none",
+                "{} is left from a console plugin. The active {id} has no compatible panel.",
                 file.display()
             ),
             undo,

@@ -1394,9 +1394,8 @@ fn console_actions(
         }
         if let Some(removed) = removed {
             actions.extend(removed);
-        } else if options.undo && !refused && tool.uses_workspace() && id != "achan" {
+        } else if options.undo && !refused && tool.uses_workspace() {
             // Without a registration, the file can still be there on its own.
-            // achan has no console plugin, so no such file is its own.
             actions.extend(workspace_file(id, name));
         }
     }
@@ -1463,7 +1462,7 @@ pub(super) fn refresh_console(
         }
         if unprovided {
             warnings.push(format!(
-                "{}: {id} {version} has no console plugin, so the console still loads the one of another version; run asuite sync --hosts console --tools {id} --undo to remove it, then restart the console",
+                "{}: {id} {version} has no compatible console plugin. The console still loads another version's panel. Run asuite sync --hosts console --tools {id} --undo to remove it, then restart the console",
                 file.display()
             ));
         }

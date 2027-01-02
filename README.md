@@ -137,7 +137,11 @@ Keep the legacy catalog skills `io-gws`, `io-mso`, `io-telegram`, `io-kakao`, `i
 
 After changing or removing the setting, repeat the named preview and apply commands. Suite updates only its own entries and reports any foreign entry it skips. An invalid setting stops named sync before it writes any host file. To restore the previous host settings, run `asuite sync --tools achan --undo`.
 
-The archive includes the API 1 console plugin at `console/plugin.ts`. It needs `ACHAN_WORKSPACE`, which the console registration format cannot pass to an individual plugin. Suite leaves the plugin unregistered in both modes. Run `asuite doctor` for setup guidance.
+The Channels panel needs [achan 0.1.12](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.12) or later to read the workspace passed by agent-console 0.4.5 or later. If you installed an older achan, run `asuite update achan` first. With the console installed, preview with `asuite sync --tools achan` and repeat with `--apply` to register the panel alongside the MCP entries and skills. Add `--hosts console` to target just the panel. Restart the console after a change.
+
+- Suite writes the `[tools.achan]` workspace to `console/workspaces/achan.json` in the agent-hub home (`~/.agenthub` or `$AGENTHUB_HOME`). If you remove the setting, the next named apply removes the file and keeps the panel registered. The panel falls back to `ACHAN_WORKSPACE` when the console passes no workspace.
+- Suite skips a workspace file you wrote by hand and refuses to overwrite a file you edited after Suite wrote it. Default sync leaves the panel and workspace file alone.
+- After a rollback to achan before 0.1.12, the console still loads the newer panel. Run `asuite sync --hosts console --tools achan --undo` to remove the registration and Suite's workspace file, then restart the console.
 
 ### Install ajob on request
 

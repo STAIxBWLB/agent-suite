@@ -1,6 +1,8 @@
 use super::{Fixture, Value, binary_release::BinaryRelease, find, home_snapshot, json};
 use std::fs;
 
+mod achan_console;
+
 pub(super) const VERSION: &str = "0.1.5";
 pub(super) const SKILLS: [&str; 4] = ["achan-fetch", "achan-file", "achan-send", "achan-triage"];
 pub(super) const MANIFEST: &str =
@@ -170,7 +172,8 @@ fn achan_workspace_sync() {
             findings
                 .iter()
                 .any(|x| x["code"] == "achan-console-unavailable"
-                    && x["detail"].as_str().unwrap().contains("ACHAN_WORKSPACE"))
+                    && x["detail"].as_str().unwrap().contains("ACHAN_WORKSPACE")
+                    && x["repair"] == "asuite update achan")
         );
         assert!(
             !findings

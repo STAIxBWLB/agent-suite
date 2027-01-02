@@ -4,8 +4,10 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.54
+
 - With achan 0.1.12 or later, `asuite sync --tools achan --apply` registers the Channels panel and passes the `[tools.achan]` workspace through agent-console 0.4.5 or later. Restart the console after syncing. Default sync leaves the panel alone.
-- The vmem minimum is now 0.26.7. For projects with aliases, `vmem promote-from-amem` lists and links entries saved under older keys using the current project key. This requires agent-mem 0.52.0 or later. The compiled vmem executable still bundles agent-mem 0.73.0.
+- The vmem minimum is now 0.26.7. For projects with aliases, `vmem promote-from-amem` lists and links entries saved under older keys using the current project key. This requires agent-mem 0.52.0 or later. The compiled vmem executable still bundles agent-mem 0.73.0. `--all-projects` now refuses a missing memory home or one without a generation profile, and `--link-to` is refused with `PII_POLICY` when the vault's PII policy has members that vmem does not know. Scripts that relied on those calls succeeding can now fail.
 
 ## 0.1.53
 

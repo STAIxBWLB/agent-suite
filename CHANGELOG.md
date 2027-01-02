@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.52
+
 - When Python adds `__pycache__` directories to an installed version, `asuite doctor` lists them under `store-python-cache` if all installed files still match the receipt. Run `asuite repair <ID>` to remove those caches without stopping the tool or changing versions. Install now suggests this command when it refuses to reuse the version.
 
 ## 0.1.51

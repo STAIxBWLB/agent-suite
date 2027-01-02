@@ -4,6 +4,8 @@ One section per published release, newest first. Dates and archives are on the [
 
 ## Unreleased
 
+## 0.1.53
+
 - The vmem minimum is now 0.26.6. Its compiled executable bundles agent-mem 0.73.0. If any entry in a project's `machine` directory is a symbolic link, `vmem skills mine` skips all captures for that project. Replace those links with real directories before mining. The standalone amem minimum remains 0.67.0.
 
 ## 0.1.52

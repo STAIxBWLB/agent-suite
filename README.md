@@ -390,7 +390,7 @@ The amem minimum is 0.67.0. On macOS arm64 and Linux x86_64, the executable runs
 
 Before adding an amem 0.67.0 settings key (`ui.*`, `skills.*` or `mcp.max_sessions`), update every amem and vmem install that shares the memory home and restart its sessions. amem 0.66.0 rejects a `settings.json` that holds one, so remove those keys before rolling back. Run the amem matcher purge with 0.67.0, because 0.66.0 refuses capture databases that 0.67.0 has marked.
 
-The vmem minimum is 0.26.5. Its compiled executable bundles agent-mem 0.72.0.
+The vmem minimum is 0.26.6. Its compiled executable bundles agent-mem 0.73.0.
 
 Tools that inspect their own Suite install can vendor the supported [store layout v1 contract](contracts/store-layout-v1/) from an exact agent-suite release tag.
 

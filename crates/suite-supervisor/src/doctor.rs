@@ -11,7 +11,7 @@ use std::{
 };
 use suite_catalog::{
     activate,
-    catalog::Catalog,
+    catalog::{Catalog, Tool},
     process,
     store::{InstalledTree, RECEIPT, Store, inspect_tree},
 };
@@ -20,6 +20,16 @@ use suite_hosts::paths::HostEnvironment;
 // agent-hub#1781 shipped the preview-only default in this release.
 const AHUB_RELEASES_PRUNE_MIN_VERSION: Version = Version::new(0, 51, 0);
 
+pub(crate) fn achan_console(tool: &Tool, version: &Version) -> Option<Finding> {
+    tool.needs_achan_console_update(version).then(|| {
+        finding(
+            "achan-console-unavailable",
+            format!("achan {version} does not read the workspace passed by the console. Older panels rely on ACHAN_WORKSPACE."),
+            "asuite update achan",
+        )
+    })
+}
+
 /// Use the same setting for host alignment and the diagnostic shown by doctor.
 /// `Err` means that the setting is invalid, so no entry can be compared with it.
 pub(crate) fn tool_workspace(
@@ -27,9 +37,7 @@ pub(crate) fn tool_workspace(
     id: &str,
     findings: &mut Vec<Finding>,
 ) -> std::result::Result<Option<String>, ()> {
-    // Only achan has a console plugin that Suite leaves out.
-    let console = id == "achan";
-    let unset = if console {
+    let unset = if id == "achan" {
         "achan-workspace-unset"
     } else {
         "ajob-workspace-unset"
@@ -39,22 +47,8 @@ pub(crate) fn tool_workspace(
         None => workspace_place(home, id).map(Err),
     });
     match setting {
-        Ok(Ok(dir)) => {
-            if console {
-                findings.push(finding(
-                    "achan-console-unavailable",
-                    "The achan console plugin is unregistered. Console registrations cannot pass ACHAN_WORKSPACE to a single plugin.",
-                    "Use the read-only achan MCP tools or run achan status in the configured workspace.",
-                ));
-            }
-            Ok(Some(dir))
-        }
+        Ok(Ok(dir)) => Ok(Some(dir)),
         Ok(Err(place)) => {
-            let plugin = if console {
-                " and the console plugin is unregistered"
-            } else {
-                ""
-            };
             let file = home.join("config.toml");
             let file = file.display();
             let key = "workspace = \"/absolute/path/to/workspace\"";
@@ -71,7 +65,7 @@ pub(crate) fn tool_workspace(
             };
             findings.push(finding(
                 unset,
-                format!("Default sync skips {id} MCP{plugin}. Named sync uses the host launch directory."),
+                format!("Default sync skips {id} MCP. Named sync uses the host launch directory."),
                 format!("For a fixed MCP workspace, add {place} and preview with asuite sync --tools {id}:\n{lines}"),
             ));
             Ok(None)

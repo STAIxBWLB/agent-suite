@@ -26,7 +26,7 @@ fn with_plugin() -> Fixture {
     f
 }
 
-fn stage_plugin(f: &Fixture, version: &str) {
+pub(super) fn stage_plugin(f: &Fixture, version: &str) {
     stage_plugin_with(f, version, 0o755);
 }
 

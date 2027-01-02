@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(compiled.binaries, ["adec"]);
         assert_eq!(
             bundled.get("vmem").unwrap().pin,
-            Some(Version::new(0, 26, 5))
+            Some(Version::new(0, 26, 6))
         );
     }
 
